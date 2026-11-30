@@ -304,10 +304,12 @@ function ChannelForm({
               disabled={disabled}
               disclosure={false}
               checked={getChannelReportingMode(draft.instructions) === mode.id}
-              onPress={() => setEdits((current) => ({
-                ...current,
-                instructions: withChannelReportingMode(current.instructions ?? draft.instructions, mode.id),
-              }))}
+              onPress={() =>
+                setEdits((current) => ({
+                  ...current,
+                  instructions: withChannelReportingMode(current.instructions ?? draft.instructions, mode.id),
+                }))
+              }
             >
               <Typography.Paragraph>{mode.label}</Typography.Paragraph>
             </SettingsRow>

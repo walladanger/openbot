@@ -42,7 +42,7 @@ the format below exactly.
    - `key`: the profile name, with `_` changed to `-`. The `default` profile has the key `hermes`.
    - `name`: `Hermes` for the `default` profile. For a named profile, its name as words with the
      first letter in capitals: `research-desk` becomes `Research desk`.
-   - `description`: the persona. When it is longer than 2,000 characters, write the full text to
+   - `description`: the persona. When it is longer than 16,000 characters, write the full text to
      `agents/<key>/files/SOUL.md`, set `files`, and write a short summary here that ends with
      "Read imported/SOUL.md before your first task." With no persona, write one sentence about what
      the profile does from its memories and skills.

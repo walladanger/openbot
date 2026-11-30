@@ -339,9 +339,16 @@ export function ChannelEditor(props: ChannelEditorProps) {
           aria-label="Response verbosity"
           value={getChannelReportingMode(fields.instructions)}
           onChange={(event) => {
-            const instructions = withChannelReportingMode(fields.instructions, event.currentTarget.value as ChannelReportingMode);
-            setFields((state) => { state.instructions = instructions; });
-            setDirty((state) => { state.instructions = true; });
+            const instructions = withChannelReportingMode(
+              fields.instructions,
+              event.currentTarget.value as ChannelReportingMode,
+            );
+            setFields((state) => {
+              state.instructions = instructions;
+            });
+            setDirty((state) => {
+              state.instructions = true;
+            });
             saveText("instructions")();
           }}
         >
