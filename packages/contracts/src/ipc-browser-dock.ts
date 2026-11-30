@@ -277,7 +277,7 @@ function isBrowserDockAgent(value: unknown): value is BrowserDockAgent {
     isIdentifier(value.id) &&
     isBoundedString(value.name, INPUT_LIMITS.agentName) &&
     isBoundedString(value.title, INPUT_LIMITS.agentTitle) &&
-    isBoundedString(value.description, INPUT_LIMITS.agentDescription) &&
+    isBoundedString(value.description, INPUT_LIMITS.modelDescription) &&
     isBoundedString(value.avatarSeed, INPUT_LIMITS.identifier) &&
     (value.avatarHue === null || isAvatarHue(value.avatarHue)) &&
     isNullableBoundedString(value.avatarUrl, INPUT_LIMITS.avatarUrl)

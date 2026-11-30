@@ -1,5 +1,13 @@
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
-import { type AvatarHue, type ChannelDraft, type ChannelSummary, isChannelDraft } from "@openbot/contracts/ipc";
+import {
+  type AvatarHue,
+  CHANNEL_REPORTING_MODES,
+  type ChannelDraft,
+  type ChannelSummary,
+  getChannelReportingMode,
+  isChannelDraft,
+  withChannelReportingMode,
+} from "@openbot/contracts/ipc";
 import * as Crypto from "expo-crypto";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { usePreventRemove } from "expo-router/react-navigation";
@@ -284,9 +292,32 @@ function ChannelForm({
             value={draft.instructions}
             onChangeText={(instructions) => setEdits((current) => ({ ...current, instructions }))}
             editable={!disabled}
-            maxLength={INPUT_LIMITS.agentDescription}
+            maxLength={INPUT_LIMITS.channelInstructions}
           />
         </>
+      ) : null}
+      {!create ? (
+        <SettingsSection title="Response verbosity">
+          {CHANNEL_REPORTING_MODES.map((mode) => (
+            <SettingsRow
+              key={mode.id}
+              disabled={disabled}
+              disclosure={false}
+              checked={getChannelReportingMode(draft.instructions) === mode.id}
+              onPress={() => setEdits((current) => ({
+                ...current,
+                instructions: withChannelReportingMode(current.instructions ?? draft.instructions, mode.id),
+              }))}
+            >
+              <Typography.Paragraph>{mode.label}</Typography.Paragraph>
+            </SettingsRow>
+          ))}
+          {draft.instructions.length > INPUT_LIMITS.channelInstructions ? (
+            <Typography.Paragraph accessibilityRole="alert" className="text-danger-text">
+              Shorten channel instructions before saving the selected reporting preset.
+            </Typography.Paragraph>
+          ) : null}
+        </SettingsSection>
       ) : null}
       <SettingsSection title={t("mobile.channel.form.agents")}>
         {choices.map((agent) => (

@@ -1,5 +1,12 @@
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
-import type { Channel, ChannelDraft } from "@openbot/contracts/ipc";
+import {
+  CHANNEL_REPORTING_MODES,
+  type Channel,
+  type ChannelDraft,
+  type ChannelReportingMode,
+  getChannelReportingMode,
+  withChannelReportingMode,
+} from "@openbot/contracts/ipc";
 import {
   Button,
   buttonVariants,
@@ -182,7 +189,7 @@ export function ChannelEditor(props: ChannelEditorProps) {
     return {
       name: fields.name.trim() || current.name,
       title: fields.title,
-      instructions: instructionsTooLong(fields.instructions) ? current.instructions : fields.instructions,
+      instructions: instructionsTooLong(fields.instructions, INPUT_LIMITS.channelInstructions) ? current.instructions : fields.instructions,
       members: current.members.map((member) => ({ agentId: member.agentId })),
       leadAgentId: current.leadAgentId,
     };
@@ -260,7 +267,7 @@ export function ChannelEditor(props: ChannelEditorProps) {
       const current = channel();
       if (!current) return;
       const value = fields[key];
-      if (key === "instructions" && instructionsTooLong(value)) return;
+      if (key === "instructions" && instructionsTooLong(value, INPUT_LIMITS.channelInstructions)) return;
       void commit().then((saved) => {
         if (saved && channel()?.id === current.id && fields[key] === value)
           setDirty((state) => {
@@ -313,7 +320,7 @@ export function ChannelEditor(props: ChannelEditorProps) {
           aria-label={t("channel.form.instructionsLabel")}
           resizeLabel={t("channel.form.instructionsResize")}
           placeholder={t("channel.form.instructionsPlaceholder")}
-          invalid={instructionsTooLong(fields.instructions)}
+          invalid={instructionsTooLong(fields.instructions, INPUT_LIMITS.channelInstructions)}
           value={fields.instructions}
           onValueChange={(instructions) => {
             setFields((state) => {
@@ -325,7 +332,23 @@ export function ChannelEditor(props: ChannelEditorProps) {
           }}
           onBlur={saveText("instructions")}
         />
-        <InstructionsLimit text={fields.instructions} />
+        <InstructionsLimit text={fields.instructions} limit={INPUT_LIMITS.channelInstructions} />
+      </SettingsField>
+      <SettingsField label="Response verbosity">
+        <select
+          aria-label="Response verbosity"
+          value={getChannelReportingMode(fields.instructions)}
+          onChange={(event) => {
+            const instructions = withChannelReportingMode(fields.instructions, event.currentTarget.value as ChannelReportingMode);
+            setFields((state) => { state.instructions = instructions; });
+            setDirty((state) => { state.instructions = true; });
+            saveText("instructions")();
+          }}
+        >
+          <For each={CHANNEL_REPORTING_MODES}>
+            {(mode) => <option value={mode.id}>{mode.label}</option>}
+          </For>
+        </select>
       </SettingsField>
       <SettingsLinkGroup>
         <SettingsLinkRow
