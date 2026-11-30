@@ -18,6 +18,11 @@ import {
   Plus,
   Popover,
   Search,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   Tooltip,
 } from "@openbot/ui";
 import { createScrollFades } from "@openbot/ui/components/createScrollFades";
@@ -335,14 +340,12 @@ export function ChannelEditor(props: ChannelEditorProps) {
         <InstructionsLimit text={fields.instructions} limit={INPUT_LIMITS.channelInstructions} />
       </SettingsField>
       <SettingsField label="Response verbosity">
-        <select
-          aria-label="Response verbosity"
+        <Select<ChannelReportingMode>
+          options={CHANNEL_REPORTING_MODES.map((mode) => mode.id)}
           value={getChannelReportingMode(fields.instructions)}
-          onChange={(event) => {
-            const instructions = withChannelReportingMode(
-              fields.instructions,
-              event.currentTarget.value as ChannelReportingMode,
-            );
+          onChange={(mode) => {
+            if (!mode) return;
+            const instructions = withChannelReportingMode(fields.instructions, mode);
             setFields((state) => {
               state.instructions = instructions;
             });
@@ -351,11 +354,19 @@ export function ChannelEditor(props: ChannelEditorProps) {
             });
             saveText("instructions")();
           }}
+          itemComponent={(item) => (
+            <SelectItem item={item.item}>
+              {CHANNEL_REPORTING_MODES.find((mode) => mode.id === item.item.rawValue)?.label}
+            </SelectItem>
+          )}
         >
-          <For each={CHANNEL_REPORTING_MODES}>
-            {(mode) => <option value={mode.id}>{mode.label}</option>}
-          </For>
-        </select>
+          <SelectTrigger size="sm" aria-label="Response verbosity">
+            <SelectValue<ChannelReportingMode>>
+              {(state) => CHANNEL_REPORTING_MODES.find((mode) => mode.id === state.selectedOption())?.label}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent />
+        </Select>
       </SettingsField>
       <SettingsLinkGroup>
         <SettingsLinkRow
