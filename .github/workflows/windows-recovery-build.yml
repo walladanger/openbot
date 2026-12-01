@@ -1,0 +1,136 @@
+name: Windows recovery test build
+'on':
+  workflow_dispatch: {}
+  push:
+    branches:
+    - recovery/support-bridge-0812
+    paths:
+    - .github/workflows/windows-recovery-build.yml
+permissions:
+  contents: read
+concurrency:
+  group: windows-recovery-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    name: Build unsigned schema-compatible Windows installer
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      WINDOWS_SIGNED: 'false'
+    steps:
+    - name: Check out recovery source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: ./.github/actions/setup-bun
+    - name: Verify schema 71 support and record source identity
+      shell: bash
+      run: 'bun -e ''import { mkdirSync, writeFileSync } from "node:fs"; import { LATEST_SCHEMA_VERSION } from "./src/backend/openbot-database-schema";
+        const version = (await import("./package.json")).default.version; if (LATEST_SCHEMA_VERSION < 71) throw Error("This
+        source cannot open the required schema 71"); mkdirSync(".openbot-build", { recursive: true }); writeFileSync(".openbot-build/recovery-build.json",
+        JSON.stringify({ appVersion: version, schemaVersion: LATEST_SCHEMA_VERSION, requiredSchema: 71, sourceCommit: process.env.GITHUB_SHA,
+        sourceBranch: process.env.GITHUB_REF_NAME, sourceSchemaCheck: "passed", migrationTest: "separate required CI step",
+        liveUserDatabase: "not accessed", windowsHardware: "not verified" }, null, 2));''
+
+        version=$(bun -p ''require("./package.json").version'')
+
+        echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"'
+    - name: Check schema 71 data preservation
+      run: bun run test:desktop -- src/backend/sync-change-sequence-migration.test.ts --maxWorkers=1
+    - name: Install and verify remote desktop runtime
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: bun scripts/install-remote-desktop-runtime.ts win32 x64 && bun run verify:remote-desktop-runtime --windows
+    - name: Install and verify provider control artifacts
+      run: 'bun scripts/install-codex-runtime.ts win32 x64
+
+        bun scripts/install-claude-runtime.ts win32 x64
+
+        bun scripts/install-grok-runtime.ts win32 x64'
+    - name: Build NSIS installer
+      shell: pwsh
+      run: "if ($env:WINDOWS_SIGNED -eq \"true\") {\n  bun run dist:win --config electron-builder.windows-signing.yml\n} else\
+        \ {\n  bun run dist:win\n}\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+    - name: Verify packaged application metadata and launch
+      shell: pwsh
+      run: '$signatureArguments = @()
+
+        if ($env:WINDOWS_SIGNED -eq "true") { $signatureArguments = @("--require-signature") }
+
+        bun run verify:package:win --require-update-metadata @signatureArguments
+
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+    - name: Verify installer and updater metadata
+      shell: pwsh
+      run: "$ErrorActionPreference = \"Stop\"\n$installers = @(Get-ChildItem -Path dist -File -Filter *.exe)\nif ($installers.Count\
+        \ -ne 1 -or -not (Test-Path dist/latest.yml)) {\n  Write-Error \"Expected one EXE installer and latest.yml.\"\n}\n\
+        $signature = Get-AuthenticodeSignature -LiteralPath $installers[0].FullName\nif ($env:WINDOWS_SIGNED -eq \"true\"\
+        ) {\n  $applicationSigner = (Get-AuthenticodeSignature -LiteralPath dist/win-unpacked/OpenBot.exe).SignerCertificate.Subject\n\
+        \  if ($signature.Status -ne \"Valid\" -or $signature.SignerCertificate.Subject -ne $applicationSigner) {\n    Write-Error\
+        \ \"The installer signer differs from the application signer: $($signature.Status) $($signature.SignerCertificate.Subject).\"\
+        \n  }\n} elseif ($signature.Status -ne \"NotSigned\") {\n  Write-Error \"The unsigned installer contract changed:\
+        \ $($signature.Status).\"\n}\n$vendorRuntimeExecutables = @(\n  \"build/codex/win/x64/bin/codex.exe\",\n  \"build/codex/win/x64/bin/codex-code-mode-host.exe\"\
+        ,\n  \"build/claude/win/x64/bin/claude.exe\",\n  \"build/grok/win/x64/bin/grok.exe\"\n)\nforeach ($runtimeExecutable\
+        \ in $vendorRuntimeExecutables) {\n  $runtimeSignature = Get-AuthenticodeSignature -LiteralPath $runtimeExecutable\n\
+        \  if ($runtimeSignature.Status -ne \"Valid\") {\n    Write-Error \"The vendor runtime signature is not valid for\
+        \ ${runtimeExecutable}: $($runtimeSignature.Status).\"\n  }\n}\n$providerVendorPatterns = @{\n  \"build/codex/win/x64/bin/codex.exe\"\
+        \ = \"OpenAI\"\n  \"build/codex/win/x64/bin/codex-code-mode-host.exe\" = \"OpenAI\"\n  \"build/claude/win/x64/bin/claude.exe\"\
+        \ = \"Anthropic\"\n  \"build/grok/win/x64/bin/grok.exe\" = \"X\\.AI|xAI\"\n}\nforeach ($runtimeExecutable in $providerVendorPatterns.Keys)\
+        \ {\n  $runtimeSignature = Get-AuthenticodeSignature -LiteralPath $runtimeExecutable\n  if ($runtimeSignature.SignerCertificate.Subject\
+        \ -notmatch $providerVendorPatterns[$runtimeExecutable]) {\n    Write-Error \"The provider runtime has an unexpected\
+        \ signer: ${runtimeExecutable}.\"\n  }\n}\nSelect-String -Path dist/latest.yml -SimpleMatch \"version: $env:RELEASE_VERSION\"\
+        \nSelect-String -Path dist/latest.yml -SimpleMatch \".exe\"\nbun run verify:update-artifacts windows"
+    - name: Generate checksums
+      shell: pwsh
+      run: '$installer = @(Get-ChildItem -Path dist -File -Filter *.exe)
+
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer[0].FullName).Hash.ToLowerInvariant()
+
+        "$hash  $($installer[0].Name)" | Set-Content -Encoding ascii dist/SHA256SUMS-windows.txt'
+    - name: Upload Windows release assets
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: release-windows
+        path: 'dist/*.exe
+
+          dist/*.exe.blockmap
+
+          dist/latest.yml
+
+          dist/*.spdx.json
+
+          dist/SHA256SUMS-windows.txt
+
+
+          dist/recovery-build.json'
+        if-no-files-found: error
+        retention-days: 7
+    - name: Package local bridge companion
+      shell: pwsh
+      run: '$ErrorActionPreference = "Stop"
+
+        tar.exe -a -c -f .openbot-build/openbot-support-bridge-companion.zip -C tools/openbot-support-bridge .
+
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        Copy-Item .openbot-build/recovery-build.json dist/recovery-build.json'
+    - name: Upload bridge companion
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: openbot-support-bridge-companion
+        path: .openbot-build/openbot-support-bridge-companion.zip
+        if-no-files-found: error
+        retention-days: 7
+    - name: Upload recovery verification
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: recovery-verification
+        path: .openbot-build/recovery-build.json
+        if-no-files-found: warn
+        retention-days: 7
