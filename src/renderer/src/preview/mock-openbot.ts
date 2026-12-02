@@ -2249,7 +2249,7 @@ export function createMockOpenBot(options: MockOpenBotOptions = {}): MockOpenBot
       generateProfile: async (input) => ({
         name: input.draft?.name ?? "Research partner",
         title: input.draft?.title ?? "Research assistant",
-        description: input.prompt.slice(0, 2000),
+        description: input.prompt.slice(0, 16_000),
         avatarSeed: input.draft?.avatarSeed ?? "profile:research",
         avatarHue: input.draft?.avatarHue ?? 215,
         sectionId: input.draft?.sectionId ?? null,

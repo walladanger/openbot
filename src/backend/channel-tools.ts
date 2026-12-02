@@ -76,7 +76,7 @@ export const CHANNEL_TOOL_DEFINITIONS: readonly { name: string; description: str
   {
     name: "channel_set_instructions",
     description: `Replace the instructions of this channel when a person asks for it. Send the whole new text; an empty text removes them. ${PERSON_ONLY}`,
-    shape: { instructions: z.string().max(INPUT_LIMITS.agentDescription) },
+    shape: { instructions: z.string().max(INPUT_LIMITS.channelInstructions) },
   },
   {
     name: "channel_list_routines",
