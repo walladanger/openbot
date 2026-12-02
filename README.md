@@ -1,6 +1,6 @@
 # OpenBot
 
-[![CI](https://github.com/nightly-labs/openbot/actions/workflows/ci.yml/badge.svg)](https://github.com/nightly-labs/openbot/actions/workflows/ci.yml)
+[![CI](https://github.com/walladanger/openbot/actions/workflows/ci.yml/badge.svg)](https://github.com/walladanger/openbot/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-PolyForm_Noncommercial_1.0.0-blue.svg)](LICENSE)
 
 OpenBot is a local-first desktop workspace for persistent AI teammates. It supports the local
@@ -46,17 +46,17 @@ or arm64 Linux as an AppImage.
 
 ### macOS
 
-1. Download the latest `OpenBot-*-arm64.dmg` (or `OpenBot-*-x64.dmg` on an Intel Mac) from [GitHub Releases](https://github.com/nightly-labs/openbot/releases).
+1. Download the latest `OpenBot-*-arm64.dmg` (or `OpenBot-*-x64.dmg` on an Intel Mac) from [GitHub Releases](https://github.com/walladanger/openbot/releases).
 2. Drag OpenBot to Applications and open it.
 
 ### Windows
 
-1. Download the latest `OpenBot-*-x64.exe` from [GitHub Releases](https://github.com/nightly-labs/openbot/releases).
+1. Download the latest `OpenBot-*-x64.exe` from [GitHub Releases](https://github.com/walladanger/openbot/releases).
 2. Run the installer and open OpenBot.
 
 ### Linux
 
-1. Download the latest `OpenBot-*-x86_64.AppImage` (or `OpenBot-*-arm64.AppImage` on arm64) from [GitHub Releases](https://github.com/nightly-labs/openbot/releases).
+1. Download the latest `OpenBot-*-x86_64.AppImage` (or `OpenBot-*-arm64.AppImage` on arm64) from [GitHub Releases](https://github.com/walladanger/openbot/releases).
 2. Make it executable with `chmod +x OpenBot-*.AppImage`, then run it.
 
 The AppImage does not need libfuse2, so it also runs on Arch Linux and Omarchy. It mounts itself
@@ -127,7 +127,7 @@ To run OpenBot as an always-on server of your account on a VPS or home server (U
 26.04 with systemd), install it from a terminal and sign in with an email code:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nightly-labs/openbot/main/scripts/install-server.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/walladanger/openbot/main/scripts/install-server.sh | sudo bash
 sudo openbot login
 ```
 
@@ -140,11 +140,11 @@ The same server runs as a container (`linux/amd64` and `linux/arm64`). The secco
 Electron sandbox stay on:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/seccomp.json
+curl -fsSLO https://raw.githubusercontent.com/walladanger/openbot/main/docker/seccomp.json
 docker run -d --name openbot --restart unless-stopped \
   --security-opt seccomp=seccomp.json --security-opt no-new-privileges:true \
   --shm-size 1g --stop-timeout 60 -v openbot-data:/data \
-  ghcr.io/nightly-labs/openbot:latest
+  ghcr.io/walladanger/openbot:latest
 docker exec -it openbot openbot login
 ```
 
@@ -156,8 +156,8 @@ see [AWS ECS](docs/aws-ecs.md). For an Umbrel home server, see [Umbrel](docs/umb
 The flake installs the desktop app from the latest release on x64 or arm64 Linux and on Apple silicon:
 
 ```bash
-nix run github:nightly-labs/openbot
-nix profile install github:nightly-labs/openbot
+nix run github:walladanger/openbot
+nix profile install github:walladanger/openbot
 ```
 
 `overlays.default` adds `pkgs.openbot`. OpenBot is not free software, so your nixpkgs must allow it,
@@ -315,7 +315,7 @@ iex "& {$(irm https://bun.com/install.ps1)} -Version 1.4.2"
 ```
 
 ```bash
-git clone https://github.com/nightly-labs/openbot.git
+git clone https://github.com/walladanger/openbot.git
 cd openbot
 bun install --frozen-lockfile
 bun run codex:doctor
@@ -712,7 +712,7 @@ Releases are tag-driven. `bun run release:patch`, `release:minor`, or `release:m
 version and changelog. After review, commit, preflight, and tag the release; pushing the tag builds a
 signed and notarized macOS ARM64 and x64 release, a signed Windows x64 release, and unsigned Linux x64
 and arm64 AppImages in GitHub Actions. After the release is published, the workflow pushes the Docker
-image to `ghcr.io/nightly-labs/openbot`.
+image to `ghcr.io/walladanger/openbot`.
 Installed builds check GitHub Releases for updates and expose download/restart controls in the account
 popover. Release signing secrets and the complete procedure are documented in
 [docs/RELEASING.md](docs/RELEASING.md).
@@ -731,7 +731,7 @@ Copyright 2026 Synthetify Labs spółka z ograniczoną odpowiedzialnością.
 Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may use, modify, and
 distribute the code for permitted noncommercial purposes. Commercial use requires a separate license
 from the copyright owner. Buy a commercial license in Settings → Billing (Starter for 1 user, or
-Team for 2 to 25 users), or contact [licenses@openbot.run](mailto:licenses@openbot.run). Versions up to and including 0.1.11 remain
+Team for 2 to 25 users), or contact the repository owner. Versions up to and including 0.1.11 remain
 available under Apache-2.0.
 See [NOTICE](NOTICE) for attribution and third-party notices.
 
