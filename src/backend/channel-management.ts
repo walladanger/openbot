@@ -115,8 +115,8 @@ export function channelDraftChange(
     leadAgentId: channel.leadAgentId,
   };
   if (tool === "channel_set_instructions") {
-    if (!isString(args.instructions) || args.instructions.length > INPUT_LIMITS.agentDescription)
-      throw new Error(`Provide instructions of at most ${INPUT_LIMITS.agentDescription} characters.`);
+    if (!isString(args.instructions) || args.instructions.length > INPUT_LIMITS.channelInstructions)
+      throw new Error(`Provide instructions of at most ${INPUT_LIMITS.channelInstructions} characters.`);
     return {
       draft: { ...draft, instructions: args.instructions },
       note: (agent, person) => sourceText("status.agent.channelInstructionsChanged", { agent, person }),

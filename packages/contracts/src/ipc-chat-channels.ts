@@ -17,7 +17,7 @@ export const CHANNEL_TASK_CANCEL_CAPABILITY = "channel-task-cancel-v1";
  * their own messages stay their own in the transcript.
  */
 export const SIGNED_OUT_CHANNEL_MEMBER_ID = "local";
-export const CHANNEL_PARALLEL_LIMIT = 2;
+export const CHANNEL_PARALLEL_LIMIT = 5;
 export const CHANNEL_ASSIGNMENT_LIMIT = 8;
 
 export interface ChannelMember {
@@ -184,7 +184,7 @@ export function isChannelDraft(value: unknown): value is ChannelDraft {
     isBoundedString(value.name, INPUT_LIMITS.agentName) &&
     value.name.trim().length > 0 &&
     isBoundedString(value.title, INPUT_LIMITS.agentTitle) &&
-    isBoundedString(value.instructions, INPUT_LIMITS.agentDescription) &&
+    isBoundedString(value.instructions, INPUT_LIMITS.channelInstructions) &&
     Array.isArray(value.members) &&
     value.members.length <= INPUT_LIMITS.agents &&
     value.members.every(isChannelMember) &&

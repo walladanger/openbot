@@ -66,7 +66,7 @@ const preview = fields({
       key,
       name,
       title: string(120),
-      description: string(2_000),
+      description: string(16_000),
       skillCount: count,
       routineCount: count,
       memoryCount: count,

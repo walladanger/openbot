@@ -204,7 +204,7 @@ them. A lead change does not move a task that already has an owner. The member p
 Channel tools retrieve history, assign a child task, transfer ownership, and report results. The
 runtime supplies channel and caller identity. A child keeps its parent owner; a transfer changes it.
 Only assignments and awaited results start turns. Completed child results are combined before the
-owner returns. The limit is eight automatic assignments per root request and two active assignments
+owner returns. The limit is eight automatic assignments per root request and five active assignments
 per channel (`CHANNEL_PARALLEL_LIMIT`).
 
 A member can also change its channel when a person asks: `channel_add_member`,
