@@ -69,6 +69,9 @@ export const messages = {
   "mobile.channel.form.instructions": "Anweisungen",
   "mobile.channel.form.instructionsPlaceholder": "Woran wird dieser Kanal arbeiten?",
   "mobile.channel.form.agents": "Agenten",
+  "mobile.channel.form.verbosity": "Antwortverbosity",
+  "mobile.channel.form.instructionsTooLong":
+    "Kürze die Kanal-Anweisungen, bevor du das gewähltes Reporting-Preset speicherst.",
   "mobile.channel.form.noAgents": "Keine Agenten auf diesem Server.",
   "mobile.channel.form.removeUnavailable": "Nicht verfügbaren Agenten entfernen",
   "mobile.channel.form.lead": "Leitender Agent",

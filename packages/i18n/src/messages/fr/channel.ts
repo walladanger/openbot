@@ -66,6 +66,7 @@ export const messages = {
   "channel.create.noAgentsHint": "Créez un agent pour l’ajouter à ce canal.",
   "channel.form.name": "Nom du canal",
   "channel.form.nameShort": "Nom",
+  "channel.form.verbosity": "Verbosité des réponses",
   "channel.form.namePlaceholder": "Ex. : Projet Falcon",
   "channel.form.title": "Titre",
   "channel.form.titleLabel": "Titre du canal",

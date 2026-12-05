@@ -400,7 +400,7 @@ function isV1BotSummary(value: unknown): value is TeamProtocolV1JsonObject {
     isV1Identifier(value.id) &&
     isV1BoundedString(value.name, 80) &&
     isV1BoundedString(value.title, 120) &&
-    isV1BoundedString(value.description, 2_000) &&
+    isV1BoundedString(value.description, 16_000) &&
     isBoolean(value.notifications) &&
     (value.provider === "codex" || value.provider === "claude" || value.provider === "grok") &&
     isString(value.model) &&
@@ -2060,7 +2060,7 @@ function validateTeamProtocolV1HttpRequest(route: TeamProtocolV1HttpRoute, value
     case "POST agents":
       valid =
         isV1LimitedString(value.name, 80) &&
-        isV1BoundedString(value.description, 2_000) &&
+        isV1BoundedString(value.description, 16_000) &&
         isString(value.avatarSeed) &&
         (value.avatarHue === null || isV1OneOf([0, 30, 55, 100, 150, 185, 215, 245, 280, 320], value.avatarHue)) &&
         isV1BoundedString(value.initialMessage, 100_000);
@@ -2701,7 +2701,7 @@ function isV1BotUpdate(value: TeamProtocolV1JsonObject): boolean {
   return (
     (value.name === undefined || isV1BoundedString(value.name, 80)) &&
     (value.title === undefined || isV1BoundedString(value.title, 120)) &&
-    (value.description === undefined || isV1BoundedString(value.description, 2_000)) &&
+    (value.description === undefined || isV1BoundedString(value.description, 16_000)) &&
     (value.notifications === undefined || isBoolean(value.notifications)) &&
     (value.provider === undefined || isV1OneOf(["codex", "claude", "grok"], value.provider)) &&
     (value.model === undefined || isV1BoundedString(value.model, 160)) &&

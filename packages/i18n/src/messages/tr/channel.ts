@@ -63,6 +63,7 @@ export const messages = {
   "channel.create.noAgentsHint": "Bu kanala eklemek için bir ajan oluşturun.",
   "channel.form.name": "Kanal adı",
   "channel.form.nameShort": "Ad",
+  "channel.form.verbosity": "Yanıt ayrıntısı",
   "channel.form.namePlaceholder": "Örn: Proje Şahin",
   "channel.form.title": "Başlık",
   "channel.form.titleLabel": "Kanal başlığı",

@@ -68,6 +68,9 @@ export const messages = {
   "mobile.channel.form.instructions": "Instructies",
   "mobile.channel.form.instructionsPlaceholder": "Waar gaat dit kanaal aan werken?",
   "mobile.channel.form.agents": "Agents",
+  "mobile.channel.form.verbosity": "Antwoordomvang",
+  "mobile.channel.form.instructionsTooLong":
+    "Verkort de kanaalinstructies voordat je het geselecteerde rapportpreset opslaat.",
   "mobile.channel.form.noAgents": "Geen agents op deze server.",
   "mobile.channel.form.removeUnavailable": "Verwijder niet-beschikbare agent",
   "mobile.channel.form.lead": "Hoofdagent",

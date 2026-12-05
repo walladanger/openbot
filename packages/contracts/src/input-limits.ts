@@ -16,8 +16,12 @@ export const INPUT_LIMITS = {
   modelName: 160,
   serviceTier: 64,
   agentTitle: 120,
-  agentDescription: 2_000,
+  agentDescription: 16_000,
+  channelInstructions: 2_000,
   storedChannelInstructions: 32_000,
+  modelDescription: 2_000,
+  // The instruction file at the root of an agent's workspace. Local-only, so no Team API bounds it;
+  // Codex reads at most 32 KiB of `AGENTS.md` by default.
   agentInstructionsFile: 32_000,
   agentMemories: 64,
   agentSkills: 32,

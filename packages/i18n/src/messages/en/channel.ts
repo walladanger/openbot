@@ -63,6 +63,7 @@ export const messages = defineMessages("channel", {
   "channel.create.noAgentsHint": "Create an agent to add it to this channel.",
   "channel.form.name": "Channel name",
   "channel.form.nameShort": "Name",
+  "channel.form.verbosity": "Response verbosity",
   "channel.form.namePlaceholder": "Ex: Project Falcon",
   "channel.form.title": "Title",
   "channel.form.titleLabel": "Channel title",

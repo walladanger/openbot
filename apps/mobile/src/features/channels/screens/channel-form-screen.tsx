@@ -1,5 +1,13 @@
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
-import { type ChannelDraft, type ChannelSummary, canAdministerServer, isChannelDraft } from "@openbot/contracts/ipc";
+import {
+  CHANNEL_REPORTING_MODES,
+  type ChannelDraft,
+  type ChannelSummary,
+  canAdministerServer,
+  getChannelReportingMode,
+  isChannelDraft,
+  withChannelReportingMode,
+} from "@openbot/contracts/ipc";
 import * as Crypto from "expo-crypto";
 import { router, useLocalSearchParams } from "expo-router";
 import { usePreventRemove } from "expo-router/react-navigation";
@@ -272,9 +280,34 @@ function ChannelForm({
             value={draft.instructions}
             onChangeText={(instructions) => setEdits((current) => ({ ...current, instructions }))}
             editable={!disabled}
-            maxLength={INPUT_LIMITS.agentDescription}
+            maxLength={INPUT_LIMITS.channelInstructions}
           />
         </>
+      ) : null}
+      {!create ? (
+        <SettingsSection title={t("mobile.channel.form.verbosity")}>
+          {CHANNEL_REPORTING_MODES.map((mode) => (
+            <SettingsRow
+              key={mode.id}
+              disabled={disabled}
+              disclosure={false}
+              checked={getChannelReportingMode(draft.instructions) === mode.id}
+              onPress={() =>
+                setEdits((current) => ({
+                  ...current,
+                  instructions: withChannelReportingMode(current.instructions ?? draft.instructions, mode.id),
+                }))
+              }
+            >
+              <Typography.Paragraph>{mode.label}</Typography.Paragraph>
+            </SettingsRow>
+          ))}
+          {draft.instructions.length > INPUT_LIMITS.channelInstructions ? (
+            <Typography.Paragraph accessibilityRole="alert" className="text-danger-text">
+              {t("mobile.channel.form.instructionsTooLong")}
+            </Typography.Paragraph>
+          ) : null}
+        </SettingsSection>
       ) : null}
       <SettingsSection>
         <SettingsRow

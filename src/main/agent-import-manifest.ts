@@ -114,7 +114,7 @@ function decodeChannel(
   const title = value.title === undefined || value.title === null ? "" : value.title;
   if (!isBoundedString(title, INPUT_LIMITS.agentTitle)) invalidChannelField(key, "title");
   const instructions = value.instructions === undefined || value.instructions === null ? "" : value.instructions;
-  if (!isBoundedString(instructions, INPUT_LIMITS.agentDescription)) invalidChannelField(key, "instructions");
+  if (!isBoundedString(instructions, INPUT_LIMITS.channelInstructions)) invalidChannelField(key, "instructions");
   if (!Array.isArray(value.members) || value.members.length > INPUT_LIMITS.agents)
     invalidChannelField(key, "member list");
   const members = [...new Set(value.members.filter(isString))];

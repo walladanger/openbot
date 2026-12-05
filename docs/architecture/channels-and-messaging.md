@@ -277,7 +277,7 @@ Channel tools retrieve history, assign a child task, transfer ownership, and rep
 runtime supplies channel and caller identity. A child keeps its parent owner; a transfer changes it.
 Only assignments and awaited results start turns. Completed child results are combined before the
 owner returns. `channel_assign` and `channel_transfer` refuse a member that answers the same request in a root
-task of its own: another task made it post the same answer again (#11082). The limit is eight automatic assignments per root request and two active assignments
+task of its own: another task made it post the same answer again (#11082). The limit is eight automatic assignments per root request and five active assignments
 per channel (`CHANNEL_PARALLEL_LIMIT`).
 
 An agent can also give work to a channel from another conversation, such as its direct chat with

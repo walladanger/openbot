@@ -71,6 +71,8 @@ export const messages = {
   "mobile.channel.form.instructions": "Talimatlar",
   "mobile.channel.form.instructionsPlaceholder": "Bu kanal ne üzerinde çalışacak?",
   "mobile.channel.form.agents": "Ajanlar",
+  "mobile.channel.form.verbosity": "Yanıt ayrıntısı",
+  "mobile.channel.form.instructionsTooLong": "Seçilen rapor ön ayarını kaydetmeden önce kanal talimatlarını kısaltın.",
   "mobile.channel.form.noAgents": "Bu sunucuda ajan yok.",
   "mobile.channel.form.removeUnavailable": "Kullanılamayan ajanı kaldır",
   "mobile.channel.form.lead": "Lider ajan",

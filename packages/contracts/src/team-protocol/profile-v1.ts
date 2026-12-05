@@ -1,3 +1,6 @@
+// Frozen payloads for the additive agent-profile-generation capability. These bounds and keys
+// belong to its first wire version except for this fork's expanded agent description bound.
+// Long descriptions require a matching fork client and host.
 import { isDynamicRecord, isString } from "../runtime-values";
 import { isUuidV4 } from "../validation";
 import { decodeTeamProtocolV1HttpResponse, type TeamProtocolV1JsonObject } from "./v1";
@@ -14,7 +17,7 @@ export function decodeProfileV1Draft(value: unknown, complete: boolean): TeamPro
     !isDynamicRecord(value) ||
     !bounded(value.name, 80) ||
     !bounded(value.title, 120) ||
-    !bounded(value.description, 2_000) ||
+    !bounded(value.description, 16_000) ||
     (complete && (!value.name.trim() || !value.description.trim())) ||
     !isString(value.avatarSeed) ||
     !/^[a-z0-9:-]{1,128}$/u.test(value.avatarSeed) ||

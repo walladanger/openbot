@@ -62,6 +62,7 @@ export const messages = {
   "channel.create.noAgentsHint": "에이전트를 만들어 이 채널에 추가하세요.",
   "channel.form.name": "채널 이름",
   "channel.form.nameShort": "이름",
+  "channel.form.verbosity": "응답 상세도",
   "channel.form.namePlaceholder": "예: 프로젝트 팔콘",
   "channel.form.title": "제목",
   "channel.form.titleLabel": "채널 제목",

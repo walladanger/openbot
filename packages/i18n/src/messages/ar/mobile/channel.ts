@@ -74,6 +74,8 @@ export const messages = {
   "mobile.channel.form.instructions": "التعليمات",
   "mobile.channel.form.instructionsPlaceholder": "على ماذا ستعمل هذه القناة؟",
   "mobile.channel.form.agents": "الوكلاء",
+  "mobile.channel.form.verbosity": "تفصيل الردود",
+  "mobile.channel.form.instructionsTooLong": "قصّ تعليمات القناة قبل حفظ الإعداد المسبق للتقارير المحدد.",
   "mobile.channel.form.noAgents": "لا وكلاء على هذا الخادم.",
   "mobile.channel.form.removeUnavailable": "إزالة الوكيل غير المتاح",
   "mobile.channel.form.lead": "الوكيل الرئيسي",

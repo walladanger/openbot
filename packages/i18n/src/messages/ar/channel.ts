@@ -74,6 +74,7 @@ export const messages = {
   "channel.create.noAgentsHint": "أنشئ وكيلًا لإضافته إلى هذه القناة.",
   "channel.form.name": "اسم القناة",
   "channel.form.nameShort": "الاسم",
+  "channel.form.verbosity": "تفصيل الردود",
   "channel.form.namePlaceholder": "مثال: مشروع الصقر",
   "channel.form.title": "العنوان",
   "channel.form.titleLabel": "عنوان القناة",

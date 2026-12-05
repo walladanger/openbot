@@ -58,6 +58,7 @@ export const messages = {
   "channel.create.noAgentsHint": "请先创建助手，再把它加入该频道。",
   "channel.form.name": "频道名称",
   "channel.form.nameShort": "名称",
+  "channel.form.verbosity": "回复详细程度",
   "channel.form.namePlaceholder": "例如：猎鹰计划",
   "channel.form.title": "称号",
   "channel.form.titleLabel": "频道称号",

@@ -64,6 +64,7 @@ export const messages = {
   "channel.create.noAgentsHint": "יש ליצור סוכן כדי להוסיף אותו לערוץ הזה.",
   "channel.form.name": "שם הערוץ",
   "channel.form.nameShort": "שם",
+  "channel.form.verbosity": "פירוט התגובות",
   "channel.form.namePlaceholder": "לדוגמה: פרויקט Falcon",
   "channel.form.title": "כותרת",
   "channel.form.titleLabel": "כותרת הערוץ",

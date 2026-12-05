@@ -61,6 +61,7 @@ export const messages = {
   "channel.create.noAgentsHint": "このチャンネルに追加するエージェントを作成してください。",
   "channel.form.name": "チャンネル名",
   "channel.form.nameShort": "名前",
+  "channel.form.verbosity": "応答の詳しさ",
   "channel.form.namePlaceholder": "例: Project Falcon",
   "channel.form.title": "タイトル",
   "channel.form.titleLabel": "チャンネルのタイトル",

@@ -71,6 +71,8 @@ export const messages = {
   "mobile.channel.form.instructions": "הוראות",
   "mobile.channel.form.instructionsPlaceholder": "על מה הערוץ הזה יעבוד?",
   "mobile.channel.form.agents": "סוכנים",
+  "mobile.channel.form.verbosity": "פירוט התגובות",
+  "mobile.channel.form.instructionsTooLong": "קצר את הוראות הערוץ לפני שמירת ערכת הדוחות שנבחרה.",
   "mobile.channel.form.noAgents": "אין סוכנים בשרת הזה.",
   "mobile.channel.form.removeUnavailable": "הסרת סוכן לא זמין",
   "mobile.channel.form.lead": "סוכן מוביל",
