@@ -657,7 +657,7 @@
     "smol-toml": "catalog:",
     "solid-js": "2.0.3",
     "tldts": "7.4.19",
-    "ws": "8.22.0",
+    "ws": "8.23.1",
     "yaml": "catalog:",
     "zod": "catalog:"
   },
