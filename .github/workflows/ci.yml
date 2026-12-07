@@ -109,13 +109,17 @@ jobs:
     # runs when `detect` did not succeed, and it skips only when `detect` found no code change and
     # no Markdown change. A Markdown-only change runs only the link check.
     name: Check
-    needs: detect
-    if: ${{ !cancelled() && (needs.detect.result != 'success' || needs.detect.outputs.code == 'true' || needs.detect.outputs.docs == 'true') }}
+    needs: [detect, support-bridge-e2e]
+    if: ${{ !cancelled() && (needs.detect.result != 'success' || needs.detect.outputs.code == 'true' || needs.detect.outputs.docs == 'true' || (needs.support-bridge-e2e.result != 'success' && needs.support-bridge-e2e.result != 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       CODE: ${{ needs.detect.result != 'success' || needs.detect.outputs.code == 'true' }}
     steps:
+      - name: Require support bridge tests to pass
+        if: needs.support-bridge-e2e.result != 'success' && needs.support-bridge-e2e.result != 'skipped'
+        run: exit 1
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -301,6 +305,28 @@ jobs:
         with:
           name: team-api-routes-e2e
           path: .openbot-build/team-api-routes-e2e/
+          if-no-files-found: ignore
+
+  support-bridge-e2e:
+    # Runs the support bridge against local process fixtures.
+    name: Support bridge E2E
+    needs: detect
+    if: needs.detect.outputs.code == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the support bridge E2E test
+        run: node scripts/openbot-support-bridge-e2e.mjs
+
+      - name: Upload the support bridge E2E reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: support-bridge-e2e
+          path: .openbot-build/*.json
           if-no-files-found: ignore
 
   reverse-actions-e2e:
@@ -924,7 +950,7 @@ jobs:
     # fails this one.
     name: All required checks pass
     if: always()
-    needs: [detect, check, browser, tests-desktop, signal-e2e, automation-cli-e2e, team-api-routes-e2e, reverse-actions-e2e, provider-fakes-e2e, surfaces, mobile-share-sender-e2e, api, storybook]
+    needs: [detect, check, browser, tests-desktop, signal-e2e, automation-cli-e2e, support-bridge-e2e, team-api-routes-e2e, reverse-actions-e2e, provider-fakes-e2e, surfaces, mobile-share-sender-e2e, api, storybook]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -950,7 +976,7 @@ jobs:
     # `apps/auth-api`, which `api` already covers: mobile, the site router, the
     # team client and the remote stack all consume the account API, so a red
     # Surfaces is the signal that this deploy is the thing about to break them.
-    needs: [check, browser, tests-desktop, signal-e2e, automation-cli-e2e, team-api-routes-e2e, reverse-actions-e2e, provider-fakes-e2e, api, storybook, surfaces, mobile-share-sender-e2e]
+    needs: [check, browser, tests-desktop, signal-e2e, automation-cli-e2e, support-bridge-e2e, team-api-routes-e2e, reverse-actions-e2e, provider-fakes-e2e, api, storybook, surfaces, mobile-share-sender-e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: cloudflare-production
