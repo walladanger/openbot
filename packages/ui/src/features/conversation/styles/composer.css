@@ -537,7 +537,7 @@
   width: 36px;
   height: 36px;
   background: var(--openbot-agent-accent, var(--openbot-text-primary));
-  color: var(--openbot-send-ink, #141414);
+  color: var(--openbot-send-ink);
 }
 
 .voice-button-active {
