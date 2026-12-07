@@ -466,6 +466,7 @@ export async function startHttpBridge(options = {}) {
             agentId: entry.agentId,
             deliveryId,
             cancelled: true,
+            cancellationConfirmed: Boolean(entry.upstreamCancelled),
             upstreamCancelled: Boolean(entry.upstreamCancelled),
             status: "cancelled",
             cancelledAt: entry.cancelledAt,

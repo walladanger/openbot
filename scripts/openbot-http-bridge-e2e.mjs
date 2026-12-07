@@ -321,6 +321,7 @@ try {
   const replayedCancel = await bridgeFetch("/v1/tasks/http-cancel-1/cancel", { method: "POST", token: runToken });
   assert.equal(replayedCancel.status, 200);
   assert.equal(replayedCancel.payload.idempotentReplay, true);
+  assert.equal(replayedCancel.payload.cancellationConfirmed, true);
   assert.equal(upstreamCancels, 1);
   pass("HTTP bridge reconciles state after reconnect, surfaces pending approvals read-only, and cancels idempotently");
 
