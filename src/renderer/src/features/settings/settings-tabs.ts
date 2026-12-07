@@ -80,6 +80,8 @@ export const navItems: ReadonlyArray<SettingsNavItem> = [
     icon: Palette,
     rows: [
       { titleKey: "settings.appearance.theme.title", descriptionKey: "settings.appearance.theme.description" },
+      { titleKey: "settings.portalPreset.title", descriptionKey: "settings.portalPreset.description" },
+      { titleKey: "settings.schemeTint.title", descriptionKey: "settings.schemeTint.description" },
       {
         titleKey: "settings.appearance.transparentWindow.title",
         descriptionKey: "settings.appearance.transparentWindow.description",

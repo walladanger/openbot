@@ -1,4 +1,4 @@
-import { Badge, Button, Clock3, Lock } from "@openbot/ui";
+import { Badge, Button, Clock3, Lock, Settings } from "@openbot/ui";
 import { ProviderModelPicker } from "@openbot/ui/components/ProviderModelPicker";
 import type { AgentProfile } from "@openbot/ui/data";
 import { AgentAvatar } from "@openbot/ui/features/agents/AgentAvatar";
@@ -18,6 +18,7 @@ export interface ConversationHeaderProps {
   pendingModel?: ConversationHeaderPendingModel | undefined;
   onSettingsIntent: () => void;
   onOpenSettings: () => void;
+  onShare?: (() => void) | undefined;
   onOpenChat?: (() => void) | undefined;
   remoteControl?: ConversationHeaderRemoteControl | undefined;
   pinnedMessages?: PinnedMessagesProps | undefined;
@@ -191,6 +192,26 @@ export function ConversationHeader(props: ConversationHeaderProps) {
           )}
         </Show>
         <Show when={props.pinnedMessages}>{(pins) => <PinnedMessages {...pins()} />}</Show>
+        <Show when={props.onShare}>
+          <Button
+            variant="ghost"
+            type="button"
+            class="desk-share-pill"
+            aria-label={t("conversation.header.share")}
+            onClick={() => props.onShare?.()}
+          >
+            {t("conversation.header.share")}
+          </Button>
+        </Show>
+        <Button
+          variant="ghost"
+          type="button"
+          class="portal-round-button"
+          aria-label={t("conversation.header.settings")}
+          onClick={() => props.onOpenSettings()}
+        >
+          <Settings aria-hidden="true" />
+        </Button>
       </div>
       <Show when={props.agent && titleTab() !== undefined}>
         <TabShape

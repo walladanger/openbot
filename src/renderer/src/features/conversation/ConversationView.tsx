@@ -1,3 +1,4 @@
+import { avatarHeadColor } from "@openbot/brand/bloub-avatar";
 import { agentProviderDescriptor, isKnownAgentProvider } from "@openbot/contracts/agent-providers";
 import { DEFAULT_AGENT_ACCESS } from "@openbot/contracts/ipc";
 import { ConfirmDialog } from "@openbot/ui";
@@ -18,6 +19,18 @@ import { ConversationViewScopeContext, createConversationViewScope } from "./con
 import type { ConversationProps } from "./conversation-types";
 import { lowerSplitShare, sideSplitShare } from "./side-split-layout";
 import { conversationOwnerId } from "./stores/composer-store";
+
+function solidInk(color: string): "#ffffff" | "#141414" {
+  const value = Number.parseInt(color.replace("#", ""), 16);
+  if (!Number.isFinite(value)) return "#ffffff";
+  const channel = (part: number) => {
+    const amount = part / 255;
+    return amount <= 0.04045 ? amount / 12.92 : ((amount + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance =
+    0.2126 * channel((value >> 16) & 255) + 0.7152 * channel((value >> 8) & 255) + 0.0722 * channel(value & 255);
+  return 1.05 / (luminance + 0.05) < 3 ? "#141414" : "#ffffff";
+}
 
 function isDragLeavingConversation(currentTarget: HTMLElement, relatedTarget: EventTarget | null): boolean {
   return !(relatedTarget instanceof Node && currentTarget.contains(relatedTarget));
@@ -57,6 +70,13 @@ export function ConversationView(props: ConversationProps) {
     if (mode === "browser") return browserSidebarOpen();
     if (mode === "file-preview") return filePreviewOpen();
     return sidePanelOpen();
+  };
+  const agentAccentStyle = () => {
+    const agent = props.agent;
+    if (!agent) return "";
+    const color = avatarHeadColor(agent.avatarSeed, agent.avatarHue, agent.avatarColor ?? null);
+    const ink = solidInk(color);
+    return `; --openbot-agent-accent: ${color}; --openbot-send-ink: ${ink}`;
   };
   const sideSplitsShown = () => sidePanelOpen() && sideSplits().length > 0;
   const sideSplitStyle = () => {
@@ -102,7 +122,7 @@ export function ConversationView(props: ConversationProps) {
             "side-panel-split": sideSplitsShown(),
           },
         ]}
-        style={`--settings-panel-width: ${sidePanelWidth()}px; --browser-panel-width: ${sidePanelWidth()}px; --side-panel-width: ${sidePanelWidth()}px${sideSplitStyle()}`}
+        style={`--settings-panel-width: ${sidePanelWidth()}px; --browser-panel-width: ${sidePanelWidth()}px; --side-panel-width: ${sidePanelWidth()}px${sideSplitStyle()}${agentAccentStyle()}`}
         onDragEnter={(event) => {
           if (!props.globalOverlayOpen && event.dataTransfer?.types.includes("Files")) setDropActive(true);
         }}

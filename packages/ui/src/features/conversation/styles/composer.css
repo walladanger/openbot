@@ -186,9 +186,9 @@
   min-height: 96px;
   gap: 4px;
   margin: 0 auto;
-  border: 1px solid var(--openbot-border-strong);
-  border-radius: var(--openbot-radius-card);
-  background: var(--openbot-bg-surface);
+  border: 1px solid var(--openbot-border);
+  border-radius: var(--openbot-radius-composer);
+  background: color-mix(in srgb, var(--openbot-agent-accent) var(--openbot-scheme-tint), var(--openbot-bg-surface));
   padding: 10px;
   box-shadow: none;
   transition:
@@ -534,8 +534,10 @@
 }
 
 .voice-button {
-  background: var(--openbot-text-primary);
-  color: var(--openbot-bg-sidebar);
+  width: 36px;
+  height: 36px;
+  background: var(--openbot-agent-accent, var(--openbot-text-primary));
+  color: var(--openbot-send-ink, #141414);
 }
 
 .voice-button-active {

@@ -51,6 +51,7 @@ import { setVoiceTalkKey, useVoiceTalkKey } from "../conversation/voice-talk-key
 import { ChatBackdropSetting } from "../settings/ChatBackdropSetting";
 import { type LiveVoiceAccountChoice, LiveVoiceAccountRow } from "../settings/LiveVoiceAccountRow";
 import { MotionSwitches } from "../settings/MotionSwitches";
+import { PortalSchemeSettings } from "../settings/PortalSchemeSettings";
 import { SettingsKeyboardTab } from "../settings/SettingsKeyboardTab";
 import type { WebAccountCalls } from "./web-account";
 import { sendWebAnalyticsChoice, setWebAnalyticsEnabled } from "./web-analytics";
@@ -292,6 +293,7 @@ export default function WebAccountSettings(props: WebAccountSettingsProps) {
                   />
                 </ItemActions>
               </Item>
+              <PortalSchemeSettings {...(modalElement ? { mount: modalElement } : {})} />
               <Item class="settings-modal-row">
                 <ItemContent>
                   <ItemTitle>{t("settings.appearance.theme.title")}</ItemTitle>

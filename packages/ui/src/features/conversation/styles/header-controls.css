@@ -1,14 +1,15 @@
 .conversation-title {
   display: flex;
-  height: var(--openbot-control-sm);
+  height: 40px;
+  max-width: 100%;
   align-items: center;
-  gap: 6px;
-  border-radius: var(--openbot-radius-sm);
-  border: 0;
-  background: transparent;
-  color: inherit;
+  gap: 8px;
+  border-radius: var(--openbot-radius-pill);
+  border: 1px solid var(--openbot-chrome-border);
+  background: var(--openbot-chrome-fill);
+  color: var(--openbot-text-primary);
   cursor: pointer;
-  padding: 2px 4px;
+  padding: 0 14px;
   text-align: start;
   transition: background var(--openbot-duration-hover) ease;
 }
