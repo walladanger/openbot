@@ -29,9 +29,10 @@ async function automation(path, { method = "GET", body } = {}, dir = defaultDir(
   try {
     base = origin(await readFile(join(dir, "url"), "utf8"));
     token = secret((await readPrivate(join(dir, "token"))).trim());
-  } catch {
+  } catch (error) {
+    const reason = redact(error instanceof Error ? error.message : String(error));
     throw Error(
-      "OpenBot local automation is unavailable. Start OpenBot and enable Local scripts for the intended support agent.",
+      `OpenBot local automation is unavailable. Start OpenBot and enable Local scripts for the intended support agent. (${reason})`,
     );
   }
   return jsonRequest(base + path, { method, body, token });

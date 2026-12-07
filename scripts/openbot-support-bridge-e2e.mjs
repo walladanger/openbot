@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -8,7 +8,122 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const root = resolve("tools/openbot-support-bridge");
+function restrictWindowsAcl(targetPath) {
+  if (process.platform !== "win32") return;
+  const csv = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+    encoding: "utf8",
+    windowsHide: true,
+  }).trim();
+  const sidMatch = /"(S-1-5-[0-9-]+)"/.exec(csv);
+  assert.ok(sidMatch, `Unable to parse Windows SID from whoami output: ${csv}`);
+  try {
+    execFileSync(
+      "icacls.exe",
+      [targetPath, "/inheritance:r", "/grant:r", `*${sidMatch[1]}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F"],
+      { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", windowsHide: true },
+    );
+  } catch (error) {
+    throw Error(`Unable to restrict fixture ACL: ${error.stderr || error.message}`.trim());
+  }
+}
+
+async function createFakeLlamaExecutable(dir) {
+  const scriptSource = [
+    "import { createServer } from 'node:http';",
+    "import { readFileSync } from 'node:fs';",
+    "const args = process.argv.slice(2);",
+    "const value = (k) => args[args.indexOf(k) + 1];",
+    "const key = readFileSync(value('--api-key-file'), 'utf8').trim();",
+    "const id = value('--alias');",
+    "process.stdout.write('token=' + key.slice(0, 10));",
+    "setImmediate(() => process.stdout.write(key.slice(10) + '\\n'));",
+    "const server = createServer(async (req, res) => {",
+    "  if (req.headers.authorization !== 'Bearer ' + key) {",
+    "    res.writeHead(401);",
+    "    return res.end('{}');",
+    "  }",
+    "  let body = '';",
+    "  for await (const c of req) body += c;",
+    "  res.setHeader('Content-Type', 'application/json');",
+    "  if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id }] }));",
+    "  if (req.url === '/v1/chat/completions' && JSON.parse(body).tools) {",
+    "    return res.end(JSON.stringify({ choices: [{ message: { tool_calls: [{ type: 'function', function: { name: 'report_test', arguments: JSON.stringify({ result: 'ok' }) } }] } }] }));",
+    "  }",
+    "  if (req.url === '/v1/chat/completions') {",
+    "    return res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ worker: id, gpu: process.env.CUDA_VISIBLE_DEVICES, args }) } }] }));",
+    "  }",
+    "  res.writeHead(404);",
+    "  res.end('{}');",
+    "});",
+    "server.listen(Number(value('--port')), '127.0.0.1');",
+    "const stop = () => { server.closeAllConnections?.(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 100).unref(); };",
+    "const ppid = Number(process.env.FAKE_LLAMA_PPID || 0);",
+    "if (ppid > 0) setInterval(() => { try { process.kill(ppid, 0); } catch { stop(); } }, 40).unref();",
+    "process.on('SIGTERM', stop);",
+    "process.stdin.on('error', stop);",
+    "process.stdin.resume();",
+    "process.stdin.on('end', stop);",
+    "process.stdin.on('close', stop);",
+  ].join("\n");
+
+  if (process.platform !== "win32") {
+    const fakePath = join(dir, "llama-server");
+    await writeFile(fakePath, `#!${process.execPath}\n${scriptSource}\n`, { mode: 0o700 });
+    return fakePath;
+  }
+
+  const scriptPath = join(dir, "fake-llama-server.mjs");
+  await writeFile(scriptPath, `${scriptSource}\n`, { mode: 0o600 });
+  const csPath = join(dir, "FakeLlamaLauncher.cs");
+  const exePath = join(dir, "llama-server.exe");
+  const escapedNode = process.execPath.replaceAll("\\", "\\\\");
+  const escapedScript = scriptPath.replaceAll("\\", "\\\\");
+  const csSource = `
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Text;
+
+class Program {
+  static string Quote(string arg) {
+    if (arg.Length > 0 && arg.IndexOfAny(new char[] { ' ', '\\t', '"' }) < 0) return arg;
+    var sb = new StringBuilder();
+    sb.Append('"');
+    int bs = 0;
+    foreach (char c in arg) {
+      if (c == '\\\\') { bs++; }
+      else if (c == '"') { sb.Append('\\\\', bs * 2 + 1); sb.Append('"'); bs = 0; }
+      else { if (bs > 0) { sb.Append('\\\\', bs); bs = 0; } sb.Append(c); }
+    }
+    if (bs > 0) sb.Append('\\\\', bs * 2);
+    sb.Append('"');
+    return sb.ToString();
+  }
+  static int Main(string[] args) {
+    var parts = new List<string>();
+    parts.Add(Quote("${escapedScript}"));
+    foreach (var a in args) parts.Add(Quote(a));
+    var psi = new ProcessStartInfo("${escapedNode}", string.Join(" ", parts));
+    psi.UseShellExecute = false;
+    psi.RedirectStandardInput = true;
+    psi.EnvironmentVariables["FAKE_LLAMA_PPID"] = Process.GetCurrentProcess().Id.ToString();
+    var proc = Process.Start(psi);
+    proc.WaitForExit();
+    return proc.ExitCode;
+  }
+}
+`;
+  await writeFile(csPath, csSource, { mode: 0o600 });
+  const csc = join(process.env.WINDIR || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  execFileSync(csc, ["/nologo", "/target:exe", `/out:${exePath}`, csPath], {
+    stdio: "pipe",
+    windowsHide: true,
+  });
+  return exePath;
+}
+
 const temporary = await mkdtemp(join(tmpdir(), "openbot-bridge-e2e-"));
+restrictWindowsAcl(temporary);
 const support = join(temporary, "support");
 const automation = join(temporary, "automation");
 await mkdir(support, { mode: 0o700 });
@@ -40,6 +155,7 @@ function client() {
   let stderr = "";
   process.stderr.on("data", (data) => {
     stderr += data;
+    if (globalThis.process.env.E2E_DEBUG) console.error("mcp stderr:", String(data).trim());
   });
   createInterface({ input: process.stdout }).on("line", (line) => {
     const message = JSON.parse(line);
@@ -80,12 +196,7 @@ let posts = 0;
 let saved = "existing instructions";
 const teamToken = "team-session-fixture-123456789";
 try {
-  const fake = join(temporary, "llama-server");
-  await writeFile(
-    fake,
-    `#!${process.execPath}\nimport {createServer} from 'node:http';import {readFileSync} from 'node:fs';\nconst args=process.argv.slice(2);const value=k=>args[args.indexOf(k)+1];const key=readFileSync(value('--api-key-file'),'utf8').trim();const id=value('--alias');\nprocess.stdout.write('token='+key.slice(0,10));setImmediate(()=>process.stdout.write(key.slice(10)+'\\n'));\nconst server=createServer(async(req,res)=>{if(req.headers.authorization!=='Bearer '+key){res.writeHead(401);return res.end('{}');}let body='';for await(const c of req)body+=c;res.setHeader('Content-Type','application/json');if(req.url==='/v1/models')return res.end(JSON.stringify({data:[{id}]}));if(req.url==='/v1/chat/completions'&&JSON.parse(body).tools)return res.end(JSON.stringify({choices:[{message:{tool_calls:[{type:'function',function:{name:'report_test',arguments:JSON.stringify({result:'ok'})}}]}}]}));if(req.url==='/v1/chat/completions')return res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({worker:id,gpu:process.env.CUDA_VISIBLE_DEVICES,args})}}]}));res.writeHead(404);res.end('{}');});server.listen(Number(value('--port')),'127.0.0.1');process.on('SIGTERM',()=>server.close());\n`,
-    { mode: 0o700 },
-  );
+  const fake = await createFakeLlamaExecutable(temporary);
   const model = join(temporary, "fixture.gguf");
   await writeFile(model, "process fixture, not model weights");
   const ports = [await freePort(), await freePort()];
@@ -315,7 +426,8 @@ try {
     s.closeAllConnections();
     await new Promise((r) => s.close(r));
   }
-  await rm(temporary, { recursive: true, force: true });
+  if (process.env.E2E_KEEP) console.error("kept fixture dir:", temporary);
+  else await rm(temporary, { recursive: true, force: true });
 }
 await mkdir(".openbot-build", { recursive: true });
 const report = {

@@ -9,5 +9,13 @@
   "team_session_provisioning": "requires an authorized host session",
   "remote_mobile_access": "not implemented or verified",
   "powershell_execution": "not tested; runtime unavailable",
-  "repository_lint": "Biome 2.5.13 passed on package source and E2E script with repository config and rules"
+  "repository_lint": "Biome 2.5.13 passed on package source and E2E script with repository config and rules",
+  "http_bridge_implementation": "tools/openbot-support-bridge/server/http-bridge.mjs (loopback-only, timing-safe bearer auth, openbot:read/openbot:run scopes, idempotent task keys, bounded redacted logs, cancellation)",
+  "http_bridge_test": "node scripts/openbot-http-bridge-e2e.mjs",
+  "http_bridge_result": "passed",
+  "http_bridge_checks": 7,
+  "http_bridge_report": ".openbot-build/openbot-http-bridge-e2e.json",
+  "http_bridge_bind": "127.0.0.1 only; 0.0.0.0, ::, ::1, localhost and LAN hosts refused",
+  "http_bridge_remote_exposure": "not exposed; no tunnel, certificate or remote deployment configured",
+  "main_e2e_windows": "passed on win32 after adding owner-only ACL setup and a compiled fake llama launcher"
 }
