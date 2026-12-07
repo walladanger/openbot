@@ -79,7 +79,11 @@ Fixed log categories are main, providers, account, worker1, and worker2. OpenBot
 - Deduplicates task delivery by `Idempotency-Key` (or `requestId`). A replay returns `200` with `idempotentReplay: true`; a different payload for the same key returns `409 idempotency_conflict`. The request ledger stores no task text.
 - Bounds every response: log excerpts (`GET /v1/logs/<kind>?maxBytes=`) and tool output are truncated with `truncated: true`, and registered secrets plus bearer shapes are redacted before serialization.
 - Reconciles after reconnect: `GET /v1/tasks/<id>` reports `stale` when the upstream read fails and surfaces pending approvals read-only with `approvalBypassAllowed: false`.
-- Cancels idempotently through `POST /v1/tasks/<id>/cancel` and propagates to the automation delivery cancel endpoint when the delivery is still running.
+- Cancels idempotently through `POST /v1/tasks/<id>/cancel`. A cancellation is reported as
+  `cancelled: true` only after the host confirms it. When the upstream cancel fails, the
+  response says `cancelled: false`, `cancellationConfirmed: false` and `status: "unchanged"`,
+  the record is left untouched so live status keeps reconciling, and a later attempt can still
+  cancel the delivery.
 
 Routes: `GET /v1/status`, `GET /v1/agents`, `POST /v1/tasks`, `GET /v1/tasks/<id>`, `POST /v1/tasks/<id>/cancel`, `GET /v1/logs/<kind>`, `POST /v1/tools/<tool>`.
 
@@ -94,6 +98,9 @@ node scripts/openbot-support-bridge-e2e.mjs
 node scripts/openbot-http-bridge-e2e.mjs
 ```
 
+CI runs both scripts in the `support-bridge-e2e` job on `windows-latest` and
+uploads the `.openbot-build/*.json` reports.
+
 The script drives the real MCP process and persistent supervisor against authenticated Team/automation services and a fake llama executable. It writes `.openbot-build/openbot-support-bridge-e2e.json`. This is a process fixture test, not a live OpenBot or GPU test.
 
 | Stage | Verification |
@@ -102,7 +109,7 @@ The script drives the real MCP process and persistent supervisor against authent
 | Persistent workers | Two processes with distinct CUDA UUIDs, authenticated endpoints, reconnect, idempotent start, owned stop/restart/shutdown |
 | Routing and diagnostics | Stored receipts, delivery completion, bound local/Codex sends, log redaction |
 | Windows host | Pending: PowerShell execution, ACL checks, real CUDA runtime, model memory, real tool calling, actual profile setup |
-| Loopback HTTP bridge | 401/403 auth and scope isolation, Origin/Host rejection, loopback-only bind, opt-in boundary, idempotent delivery and conflict, bounded redacted logs, reconnect reconciliation, approval visibility, idempotent cancellation, CLI serve/status/shutdown |
+| Loopback HTTP bridge | 401/403 auth and scope isolation, Origin/Host rejection, loopback-only bind, opt-in boundary, idempotent delivery and conflict, bounded redacted logs, reconnect reconciliation, approval visibility, idempotent cancellation, host-confirmed-only cancellation, CLI serve/status/shutdown |
 | Remote ChatGPT/mobile | Pending: supported paired executor or authenticated remote transport; no remote endpoint is deployed |
 
 No OpenBot database migration, released Team wire change, application build, or main-branch edit is part of this package. The plugin uses Node standard modules only. Windows PowerShell and Bun are unavailable in the implementation workspace. PowerShell execution remains unverified. Biome 2.5.13 checks pass with the repository configuration and rules. Broad application checks belong to CI.

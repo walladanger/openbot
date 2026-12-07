@@ -26,9 +26,14 @@ const pass = (text) => {
   console.log(`ok - ${text}`);
 };
 
+function windowsSystemBinary(name) {
+  const root = process.env.SystemRoot || "C:\\Windows";
+  return join(root, "System32", name);
+}
+
 function restrictWindowsAcl(targetPath) {
   if (process.platform !== "win32") return;
-  const csv = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+  const csv = execFileSync(windowsSystemBinary("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     encoding: "utf8",
     windowsHide: true,
   }).trim();
@@ -36,7 +41,7 @@ function restrictWindowsAcl(targetPath) {
   assert.ok(sidMatch, `Unable to parse Windows SID from whoami output: ${csv}`);
   try {
     execFileSync(
-      "icacls.exe",
+      windowsSystemBinary("icacls.exe"),
       [targetPath, "/inheritance:r", "/grant:r", `*${sidMatch[1]}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F"],
       { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", windowsHide: true },
     );
@@ -57,6 +62,7 @@ async function listen(handler) {
 const automationToken = "automation-secret-fixture-123456789";
 let posts = 0;
 let upstreamCancels = 0;
+let upstreamCancelStatus = 200;
 let deliveryStatus = "completed";
 let pendingApprovals = [];
 const api = await listen(async (req, res) => {
@@ -88,6 +94,10 @@ const api = await listen(async (req, res) => {
   }
   if (req.method === "POST" && req.url.endsWith("/cancel")) {
     upstreamCancels++;
+    if (upstreamCancelStatus !== 200) {
+      res.writeHead(upstreamCancelStatus);
+      return res.end("{}");
+    }
     return res.end(JSON.stringify({ cancelled: true }));
   }
   if (req.url.includes("/deliveries/")) {
@@ -313,6 +323,37 @@ try {
   assert.equal(replayedCancel.payload.idempotentReplay, true);
   assert.equal(upstreamCancels, 1);
   pass("HTTP bridge reconciles state after reconnect, surfaces pending approvals read-only, and cancels idempotently");
+
+  // --- 5b. Cancellation is only reported once upstream confirms -------------
+  deliveryStatus = "running";
+  const unconfirmedSend = await bridgeFetch("/v1/tasks", {
+    method: "POST",
+    token: runToken,
+    body: { agentId: "admin", text: "Long job [stay-running-2]", requestId: "http-cancel-2" },
+  });
+  assert.equal(unconfirmedSend.status, 202);
+  upstreamCancelStatus = 503;
+  const unconfirmed = await bridgeFetch("/v1/tasks/http-cancel-2/cancel", { method: "POST", token: runToken });
+  assert.equal(unconfirmed.status, 200);
+  assert.equal(unconfirmed.payload.cancelled, false);
+  assert.equal(unconfirmed.payload.cancellationConfirmed, false);
+  assert.equal(unconfirmed.payload.upstreamCancelled, false);
+  assert.equal(unconfirmed.payload.status, "unchanged");
+
+  // The record keeps reconciling with the host instead of pretending to stop.
+  const stillLive = await bridgeFetch("/v1/tasks/http-cancel-2", { token: readToken });
+  assert.equal(stillLive.status, 200);
+  assert.equal(stillLive.payload.status, "running");
+  assert.equal(stillLive.payload.cancelledAt, null);
+
+  // A later attempt after the host recovers confirms the cancellation.
+  upstreamCancelStatus = 200;
+  const confirmedLater = await bridgeFetch("/v1/tasks/http-cancel-2/cancel", { method: "POST", token: runToken });
+  assert.equal(confirmedLater.status, 200);
+  assert.equal(confirmedLater.payload.cancelled, true);
+  assert.equal(confirmedLater.payload.cancellationConfirmed, true);
+  assert.equal((await bridgeFetch("/v1/tasks/http-cancel-2", { token: readToken })).payload.status, "cancelled");
+  pass("HTTP bridge reports cancellation only when upstream confirms it and keeps reconciling otherwise");
 
   // --- 6. Bounded, redacted log excerpts ------------------------------------
   const bounded = await bridgeFetch("/v1/logs/worker1?maxBytes=512", { token: readToken });

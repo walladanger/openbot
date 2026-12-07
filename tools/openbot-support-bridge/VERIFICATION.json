@@ -13,9 +13,11 @@
   "http_bridge_implementation": "tools/openbot-support-bridge/server/http-bridge.mjs (loopback-only, timing-safe bearer auth, openbot:read/openbot:run scopes, idempotent task keys, bounded redacted logs, cancellation)",
   "http_bridge_test": "node scripts/openbot-http-bridge-e2e.mjs",
   "http_bridge_result": "passed",
-  "http_bridge_checks": 7,
+  "http_bridge_checks": 8,
   "http_bridge_report": ".openbot-build/openbot-http-bridge-e2e.json",
   "http_bridge_bind": "127.0.0.1 only; 0.0.0.0, ::, ::1, localhost and LAN hosts refused",
   "http_bridge_remote_exposure": "not exposed; no tunnel, certificate or remote deployment configured",
-  "main_e2e_windows": "passed on win32 after adding owner-only ACL setup and a compiled fake llama launcher"
+  "main_e2e_windows": "passed on win32 after adding owner-only ACL setup and a compiled fake llama launcher",
+  "http_bridge_cancellation": "reports cancelled only when the host confirms; an unconfirmed attempt leaves the record reconciling",
+  "ci": "support-bridge-e2e job runs both scripts on windows-latest and uploads .openbot-build reports"
 }

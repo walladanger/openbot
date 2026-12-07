@@ -498,11 +498,27 @@ export async function startHttpBridge(options = {}) {
         }
         try {
           const upstreamCancelled = await tryUpstreamCancel(automationDir, entry.agentId, deliveryId);
+          if (!upstreamCancelled) {
+            // Never claim a cancellation the host did not confirm. The record
+            // is left untouched so live status keeps reconciling and a later
+            // retry can still cancel the running delivery.
+            return send(200, {
+              taskId,
+              agentId: entry.agentId,
+              deliveryId,
+              cancelled: false,
+              cancellationConfirmed: false,
+              upstreamCancelled: false,
+              status: "unchanged",
+              message: "Upstream did not confirm cancellation; the task may still be running.",
+              idempotentReplay: false,
+            });
+          }
           const cancelledAt = new Date().toISOString();
           const updated = {
             ...entry,
             cancelledAt,
-            upstreamCancelled,
+            upstreamCancelled: true,
           };
           const temp = `${file}.cancel.tmp`;
           await writeFile(temp, JSON.stringify(updated), { mode: 0o600 });
@@ -512,7 +528,8 @@ export async function startHttpBridge(options = {}) {
             agentId: entry.agentId,
             deliveryId,
             cancelled: true,
-            upstreamCancelled,
+            cancellationConfirmed: true,
+            upstreamCancelled: true,
             status: "cancelled",
             cancelledAt,
             idempotentReplay: false,

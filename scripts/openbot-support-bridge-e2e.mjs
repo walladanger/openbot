@@ -8,9 +8,14 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const root = resolve("tools/openbot-support-bridge");
+function windowsSystemBinary(name) {
+  const root = process.env.SystemRoot || "C:\\Windows";
+  return join(root, "System32", name);
+}
+
 function restrictWindowsAcl(targetPath) {
   if (process.platform !== "win32") return;
-  const csv = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+  const csv = execFileSync(windowsSystemBinary("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     encoding: "utf8",
     windowsHide: true,
   }).trim();
@@ -18,7 +23,7 @@ function restrictWindowsAcl(targetPath) {
   assert.ok(sidMatch, `Unable to parse Windows SID from whoami output: ${csv}`);
   try {
     execFileSync(
-      "icacls.exe",
+      windowsSystemBinary("icacls.exe"),
       [targetPath, "/inheritance:r", "/grant:r", `*${sidMatch[1]}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F"],
       { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", windowsHide: true },
     );
