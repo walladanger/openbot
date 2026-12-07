@@ -12,10 +12,11 @@ conversation, and provides local queues, file transfers, an embedded browser, an
 messaging in one desktop app.
 
 > [!WARNING]
-> OpenBot is a development preview. Agents currently run with `danger-full-access` and
-> `approvalPolicy: never`. They can read and modify files, run commands, use the network, and control
-> the embedded browser without per-action confirmations after the explicit first-launch consent.
-> Run only agents and tasks you trust, keep backups, and review [Security](#security) before use.
+> OpenBot is a development preview. A new agent on Windows starts in Workspace only, and a computer
+> with no saved approval file asks before a command (`approvalPolicy: on-request`). Full access is
+> an opt-in in agent settings. An agent that already has Full access keeps it and can run with
+> `danger-full-access`. Run only agents and tasks you trust, keep backups, and review
+> [Security](#security) before use.
 
 ## What works
 

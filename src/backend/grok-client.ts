@@ -26,7 +26,7 @@ export class GrokAgentClient extends AcpAgentClient {
   ) {
     super(cli, requestTimeoutMs, {
       provider: "grok",
-      flavor: DEFAULT_ACP_FLAVOR,
+      flavor: { ...DEFAULT_ACP_FLAVOR, streamAnswerBeforePromptReturns: true },
       ...(confinement
         ? {
             confine: (target) =>

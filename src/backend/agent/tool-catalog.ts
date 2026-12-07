@@ -17,25 +17,12 @@ export const BUILTIN_TOOL_CATALOG = [OPENBOT_DYNAMIC_TOOLS, ...BROWSER_DYNAMIC_T
   })),
 );
 
-const DIRECT_NAMES = new Set([
-  "ask_user",
-  "attach_files_to_response",
-  "list_agents",
-  "send_message",
-  "search_memories",
-  "routine_no_update",
-  "routine_report_failure",
-  "remember",
-  "forget_memory",
-  "react_to_user_message",
-  "request_api_key",
-  "suggest_marketplace_app",
-]);
+// A plain chat loads only these schemas. tool_search returns the rest, with their schemas, when
+// the request needs a file, a command, the browser, another agent, or a saved fact.
+const DIRECT_NAMES = new Set(["ask_user", "request_api_key", "routine_no_update", "routine_report_failure"]);
 
 const BROWSER_SCRIPT_TOOL = requireTool(`${OPENBOT_BROWSER_NAMESPACE}.run_script`);
 
-// Names keep the complete, stable catalog below 4,000 characters without schema duplication.
-const INITIAL_TOOL_CATALOG = BUILTIN_TOOL_CATALOG.map((tool) => tool.name).join(", ");
 const qualifiedName = z.string().trim().min(1).max(160);
 const searchQuery = z.string().trim().min(1).max(200);
 // Models often send one query string, so search accepts `query` as well as `queries`.
@@ -61,7 +48,8 @@ export const VISIBLE_TOOL_DEFINITIONS = [
   ...OPENBOT_TOOL_DEFINITIONS.filter((tool) => DIRECT_NAMES.has(tool.name)),
   {
     name: "tool_search",
-    description: `Find built-in tools by keywords or qualified name. Pass queries (an array) or query (one string). Returns names and short descriptions, default 5, maximum 10. The strongest matches also include inputSchema and guidance, ready for tool_call. Describe other results before first use. Catalog: ${INITIAL_TOOL_CATALOG}`,
+    description:
+      "Find a built-in tool by a short capability phrase. Pass query or queries. Returns names and short descriptions, default 5, maximum 10. The strongest matches include inputSchema and guidance. Call tool_describe before the first use of any other result. Do not guess tool names.",
     shape: searchShape,
   },
   {

@@ -188,6 +188,8 @@ interface ActiveTurn {
   reasoningItemId: string;
   /** Text held back from the reader until a step boundary or the end of the turn classifies it. */
   text: string;
+  /** True after the answer item has opened, so later deltas update that item. */
+  answerStreamOpen: boolean;
   /** Every assistant character this turn has produced, which is what a repeat is measured against. */
   seenText: string;
   /** What the narration already took, which the answer can no longer be rewritten over. */
@@ -628,9 +630,7 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
         ];
         const supportedReasoningEfforts =
           discoveredReasoningEfforts.length > 0 ? discoveredReasoningEfforts : ["medium" as const];
-        const defaultReasoningEffort = supportedReasoningEfforts.includes("high")
-          ? "high"
-          : (supportedReasoningEfforts[0] ?? "medium");
+        const defaultReasoningEffort = claudeDefaultReasoningEffort(supportedReasoningEfforts);
         effortCapabilities.set(
           id,
           model.supportsEffort === false
@@ -1079,6 +1079,7 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
       itemId: `${turnId}:assistant`,
       reasoningItemId: `${turnId}:reasoning`,
       text: "",
+      answerStreamOpen: false,
       seenText: "",
       publishedText: "",
       lastNarration: null,
@@ -1601,12 +1602,26 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
     });
   }
 
-  /* Claude cannot say which text is its answer while the text arrives: the narration before a tool
-     call reads the same as the reply that ends the turn. Hold it here instead of streaming it into
-     the answer item, where every word of it drew a chat bubble that the end of the turn rewrote. */
+  /* Stream the answer as it arrives, the same way an OpenCode turn does. A later tool call
+     completes this item as commentary and the next text opens a new answer item. */
   #bufferText(runtime: ThreadRuntime, delta: string): void {
     const turn = runtime.activeTurn;
     if (!turn || !delta) return;
+    if (!turn.answerStreamOpen) {
+      turn.answerStreamOpen = true;
+      this.emit("notification", {
+        method: "item/started",
+        params: {
+          threadId: runtime.id,
+          turnId: turn.id,
+          item: { id: turn.itemId, type: "agentMessage", phase: "final_answer" },
+        },
+      });
+    }
+    this.emit("notification", {
+      method: "item/agentMessage/delta",
+      params: { threadId: runtime.id, turnId: turn.id, itemId: turn.itemId, delta },
+    });
     turn.text += delta;
     turn.seenText += delta;
   }
@@ -1672,7 +1687,7 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
     const turn = runtime.activeTurn;
     if (!turn?.text) return;
     const text = turn.text;
-    const id = `${turn.id}:narration:${turn.narrationCount}`;
+    const id = turn.answerStreamOpen ? turn.itemId : `${turn.id}:narration:${turn.narrationCount}`;
     this.emit("notification", {
       method: "item/completed",
       params: {
@@ -1681,6 +1696,10 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
         item: { id, type: "agentMessage", phase: "commentary", text },
       },
     });
+    if (turn.answerStreamOpen) {
+      turn.answerStreamOpen = false;
+      turn.itemId = `${turn.id}:assistant:${turn.narrationCount + 1}`;
+    }
     turn.lastNarration = { id, text };
     turn.narrationCount += 1;
     turn.publishedText += text;
@@ -2352,8 +2371,16 @@ function normalizeClaudeModel(model: string): string {
   return model.startsWith("claude-") ? model : defaultProviderModel("claude");
 }
 
-function normalizeClaudeEffort(effort: string): ClaudeEffort {
-  return isOneOf(CLAUDE_EFFORTS, effort) ? effort : "high";
+/** A new Claude model starts at low when the model allows it. Discovery must not pick high on its own. */
+export function claudeDefaultReasoningEffort(supported: readonly string[]): ClaudeEffort {
+  if (supported.includes("low")) return "low";
+  if (supported.includes("medium")) return "medium";
+  const first = supported.find((effort): effort is ClaudeEffort => isOneOf(CLAUDE_EFFORTS, effort));
+  return first ?? "low";
+}
+
+export function normalizeClaudeEffort(effort: string): ClaudeEffort {
+  return isOneOf(CLAUDE_EFFORTS, effort) ? effort : "low";
 }
 
 function isUuid(value: string): value is UUID {

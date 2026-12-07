@@ -37,6 +37,14 @@ export const AGENT_ACCESS_MODES = ["full", "workspace"] as const;
 export type AgentAccess = (typeof AGENT_ACCESS_MODES)[number];
 export const DEFAULT_AGENT_ACCESS: AgentAccess = "full";
 
+/**
+ * The access a new agent starts with. Windows starts in the workspace sandbox. Full access stays
+ * an opt-in in agent settings. A stored agent with no access field keeps {@link DEFAULT_AGENT_ACCESS}.
+ */
+export function defaultAgentAccessForPlatform(platform: string): AgentAccess {
+  return platform === "win32" ? "workspace" : DEFAULT_AGENT_ACCESS;
+}
+
 export function isAgentAccess(value: unknown): value is AgentAccess {
   return isOneOf(AGENT_ACCESS_MODES, value);
 }
