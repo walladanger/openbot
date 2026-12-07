@@ -5,6 +5,7 @@ import type { CustomProviderReasoningEffort } from "@openbot/contracts/ipc";
 import { Effect } from "effect";
 import {
   type CustomProviderConfig,
+  customModelContextWindow,
   customModelOutputLimit,
   customProviderSecretValues,
   isMistralApi,
@@ -124,7 +125,7 @@ function payload(endpoint: CustomProviderConfig): EndpointPayload {
     authHeader: piApi.api === "openai-completions" && Boolean(endpoint.apiKey),
     headers: Object.fromEntries(endpoint.headers.map((header) => [header.name, header.value])),
     models: endpoint.models.map((model) => {
-      const contextWindow = model.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+      const contextWindow = customModelContextWindow(endpoint, model) ?? DEFAULT_CONTEXT_WINDOW;
       return {
         id: model.id,
         name: model.name,

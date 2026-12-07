@@ -21,26 +21,8 @@ export const BUILTIN_TOOL_CATALOG = [OPENBOT_DYNAMIC_TOOLS, ...BROWSER_DYNAMIC_T
   })),
 );
 
-const DIRECT_NAMES = new Set([
-  "ask_user",
-  "ask_ui",
-  "attach_files_to_response",
-  "list_agents",
-  "send_message",
-  "start_task",
-  "message_task",
-  "close_task",
-  "search_memories",
-  "routine_no_update",
-  "routine_report_failure",
-  "remember",
-  "forget_memory",
-  "react_to_user_message",
-  "request_api_key",
-  "suggest_marketplace_app",
-  "generate_image",
-  "generate_video",
-]);
+// A plain chat loads only these schemas. tool_search returns the rest when the request needs them.
+const DIRECT_NAMES = new Set(["ask_user", "ask_ui", "request_api_key", "routine_no_update", "routine_report_failure"]);
 
 const BROWSER_SCRIPT_TOOL = requireTool(`${OPENBOT_BROWSER_NAMESPACE}.run_script`);
 
@@ -49,12 +31,6 @@ const DIRECT_BROWSER_NAMES: ReadonlySet<string> = new Set(["open", "list_tabs", 
 export const DIRECT_BROWSER_TOOL_DEFINITIONS = BROWSER_TOOL_DEFINITIONS.filter((definition) =>
   DIRECT_BROWSER_NAMES.has(definition.name),
 );
-
-const DIRECT_BROWSER_DYNAMIC_TOOLS = BROWSER_DYNAMIC_TOOLS.map((namespace) => ({
-  ...namespace,
-  description: "OpenBot's private, persistent browser. Run the other openbot_browser tools with openbot.tool_call.",
-  tools: namespace.tools.filter((tool) => DIRECT_BROWSER_NAMES.has(tool.name)),
-}));
 
 const OWN_WEB_SEARCH_PROVIDERS: ReadonlySet<AgentProviderId> = new Set([
   "codex",
@@ -115,12 +91,12 @@ const kimiCallShape = {
 const TOOL_SEARCH_DESCRIPTION =
   "Find built-in tools by keywords or qualified name: queries (array) or query. Returns short descriptions, default 5, max 10; the best matches also give inputSchema and guidance. Run found tools with tool_call, not directly. Describe others before use.";
 
-function toolDefinitions(catalog: typeof BUILTIN_TOOL_CATALOG) {
+function toolDefinitions() {
   return [
     ...OPENBOT_TOOL_DEFINITIONS.filter((tool) => DIRECT_NAMES.has(tool.name)),
     {
       name: "tool_search",
-      description: `${TOOL_SEARCH_DESCRIPTION} Catalog: ${catalogNames(catalog)}`,
+      description: TOOL_SEARCH_DESCRIPTION,
       shape: searchShape,
     },
     {
@@ -150,12 +126,11 @@ function dynamicTools(definitions: ReturnType<typeof toolDefinitions>) {
         inputSchema: advertisedJsonSchema(z.strictObject(definition.shape)),
       })),
     },
-    ...DIRECT_BROWSER_DYNAMIC_TOOLS,
   ];
 }
 
-const ALL_TOOL_DEFINITIONS = toolDefinitions(BUILTIN_TOOL_CATALOG);
-const OWN_WEB_SEARCH_TOOL_DEFINITIONS = toolDefinitions(OWN_WEB_SEARCH_CATALOG);
+const ALL_TOOL_DEFINITIONS = toolDefinitions();
+const OWN_WEB_SEARCH_TOOL_DEFINITIONS = toolDefinitions();
 const ALL_DYNAMIC_TOOLS = dynamicTools(ALL_TOOL_DEFINITIONS);
 const OWN_WEB_SEARCH_DYNAMIC_TOOLS = dynamicTools(OWN_WEB_SEARCH_TOOL_DEFINITIONS);
 const KIMI_DYNAMIC_TOOLS = dynamicTools(
@@ -192,7 +167,7 @@ const ANTIGRAVITY_DISCOVERY_TOOLS: DynamicToolNamespace["tools"] = [
   },
 ];
 
-const ANTIGRAVITY_DYNAMIC_TOOLS = dynamicTools(toolDefinitions(catalogFor("antigravity"))).map((namespace) =>
+const ANTIGRAVITY_DYNAMIC_TOOLS = dynamicTools(toolDefinitions()).map((namespace) =>
   namespace.name === OPENBOT_DYNAMIC_TOOLS.name
     ? {
         ...namespace,

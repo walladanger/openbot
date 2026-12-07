@@ -9,13 +9,13 @@ export const CHANNEL_REPORTING_MODES = [
     id: "minimal",
     label: "Minimal — results and blockers",
     policy:
-      "Reporting (minimal): Investigate fully; report only completed results, critical risks, blockers and required approvals. Aim for 60 words. No routine narration. Lead consolidates delegated results.",
+      "Reporting (minimal): Report only completed results, critical risks, blockers and required approvals. Aim for 60 words. No routine narration. Lead consolidates delegated results.",
   },
   {
     id: "concise",
     label: "Concise — milestone updates",
     policy:
-      "Reporting (concise): Investigate fully. Limit routine updates to 150 words, only at meaningful milestones. Lead consolidates results; report changes, blockers, next steps and links. Omit repetition.",
+      "Reporting (concise): Limit routine updates to 150 words, only at meaningful milestones. Lead consolidates results; report changes, blockers, next steps and links. Omit repetition.",
   },
   {
     id: "standard",

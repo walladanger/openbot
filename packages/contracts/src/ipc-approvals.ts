@@ -80,6 +80,17 @@ export const DEFAULT_APPROVAL_AUTOMATION_PREFERENCE: ApprovalAutomationPreferenc
   autoApproveOverrides: {},
 };
 
+/**
+ * The preference when this computer has no saved file. Windows asks before an action. Other
+ * platforms keep the previous default. A saved file is left as the user set it.
+ */
+export function defaultApprovalAutomationForPlatform(platform: string): ApprovalAutomationPreference {
+  return {
+    defaultAutoApprove: platform !== "win32",
+    autoApproveOverrides: {},
+  };
+}
+
 export function isApprovalAutomationPreference(value: unknown): value is ApprovalAutomationPreference {
   if (!isDynamicRecord(value) || !isBoolean(value.defaultAutoApprove)) return false;
   if (!isDynamicRecord(value.autoApproveOverrides)) return false;
