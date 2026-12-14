@@ -56,6 +56,7 @@ import { AgentInformation } from "@/features/agents/components/agent-information
 import { AgentInstructionsFileEditor } from "@/features/agents/components/agent-instructions-file";
 import { type AgentPhotoDraft, AgentPhotoPicker } from "@/features/agents/components/agent-photo-picker";
 import { AgentPublish } from "@/features/agents/components/agent-publish";
+import { AgentQuickRuntime } from "@/features/agents/components/agent-quick-runtime";
 import { AgentRuntimeFields, useProviderAccounts } from "@/features/agents/components/agent-runtime-fields";
 import { AgentSessionSettingsSection } from "@/features/agents/components/agent-session-settings";
 import { AgentSharedTables } from "@/features/agents/components/agent-shared-tables";
@@ -163,6 +164,7 @@ function AgentForm({
     canManageAgentBuiltinMemory,
     canManageBrowserProfiles,
     canManageAgentFolders,
+    canManageProviderAccounts,
     canSetAgentNotificationLevel,
   } = useMobileWorkspace();
   const queryClient = useQueryClient();
@@ -193,7 +195,10 @@ function AgentForm({
   const [saving, setSaving] = useState(false);
   const pending = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const { queryKey: accountsKey, accounts: hostAccounts } = useProviderAccounts(agent, available && page === "runtime");
+  const { queryKey: accountsKey, accounts: hostAccounts } = useProviderAccounts(
+    agent,
+    available && (page === "info" || page === "runtime"),
+  );
   const [account, setAccount] = useState<string | undefined>();
   const queued = agent.pendingRuntime;
   const savedProvider = queued?.provider ?? agent.provider;
@@ -343,34 +348,62 @@ function AgentForm({
       ) : null}
       {page === "info" ? (
         <>
-          <View className="gap-6">
-            <Pressable
-              className="self-center"
-              accessibilityRole="button"
-              accessibilityLabel={t("mobile.agent.edit.appearance")}
-              onPress={() => {
-                void haptics.impact("soft");
-                router.push({
-                  pathname: "/agent-info/[agentId]/appearance",
-                  params: { agentId: agent.id, serverId: agent.serverId },
-                });
-              }}
+          <Pressable
+            className="self-center"
+            accessibilityRole="button"
+            accessibilityLabel={t("mobile.agent.edit.appearance")}
+            onPress={() => {
+              void haptics.impact("soft");
+              router.push({
+                pathname: "/agent-info/[agentId]/appearance",
+                params: { agentId: agent.id, serverId: agent.serverId },
+              });
+            }}
+          >
+            <BloubAvatarPreview
+              agentId={agent.id}
+              serverId={agent.serverId}
+              seed={avatarSeed}
+              hue={avatarHue}
+              color={avatarColor}
+              size={112}
+            />
+            <View
+              className={`absolute size-9 items-center justify-center rounded-full border-4 border-sheet bg-grouped ${agent.avatarUrl ? "right-0 bottom-0" : "right-3 bottom-3"}`}
             >
-              <BloubAvatarPreview
-                agentId={agent.id}
-                serverId={agent.serverId}
-                seed={avatarSeed}
-                hue={avatarHue}
-                color={avatarColor}
-                size={112}
-              />
-              <View
-                className={`absolute size-9 items-center justify-center rounded-full border-4 border-sheet bg-grouped ${agent.avatarUrl ? "right-0 bottom-0" : "right-3 bottom-3"}`}
-              >
-                <Pencil color={foreground} size={14} />
-              </View>
-            </Pressable>
+              <Pencil color={foreground} size={14} />
+            </View>
+          </Pressable>
+          <AgentQuickRuntime
+            agentId={agent.id}
+            serverId={agent.serverId}
+            available={available}
+            saving={saving}
+            canManageAccounts={canManageProviderAccounts(agent.serverId)}
+            provider={provider}
+            model={edits.model ?? savedModel}
+            accountId={account ?? savedAccount}
+            accounts={providerAccounts}
+            onProviderChange={(option) => {
+              change({ provider: option.provider, model: option.id, reasoningEffort: option.defaultReasoningEffort });
+              setAccount(undefined);
+            }}
+            onModelChange={(option) => {
+              const effort = edits.reasoningEffort ?? savedEffort;
+              change({
+                model: option.id,
+                reasoningEffort:
+                  effort && option.supportedReasoningEfforts.includes(effort) ? effort : option.defaultReasoningEffort,
+              });
+            }}
+            onAccountChange={(value) => {
+              setAccount(value);
+              setError(null);
+            }}
+          />
+          <View className="gap-2">
             <SheetFormField
+              compact
               label={t("mobile.agent.form.name")}
               appearance="soft"
               autoCapitalize="words"
@@ -380,26 +413,27 @@ function AgentForm({
               error={triedSave && nameMissing ? t("mobile.agent.add.nameRequired") : undefined}
               onChangeText={(value) => change({ name: value })}
             />
+            <SheetFormField
+              compact
+              label={t("mobile.agent.edit.title")}
+              appearance="soft"
+              placeholder={t("mobile.agent.edit.titlePlaceholder")}
+              maxLength={INPUT_LIMITS.agentTitle}
+              value={title}
+              editable={!saving}
+              onChangeText={(value) => change({ title: value })}
+            />
+            <SheetFormField
+              label={t("mobile.agent.edit.description")}
+              appearance="soft"
+              placeholder={t("mobile.agent.edit.descriptionPlaceholder")}
+              multiline
+              value={description}
+              editable={!saving}
+              onChangeText={(value) => change({ description: value })}
+            />
+            <InstructionsLimit text={description} />
           </View>
-          <SheetFormField
-            label={t("mobile.agent.edit.title")}
-            appearance="soft"
-            placeholder={t("mobile.agent.edit.titlePlaceholder")}
-            maxLength={INPUT_LIMITS.agentTitle}
-            value={title}
-            editable={!saving}
-            onChangeText={(value) => change({ title: value })}
-          />
-          <SheetFormField
-            label={t("mobile.agent.edit.description")}
-            appearance="soft"
-            placeholder={t("mobile.agent.edit.descriptionPlaceholder")}
-            multiline
-            value={description}
-            editable={!saving}
-            onChangeText={(value) => change({ description: value })}
-          />
-          <InstructionsLimit text={description} />
         </>
       ) : null}
       {page === "appearance" ? (
@@ -523,7 +557,7 @@ function AgentForm({
           <SettingsSection title={t("mobile.agent.groups.brain")}>
             <SettingsRow
               leading={<RowIcon icon={Cpu} />}
-              supportingText={savedModel}
+              supportingText={edits.model ?? savedModel}
               onPress={() =>
                 router.push({
                   pathname: "/agent-info/[agentId]/runtime",

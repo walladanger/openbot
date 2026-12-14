@@ -10,13 +10,13 @@ import { useAppForeground } from "@/shared/lib/use-app-foreground";
 
 const MACHINE_REFRESH_MS = 5_000;
 
-export function useMachineMetrics(serverId: string) {
+export function useMachineMetrics(serverId: string, enabled = true) {
   const available = useMobileWorkspaceSelector((workspace) => workspace.canReadMachineMetrics(serverId));
   const { loadMachineMetrics } = useMobileWorkspaceActions();
   const queryScope = useQueryScope();
   const focused = useIsFocused();
   const foreground = useAppForeground();
-  const live = available && focused && foreground;
+  const live = enabled && available && focused && foreground;
   const query = useQuery({
     queryKey: queryKeys.machineMetrics(queryScope, serverId),
     queryFn: () => loadMachineMetrics(serverId),

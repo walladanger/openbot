@@ -29,6 +29,7 @@ import type { GalleryTile } from "../model/image-gallery-layout";
 import { storeImageGallery } from "../model/image-gallery-store";
 import {
   dragPose,
+  fanSpan,
   frontSlot,
   shouldThrow,
   stackDepth,
@@ -45,8 +46,9 @@ import { UPLOAD_BLUR_RADIUS, useUploadReveal } from "./upload-progress";
 const TILE_RADIUS = 10;
 const CARD_WIDTH = 196;
 const CARD_HEIGHT = 252;
-const SPREAD = 20;
-const LIFT = 14;
+/** Room above and below the front card for the arc and the corners of rotated back cards. */
+const FAN_TOP = 26;
+const FAN_BOTTOM = 40;
 const ACTION_ICON_INSET = 11;
 const STACK_SPRING = { damping: 30, stiffness: 260, mass: 1, overshootClamping: true } as const;
 const SETTLE_SPRING = { damping: 26, stiffness: 320, mass: 1 } as const;
@@ -72,10 +74,12 @@ export function ChatImageGallery({
   const muted = useThemeColor("muted");
   const reduced = useReducedMotion();
   const { width } = useWindowDimensions();
-  const cardWidth = Math.min(CARD_WIDTH, Math.min(MAX_FRAME_WIDTH, width - 80) - SPREAD * 2);
   const count = attachments.length;
-  const keys = attachments.map((attachment) => attachment.id);
   const mirror = (alignment === "right" ? -1 : 1) * END_X;
+  const fan = fanSpan(count);
+  const cardWidth = Math.min(CARD_WIDTH, Math.min(MAX_FRAME_WIDTH, width - 80) - fan);
+  const cardLeft = mirror < 0 ? fan : 0;
+  const keys = attachments.map((attachment) => attachment.id);
   const viewer = useChatImageSource(null, 0);
   const hiddenSource = viewer.hiddenSource;
   const position = useSharedValue(0);
@@ -182,7 +186,7 @@ export function ChatImageGallery({
 
   const frontAttachment = attachments[front] ?? attachments[0];
   return (
-    <View style={{ width: cardWidth + SPREAD * 2 }} className="gap-1">
+    <View style={{ width: cardWidth + fan }} className="gap-1">
       <GestureDetector gesture={Gesture.Race(pan, tap)}>
         <View
           collapsable={false}
@@ -198,7 +202,7 @@ export function ChatImageGallery({
             else if (action === "increment") scheduleOnUI(throwFront, mirror, 0, 0);
             else scheduleOnUI(bringBack);
           }}
-          style={{ width: cardWidth + SPREAD * 2, height: CARD_HEIGHT + LIFT * 2 }}
+          style={{ width: cardWidth + fan, height: CARD_HEIGHT + FAN_TOP + FAN_BOTTOM }}
         >
           {attachments.map((attachment, slot) => (
             <StackCard
@@ -209,6 +213,7 @@ export function ChatImageGallery({
               upload={uploads?.[slot]}
               count={count}
               width={cardWidth}
+              left={cardLeft}
               reduced={reduced}
               mirror={mirror}
               motion={motion}
@@ -250,6 +255,7 @@ function StackCard({
   upload,
   count,
   width,
+  left,
   reduced,
   mirror,
   motion,
@@ -261,6 +267,7 @@ function StackCard({
   upload?: number;
   count: number;
   width: number;
+  left: number;
   reduced: boolean;
   mirror: number;
   motion: StackMotion;
@@ -309,8 +316,8 @@ function StackCard({
       style={[
         {
           position: "absolute",
-          left: SPREAD,
-          top: LIFT,
+          left,
+          top: FAN_TOP,
           width,
           height: CARD_HEIGHT,
           borderRadius: FRAME_RADIUS,

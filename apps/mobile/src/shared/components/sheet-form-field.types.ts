@@ -16,6 +16,7 @@ export interface SheetFormFieldProps {
   multiline?: boolean;
   tall?: boolean;
   appearance?: "default" | "soft";
+  compact?: boolean;
   hideLabel?: boolean;
   textAlign?: "left" | "center" | "right";
   onChangeText: (value: string) => void;
