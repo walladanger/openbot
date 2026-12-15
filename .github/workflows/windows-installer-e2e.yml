@@ -49,8 +49,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p .openbot-build/installers
-          gh release download "v$EARLIER_VERSION" -R "$GITHUB_REPOSITORY" -p "OpenBot-$EARLIER_VERSION-x64.exe" -D .openbot-build/installers
-          gh release download "v$APP_VERSION" -R "$GITHUB_REPOSITORY" -p "OpenBot-$APP_VERSION-x64.exe" -D .openbot-build/installers
+          repo="$GITHUB_REPOSITORY"
+          if ! gh release view "v$EARLIER_VERSION" -R "$repo" >/dev/null 2>&1; then
+            repo="nightly-labs/openbot"
+            unset GH_TOKEN
+          fi
+          gh release download "v$EARLIER_VERSION" -R "$repo" -p "OpenBot-$EARLIER_VERSION-x64.exe" -D .openbot-build/installers
+          gh release download "v$APP_VERSION" -R "$repo" -p "OpenBot-$APP_VERSION-x64.exe" -D .openbot-build/installers
 
       - name: Build the installer of this pull request
         shell: bash
