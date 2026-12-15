@@ -1,4 +1,4 @@
-# OpenBot Support Bridge 0.2.0
+# OpenBot Support Bridge 0.2.1
 
 Private local MCP plugin for a Windows OpenBot host. The first implementation stage is two local workers, one per RTX 3090, with Codex as the lead or on-demand support. This package has no hosted MCP endpoint. Uploading it to ChatGPT does not connect an Android session to the PC.
 
@@ -47,6 +47,20 @@ The released Team provider-save contract drops contextWindow and cannot choose P
 After verification the support agent writes `agents.json` with `codexId`, `worker1`, and `worker2`. External bridge task dispatch also needs a human to enable Local scripts on those agents. Native OpenBot delegation uses its own authenticated tools. Codex coordinates only while a signed-in agent session is available; this bridge does not provide an always-running cloud model. No scheduled routines or automatic GitHub review changes are added.
 
 ## Connection and diagnostics
+
+In `connection_status`, inspect `automationDetails.state` and its hint. The
+states distinguish missing setup, an invalid loopback URL, credential access
+errors, denied requests, an unavailable service, and a connected API. A
+connected API can still report zero opted-in agents. The diagnostic never
+returns credentials or raw service errors.
+
+The server speaks MCP over stdio and can be launched by other compatible MCP
+clients on the OpenBot host. Its operations target OpenBot's Local scripts and
+Team APIs. MCP does not automatically provide a reverse connection to a client.
+An OpenBot-to-Codex task can use the configured signed-in Codex agent. Direct
+control of the ChatGPT web interface is outside this bridge. Supporting another
+agent backend requires an adapter for that backend's authenticated task and
+status API. Keep each direction independently authorized.
 
 Install or reload the private plugin in a supported local ChatGPT/Codex executor on the PC. Run connection_status, list_agents, and inference_status. The local automation URL and token are read on each request from `%APPDATA%\OpenBot\automation`, or `OPENBOT_AUTOMATION_DIR`. Rotated credentials are not cached as connection state.
 
