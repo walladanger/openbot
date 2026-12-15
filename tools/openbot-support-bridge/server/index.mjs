@@ -139,7 +139,7 @@ async function handle(message) {
           ? message.params.protocolVersion
           : "2025-06-18",
         capabilities: { tools: {} },
-        serverInfo: { name: "openbot-support-bridge", version: "0.2.0" },
+        serverInfo: { name: "openbot-support-bridge", version: "0.2.1" },
       });
     case "ping":
       return reply({});
