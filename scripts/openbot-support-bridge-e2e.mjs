@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -9,6 +9,15 @@ import { createInterface } from "node:readline";
 
 const root = resolve("tools/openbot-support-bridge");
 const temporary = await mkdtemp(join(tmpdir(), "openbot-bridge-e2e-"));
+// The production bridge verifies Windows ACLs. Give the isolated fixture
+// directory the same restricted permissions before creating credentials.
+if (process.platform === "win32") {
+  const sid = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], { encoding: "utf8", windowsHide: true }).trim();
+  if (!/^S-1-\d+(?:-\d+)+$/.test(sid)) throw Error("Could not determine fixture owner SID.");
+  execFileSync("icacls.exe", [temporary, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`,
+    "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"], { windowsHide: true, stdio: "pipe" });
+}
 const support = join(temporary, "support");
 const automation = join(temporary, "automation");
 await mkdir(support, { mode: 0o700 });
@@ -185,10 +194,13 @@ try {
     { mode: 0o600 },
   );
   let c = client();
-  assert.equal((await c.rpc("initialize", { protocolVersion: "2025-06-18" })).result.serverInfo.version, "0.2.0");
+  assert.equal((await c.rpc("initialize", { protocolVersion: "2025-06-18" })).result.serverInfo.version, "0.2.1");
   const tools = (await c.rpc("tools/list")).result.tools;
   assert.ok(tools.some((t) => t.name === "inference_start"));
   assert.ok(!tools.some((t) => /approval.*respond/.test(t.name)));
+  const status = await c.tool("connection_status");
+  assert.equal(status.automationDetails.state, "connected");
+  assert.equal(status.automationDetails.agentCount, 2);
   await c.tool("send_task", { agent_id: "../escape", text: "test", request_id: "one" }, true);
   await c.tool("list_agents", { unexpected: "test" }, true);
   assert.equal((await c.tool("list_agents")).length, 2);
@@ -329,3 +341,4 @@ const report = {
 };
 await writeFile(".openbot-build/openbot-support-bridge-e2e.json", JSON.stringify(report, null, 2));
 /* Machine-readable: E2E verification report. */ process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+
