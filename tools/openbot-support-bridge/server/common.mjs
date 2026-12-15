@@ -13,7 +13,7 @@ async function checkWindowsAcl(file) {
   const stamp = `${info.ctimeMs}:${info.mtimeMs}`;
   if (aclCache.get(file) === stamp) return;
   const script =
-    '$ErrorActionPreference="Stop"; $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl=Get-Acl -LiteralPath $env:OPENBOT_ACL_TARGET; foreach($rule in $acl.Access){if($rule.AccessControlType -eq "Allow"){ $sid=$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value; if($sid -ne $me -and $sid -ne "S-1-5-18" -and $sid -ne "S-1-5-32-544"){exit 12}}}';
+    '$ErrorActionPreference="Stop"; $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $p=$env:OPENBOT_ACL_TARGET; if([IO.Directory]::Exists($p)){$acl=[IO.Directory]::GetAccessControl($p)}else{$acl=[IO.File]::GetAccessControl($p)}; foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){if($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow){$sid=$rule.IdentityReference.Value; if($sid -ne $me -and $sid -ne "S-1-5-18" -and $sid -ne "S-1-5-32-544"){exit 12}}}';
   try {
     await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
       windowsHide: true,
