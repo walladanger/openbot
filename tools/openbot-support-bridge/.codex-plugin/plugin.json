@@ -9,7 +9,7 @@
     "shortDescription": "Connect to local OpenBot"
   },
   "name": "openbot-support-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local, authenticated OpenBot agent task bridge using the documented Local scripts API.",
   "author": {
     "name": "Warwick  Bartrum",
