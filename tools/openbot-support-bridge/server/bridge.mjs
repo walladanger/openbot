@@ -15,6 +15,7 @@ import {
 } from "./common.mjs";
 import { ensureSupervisor, supervisorCall } from "./supervisor.mjs";
 import { teamRequest } from "./team.mjs";
+import { inspectAutomation } from "./automation-diagnostics.mjs";
 export const validateOrigin = origin;
 export const defaultDir = () =>
   process.env.OPENBOT_AUTOMATION_DIR ||
@@ -146,16 +147,14 @@ export async function callTool(name, a = {}, automationDir = defaultDir()) {
     case "pending_requests":
       return automation(`/v1/agents/${identifier(a.agent_id)}/pending`, {}, automationDir);
     case "connection_status": {
+      const automationDetails = await inspectAutomation(automationDir);
       const result = {
-        local: "unavailable",
+        local: automationDetails.state === "connected" ? "connected" : "unavailable",
+        automationDetails,
         team: "unavailable",
         inference: "not-running",
         hostTest: "requires-live-Windows-host",
       };
-      try {
-        await automation("/v1/agents", {}, automationDir);
-        result.local = "connected";
-      } catch {}
       try {
         await teamRequest("/v1/agents");
         result.team = "connected";
