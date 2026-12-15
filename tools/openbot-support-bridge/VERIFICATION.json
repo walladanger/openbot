@@ -9,5 +9,13 @@
   "team_session_provisioning": "requires an authorized host session",
   "remote_mobile_access": "not implemented or verified",
   "powershell_execution": "not tested; runtime unavailable",
-  "repository_lint": "Biome 2.5.13 passed on package source and E2E script with repository config and rules"
+  "repository_lint": "Biome 2.5.13 passed on package source and E2E script with repository config and rules",
+  "connection_diagnostics": {
+    "version": "0.2.1",
+    "unit_tests": "node --test server/automation-diagnostics.test.mjs: 4 passed",
+    "syntax_check": "node --check server/bridge.mjs and server/index.mjs passed",
+    "windows_fixture": "Blocked in Codex sandbox by additional AppContainer ACL identity; production check rejects it",
+    "live_openbot": "Not connected. No automation directory in execution environment",
+    "next": "Run process fixture on a standard Windows host and verify installed plugin with Local scripts enabled"
+  }
 }
