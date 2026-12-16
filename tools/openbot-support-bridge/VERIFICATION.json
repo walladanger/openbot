@@ -1,0 +1,23 @@
+{
+  "source_base": "21369e1eec420772a7db9f6bbfeae2ef9b3ab83a",
+  "branch": "feature/openbot-support-bridge-local-inference",
+  "test": "node scripts/openbot-support-bridge-e2e.mjs",
+  "process_fixture_result": "passed",
+  "live_windows": "not tested",
+  "real_cuda_models": "not tested",
+  "real_openbot_profiles": "not configured from this workspace",
+  "team_session_provisioning": "requires an authorized host session",
+  "remote_mobile_access": "not implemented or verified",
+  "powershell_execution": "not tested; runtime unavailable",
+  "repository_lint": "Biome 2.5.13 passed on package source and E2E script with repository config and rules",
+  "http_bridge_implementation": "tools/openbot-support-bridge/server/http-bridge.mjs (loopback-only, timing-safe bearer auth, openbot:read/openbot:run scopes, idempotent task keys, bounded redacted logs, cancellation)",
+  "http_bridge_test": "node scripts/openbot-http-bridge-e2e.mjs",
+  "http_bridge_result": "passed",
+  "http_bridge_checks": 8,
+  "http_bridge_report": ".openbot-build/openbot-http-bridge-e2e.json",
+  "http_bridge_bind": "127.0.0.1 only; 0.0.0.0, ::, ::1, localhost and LAN hosts refused",
+  "http_bridge_remote_exposure": "not exposed; no tunnel, certificate or remote deployment configured",
+  "main_e2e_windows": "passed on win32 after adding owner-only ACL setup and a compiled fake llama launcher",
+  "http_bridge_cancellation": "reports cancelled only when the host confirms; an unconfirmed attempt leaves the record reconciling",
+  "ci": "support-bridge-e2e job runs both scripts on windows-latest and uploads .openbot-build reports"
+}
