@@ -252,12 +252,6 @@ try {
   });
   await writeFile(join(automation, "url"), `http://127.0.0.1:${api.address().port}`, { mode: 0o600 });
   await writeFile(join(automation, "token"), automationToken, { mode: 0o600 });
-  if (process.env.E2E_DEBUG) {
-    for (const target of [temporary, join(automation, "url"), join(automation, "token")]) {
-      console.error(`fixture ACL ${target}`);
-      execFileSync(windowsSystemBinary("icacls.exe"), [target], { stdio: "inherit", encoding: "utf8" });
-    }
-  }
   const caps = [
     "agent-instructions-v1",
     "providers-v8",

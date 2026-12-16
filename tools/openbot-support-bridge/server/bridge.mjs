@@ -29,8 +29,7 @@ async function automation(path, { method = "GET", body } = {}, dir = defaultDir(
   try {
     base = origin(await readFile(join(dir, "url"), "utf8"));
     token = secret((await readPrivate(join(dir, "token"))).trim());
-  } catch (error) {
-    if (process.env.E2E_DEBUG) console.error("automation unavailable:", error);
+  } catch {
     throw Error(
       "OpenBot local automation is unavailable. Start OpenBot and enable Local scripts for the intended support agent.",
     );
