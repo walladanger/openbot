@@ -46,6 +46,7 @@ export function createHostedBilling(
     licenseChanged: (userId: string) => Effect.Effect<void, RemoteFailure>;
     schedule: (work: Effect.Effect<void>) => void;
     fetch?: (input: string, init: RequestInit) => Promise<Response>;
+    now?: () => number;
   },
 ): { billing: BillingService | null; hosting: HostedServerService } {
   const send = options.fetch ?? ((input, init) => fetch(input, init));
@@ -76,6 +77,7 @@ export function createHostedBilling(
         countryRequired: bindings.BILLING_COUNTRY_REQUIRED?.trim() === "true",
         fetch: send,
         analytics,
+        ...(options.now ? { now: options.now } : {}),
         ...(sales ? { sales } : {}),
         onFirstPlanStarted: (start) =>
           options.schedule(
