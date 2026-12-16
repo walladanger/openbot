@@ -31,6 +31,8 @@ Each migration is one file in `migrations/`: `<4-digit version>-<name>.ts`, whic
 
 - A file that the tag has must not change, move or go away. `registry.ts` and the `migration.ts`
   type are the only exceptions. This includes helpers in a migration file and `runtime-values.ts`.
+- A checkout with no `v*` tag at all, such as a fork or a recovered clone, has no released baseline:
+  the rules below still run, and the released-file rules above resume once a release tag exists.
 - A new migration takes a version above the newest released one. Versions are contiguous from 8,
   and names are unique.
 - A migration file imports only `node:*`, `@openbot/logging`, `./runtime-values`, earlier migrations,
