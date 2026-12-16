@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, recovery/openbot-0.81.2]
   workflow_dispatch:
 
 permissions:

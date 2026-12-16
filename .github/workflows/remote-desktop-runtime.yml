@@ -2,7 +2,7 @@ name: Remote desktop runtime
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, recovery/openbot-0.81.2]
     paths:
       - ".github/workflows/remote-desktop-runtime.yml"
       - "native-runtime.lock.json"
@@ -201,8 +201,8 @@ jobs:
         with:
           bun-version: 1.4.2
 
-      - name: Set up Windows Node.js
-        if: runner.os == 'Windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+      - name: Set up Node.js
+        if: (runner.os == 'Windows' || runner.os == 'macOS') && steps.runtime-cache.outputs.cache-hit != 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -221,7 +221,7 @@ jobs:
         # Sunshine does not build with OpenSSL 4. Runner images since 2026-10-28 link openssl@4 into the
         # Homebrew prefix, where CMake finds it before the keg-only openssl@3.
         run: |
-          brew install cmake ninja node pkgconf icu4c@78 miniupnpc openssl@3 opus
+          brew install cmake ninja pkgconf icu4c@78 miniupnpc openssl@3 opus
           if brew list openssl@4 >/dev/null 2>&1; then brew unlink openssl@4; fi
           brew link --force --overwrite openssl@3
 

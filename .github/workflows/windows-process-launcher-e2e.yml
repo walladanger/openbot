@@ -2,7 +2,7 @@ name: Windows process launcher E2E
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, recovery/openbot-0.81.2]
     paths:
       - src/backend/process-launch.ts
       - src/main/process-launcher.ts
