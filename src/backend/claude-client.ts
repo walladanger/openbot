@@ -2779,7 +2779,7 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
         params: {
           threadId: runtime.id,
           turnId: turn.id,
-          item: { id: turn.itemId, type: "agentMessage", phase: "final_answer" },
+          item: { id: turn.itemId, type: "agentMessage" },
         },
       });
     }
