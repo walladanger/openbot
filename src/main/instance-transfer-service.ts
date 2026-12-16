@@ -520,11 +520,11 @@ export class InstanceTransferService {
         warnings.push(sourceText("error.import.transferChannelLimit", { limit: TRANSFER_CHANNELS }));
         break;
       }
-      if (channel.instructions.length > INPUT_LIMITS.agentDescription)
+      if (channel.instructions.length > INPUT_LIMITS.channelInstructions)
         warnings.push(
           sourceText("error.import.transferChannelInstructionsCut", {
             name: channel.name,
-            limit: INPUT_LIMITS.agentDescription,
+            limit: INPUT_LIMITS.channelInstructions,
           }),
         );
       const key = isAgentImportKey(channel.id) ? channel.id : `channel-${channels.length + 1}`;
@@ -540,7 +540,7 @@ export class InstanceTransferService {
         key,
         name: channel.name,
         title: channel.title,
-        instructions: channel.instructions.slice(0, INPUT_LIMITS.agentDescription),
+        instructions: channel.instructions.slice(0, INPUT_LIMITS.channelInstructions),
         members,
         lead: channel.leadAgentId ? (keys.get(channel.leadAgentId) ?? null) : null,
         ...(channel.isolated === undefined ? {} : { isolated: channel.isolated }),
