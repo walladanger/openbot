@@ -183,12 +183,36 @@ function providerEntry(provider: CustomProviderConfig): OpenCodeProviderEntry {
         ? { headers: Object.fromEntries(provider.headers.map((header) => [header.name, header.value])) }
         : {}),
     },
-    models: Object.fromEntries(provider.models.map((model) => [model.id, modelEntry(model)])),
+    models: Object.fromEntries(provider.models.map((model) => [model.id, modelEntry(provider, model)])),
   };
 }
 
 /** The output limit for a model with no saved `maxOutput`. Pi uses the same default. */
 const DEFAULT_OUTPUT_LIMIT = 16_384;
+
+/**
+ * The context OpenBot writes for Ollama when the saved model has none.
+ * Absent, OpenCode 2.1.4 assumes 200,000 tokens and a 24 GB card reloads or fails.
+ */
+export const OLLAMA_CONTEXT_WINDOW = 8_192;
+
+/** True for the local Ollama OpenAI-compatible address on port 11434. */
+export function isOllamaBaseUrl(baseUrl: string): boolean {
+  const url = URL.parse(baseUrl);
+  if (!url) return false;
+  const host = url.hostname.replace(/^\[|\]$/gu, "");
+  return (host === "127.0.0.1" || host === "localhost" || host === "::1") && url.port === "11434";
+}
+
+/** The window to give a custom model: the saved one, else 8192 for Ollama, else the caller's fallback. */
+export function customModelContextWindow(
+  provider: CustomProviderConfig,
+  model: CustomProviderModel,
+  fallback: number,
+): number {
+  if (model.contextWindow !== undefined) return model.contextWindow;
+  return isOllamaBaseUrl(provider.baseUrl) || provider.id === "ollama" ? OLLAMA_CONTEXT_WINDOW : fallback;
+}
 
 /**
  * The output limit to write for a custom model: the saved `maxOutput`, or else a guess that a model
@@ -199,14 +223,15 @@ export function customModelOutputLimit(model: CustomProviderModel, contextWindow
   return model.maxOutput ?? Math.min(DEFAULT_OUTPUT_LIMIT, Math.floor(contextWindow / 2));
 }
 
-function modelEntry(model: CustomProviderModel): OpenCodeModelEntry {
+function modelEntry(provider: CustomProviderConfig, model: CustomProviderModel): OpenCodeModelEntry {
+  const contextWindow = customModelContextWindow(provider, model, Number.NaN);
   // With no window, the entry keeps OpenCode's own defaults, and a saved cap is not written.
-  return model.contextWindow === undefined
-    ? { name: model.name }
-    : {
-        name: model.name,
-        limit: { context: model.contextWindow, output: customModelOutputLimit(model, model.contextWindow) },
-      };
+  // Ollama is the exception: a missing window must not become OpenCode's 200,000-token default.
+  if (!Number.isFinite(contextWindow)) return { name: model.name };
+  return {
+    name: model.name,
+    limit: { context: contextWindow, output: customModelOutputLimit(model, contextWindow) },
+  };
 }
 
 /**
