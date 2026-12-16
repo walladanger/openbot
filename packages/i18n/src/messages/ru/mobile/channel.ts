@@ -76,9 +76,6 @@ export const messages = {
     "Сократите инструкции канала перед сохранением выбранного пресета отчётов.",
   "mobile.channel.form.verbosity": "Подробность ответов",
   "mobile.channel.form.agents": "Агенты",
-  "mobile.channel.form.verbosity": "Подробность ответов",
-  "mobile.channel.form.instructionsTooLong":
-    "Сократите инструкции канала перед сохранением выбранного пресета отчётов.",
   "mobile.channel.form.noAgents": "На этом сервере нет агентов.",
   "mobile.channel.form.removeUnavailable": "Убрать недоступного агента",
   "mobile.channel.form.lead": "Главный агент",
