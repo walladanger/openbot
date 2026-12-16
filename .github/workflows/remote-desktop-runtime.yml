@@ -44,7 +44,7 @@ permissions: {}
 concurrency:
   group: remote-desktop-runtime-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
   # Let native builds finish so the next push can reuse their successful output.
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -162,23 +162,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            platform: darwin
-            architecture: arm64
-            target: darwin-arm64
-          - os: macos-15-intel
-            platform: darwin
-            architecture: x64
-            target: darwin-x64
-          - os: windows-2025
-            platform: win32
-            architecture: x64
-            target: win32-x64
-          - os: ubuntu-24.04
-            platform: linux
-            architecture: x64
-            target: linux-x64
+        # Pull requests build Linux only. macOS and Windows build on main and on manual runs.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04","platform":"linux","architecture":"x64","target":"linux-x64"}]' || '[{"os":"macos-15","platform":"darwin","architecture":"arm64","target":"darwin-arm64"},{"os":"macos-15-intel","platform":"darwin","architecture":"x64","target":"darwin-x64"},{"os":"windows-2025","platform":"win32","architecture":"x64","target":"win32-x64"},{"os":"ubuntu-24.04","platform":"linux","architecture":"x64","target":"linux-x64"}]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
