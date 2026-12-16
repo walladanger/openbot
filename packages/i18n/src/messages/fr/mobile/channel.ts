@@ -72,9 +72,6 @@ export const messages = {
     "Raccourcis les instructions du canal avant d'enregistrer le préréglage de rapport choisi.",
   "mobile.channel.form.verbosity": "Verbosité des réponses",
   "mobile.channel.form.agents": "Agents",
-  "mobile.channel.form.verbosity": "Verbosité des réponses",
-  "mobile.channel.form.instructionsTooLong":
-    "Raccourcis les instructions du canal avant d'enregistrer le préréglage de rapport choisi.",
   "mobile.channel.form.noAgents": "Aucun agent sur ce serveur.",
   "mobile.channel.form.removeUnavailable": "Retirer l’agent indisponible",
   "mobile.channel.form.lead": "Agent principal",

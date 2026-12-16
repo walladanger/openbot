@@ -69,9 +69,6 @@ export const messages = defineMessages("mobile.channel", {
     "Shorten channel instructions before saving the selected reporting preset.",
   "mobile.channel.form.verbosity": "Response verbosity",
   "mobile.channel.form.agents": "Agents",
-  "mobile.channel.form.verbosity": "Response verbosity",
-  "mobile.channel.form.instructionsTooLong":
-    "Shorten channel instructions before saving the selected reporting preset.",
   "mobile.channel.form.noAgents": "No agents on this server.",
   "mobile.channel.form.removeUnavailable": "Remove unavailable agent",
   "mobile.channel.form.lead": "Lead agent",

@@ -71,9 +71,6 @@ export const messages = {
     "Reduza as instruções do canal antes de salvar o preset de relatórios selecionado.",
   "mobile.channel.form.verbosity": "Verbosidade das respostas",
   "mobile.channel.form.agents": "Agentes",
-  "mobile.channel.form.verbosity": "Verbosidade das respostas",
-  "mobile.channel.form.instructionsTooLong":
-    "Reduza as instruções do canal antes de salvar o preset de relatórios selecionado.",
   "mobile.channel.form.noAgents": "Nenhum agente neste servidor.",
   "mobile.channel.form.removeUnavailable": "Remover agente indisponível",
   "mobile.channel.form.lead": "Agente líder",

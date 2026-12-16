@@ -74,8 +74,6 @@ export const messages = {
   "mobile.channel.form.instructionsTooLong": "Skróć instrukcje kanału przed zapisaniem wybranego presetu raportów.",
   "mobile.channel.form.verbosity": "Rozwiniętość odpowiedzi",
   "mobile.channel.form.agents": "Agenci",
-  "mobile.channel.form.verbosity": "Rozwiniętość odpowiedzi",
-  "mobile.channel.form.instructionsTooLong": "Skróć instrukcje kanału przed zapisaniem wybranego presetu raportów.",
   "mobile.channel.form.noAgents": "Na tym serwerze nie ma agentów.",
   "mobile.channel.form.removeUnavailable": "Usuń niedostępnego agenta",
   "mobile.channel.form.lead": "Lider",
