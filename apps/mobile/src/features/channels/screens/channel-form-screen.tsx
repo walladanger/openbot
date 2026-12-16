@@ -297,7 +297,7 @@ function ChannelForm({
         </>
       ) : null}
       {!create ? (
-        <SettingsSection title="Response verbosity">
+        <SettingsSection title={t("mobile.channel.form.verbosity")}>
           {CHANNEL_REPORTING_MODES.map((mode) => (
             <SettingsRow
               key={mode.id}
@@ -316,7 +316,7 @@ function ChannelForm({
           ))}
           {draft.instructions.length > INPUT_LIMITS.channelInstructions ? (
             <Typography.Paragraph accessibilityRole="alert" className="text-danger-text">
-              Shorten channel instructions before saving the selected reporting preset.
+              {t("mobile.channel.form.instructionsTooLong")}
             </Typography.Paragraph>
           ) : null}
         </SettingsSection>

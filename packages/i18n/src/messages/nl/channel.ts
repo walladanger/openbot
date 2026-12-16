@@ -35,6 +35,7 @@ export const messages = {
   "channel.form.instructionsLabel": "Kanaalinstructies",
   "channel.form.instructionsResize": "Formaat van instructies wijzigen",
   "channel.form.instructionsPlaceholder": "Waar gaat dit kanaal aan werken?",
+  "channel.form.verbosity": "Antwoordomvang",
   "channel.members.title": "Leden",
   "channel.members.unavailable": "Niet-beschikbaar lid {id}",
   "channel.members.isLead": "{name} is de kanaalleider",
