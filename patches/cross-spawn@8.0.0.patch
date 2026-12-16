@@ -1,4 +1,4 @@
-iff --git a/src/index.js b/src/index.js
+diff --git a/src/index.js b/src/index.js
 index 98ff032..09cf782 100644
 --- a/src/index.js
 +++ b/src/index.js

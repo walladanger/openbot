@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { releaseTagFrom } from "./check-frozen-migrations";
 import { frozenMigrationProblems, type ReleasedMigrations } from "./frozen-migrations";
 
 const IMPORT_RULE =
@@ -113,5 +114,13 @@ describe("frozen migrations", () => {
       "registry.ts: must import each migration file once, in version order.",
       "registry.ts: MIGRATIONS must list each migration once, in version order.",
     ]);
+  });
+});
+
+describe("release tag parsing", () => {
+  it("reads the newest v* tag from ls-remote refs, and finds none when the checkout has no release", () => {
+    expect(releaseTagFrom("9f5cf3c15\trefs/tags/v0.81.2\nb7da0f1\trefs/tags/v0.81.1\n")).toBe("v0.81.2");
+    expect(releaseTagFrom("")).toBeUndefined();
+    expect(releaseTagFrom("refs/tags/v0.81.2-draft\n")).toBeUndefined();
   });
 });
