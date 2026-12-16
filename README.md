@@ -17,6 +17,26 @@ messaging in one desktop app.
 > the embedded browser without per-action confirmations after the explicit first-launch consent.
 > Run only agents and tasks you trust, keep backups, and review [Security](#security) before use.
 
+## Fork production roadmap — Operations Center
+
+The planned four-mode Operations Center preserves OpenBot's local-first assistant role while adding system management, personal assistance, GitHub engineering and orchestration views. [Production specification and detailed tracker](docs/operations/PRODUCTION.md) · [Operations agent profile](docs/operations/AGENT-PROFILE.md). All contributors must read the root [AGENTS.md](AGENTS.md). These gates are planned work, not installed features.
+
+<!-- OPERATIONS-ROADMAP:START -->
+- [ ] OPS-001 — Baseline audit and architecture map — READY
+- [ ] OPS-010 — Operations policy and four-mode routing — BACKLOG
+- [ ] OPS-020 — Native Operations Center and mode navigation — BACKLOG
+- [ ] OPS-030 — Local task queue, evidence and recovery — BACKLOG
+- [ ] OPS-040 — System health and GPU monitoring — BACKLOG
+- [ ] OPS-050 — Personal assistant and routine management — BACKLOG
+- [ ] OPS-060 — GitHub engineering and production tracking — BACKLOG
+- [ ] OPS-070 — Multi-agent orchestration and model routing — BACKLOG
+- [ ] OPS-080 — Trusted permissions, approvals and emergency controls — BACKLOG
+- [ ] OPS-090 — Scheduling, summaries and audit history — BACKLOG
+- [ ] OPS-100 — Desktop/mobile compatibility and independent QA — BACKLOG
+- [ ] OPS-110 — Windows packaging and release readiness — BACKLOG
+<!-- OPERATIONS-ROADMAP:END -->
+
+
 ## What works
 
 - Prompt-driven agent creation and editing on desktop and mobile, with editable instructions, avatar, and section review before saving.

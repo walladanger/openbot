@@ -274,3 +274,8 @@ They describe the enforced syntax, fixture behavior, and reasons for removed rul
   or `@ts-ignore`; disables rules through `biome.json` overrides or removes a GritQL plugin; widens
   a boundary to `any` or `unknown`; or uses an assertion to bypass a checker. Fix the domain issue,
   or explain why the rule is wrong and let the developer decide.
+
+
+## Fork Operations Center production rules
+
+For any work on the Operations Center, read [the canonical production specification and tracker](docs/operations/PRODUCTION.md) before planning or editing. Follow all existing repository instructions above, including local check limits, E2E rules and the non-negotiable security and data constraints. Claim a unique OPS task or child task, record owner and dependencies, use a dedicated branch/worktree, and commit and push each coherent checkpoint. Record actual verification, failures, blockers and handover details. Keep the README roadmap synchronized in the same PR. Mark a task done only when verified and integrated. Never mark implementation complete from a design document. Do not put personal operations or private logs in GitHub. The [operations profile](docs/operations/AGENT-PROFILE.md) is intended for runtime agent guidance, not a permission boundary. No change to provider authority or automatic scheduling is implied.
