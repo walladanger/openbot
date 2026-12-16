@@ -1,0 +1,12 @@
+diff --git a/src/index.js b/src/index.js
+index 98ff032..09cf782 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -18,3 +18,7 @@ function spawnSync(command, args, options) {
+ }
+ 
+ export { spawn, spawnSync };
++
++// Default export so ESM consumers doing `import spawn from "cross-spawn"`
++// keep working under cross-spawn 8.x, which ships named exports only.
++export default spawn;
