@@ -66,7 +66,7 @@ export interface TasksVoiceControls {
  * The files of a task message: a start or a message to a task. Only a server that takes files in a
  * side thread has them: this computer, or a host with `agent-thread-files-v1`.
  */
-export interface TaskFiles {
+interface TaskFiles {
   accepted: () => boolean;
   import: (data: AttachmentDataInput[], serverId: string) => Promise<DraftAttachment[]>;
   discard: (id: string, serverId: string) => Promise<void>;

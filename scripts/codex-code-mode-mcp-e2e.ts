@@ -227,7 +227,11 @@ function asTransport(inner: StreamableHTTPServerTransport): Transport {
       inner.onmessage = (message, extra) => transport.onmessage?.(message, extra);
       return inner.start();
     },
-    send: (message, options) => inner.send(message, options),
+    send: (message, options) =>
+      inner.send(
+        message,
+        options?.relatedRequestId === undefined ? undefined : { relatedRequestId: options.relatedRequestId },
+      ),
     close: () => inner.close(),
   };
   return transport;

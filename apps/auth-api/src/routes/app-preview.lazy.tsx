@@ -15,7 +15,7 @@ const OpenBotPlayground = lazy(() =>
 
 export const Route = createLazyFileRoute("/app-preview")({ component: AppPreviewPage });
 
-export function AppPreviewPage() {
+function AppPreviewPage() {
   const [mounted, setMounted] = createSignal(false);
   onSettled(() => {
     setMounted(true);
