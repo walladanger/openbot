@@ -72,6 +72,7 @@ export const messages = {
   "channel.form.instructionsLabel": "Kanal talimatları",
   "channel.form.instructionsResize": "Talimatları yeniden boyutlandır",
   "channel.form.instructionsPlaceholder": "Bu kanal ne üzerinde çalışacak?",
+  "channel.form.verbosity": "Yanıt ayrıntısı",
   "channel.members.title": "Üyeler",
   "channel.members.unavailable": "Kullanılamayan üye {id}",
   "channel.members.isLead": "{name} kanal lideridir",

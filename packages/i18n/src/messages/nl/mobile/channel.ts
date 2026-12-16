@@ -67,6 +67,9 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "Beschrijf wat dit kanaal doet",
   "mobile.channel.form.instructions": "Instructies",
   "mobile.channel.form.instructionsPlaceholder": "Waar gaat dit kanaal aan werken?",
+  "mobile.channel.form.instructionsTooLong":
+    "Verkort de kanaalinstructies voordat je het geselecteerde rapportpreset opslaat.",
+  "mobile.channel.form.verbosity": "Antwoordomvang",
   "mobile.channel.form.agents": "Agents",
   "mobile.channel.form.verbosity": "Antwoordomvang",
   "mobile.channel.form.instructionsTooLong":
