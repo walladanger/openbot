@@ -45,6 +45,7 @@ export const messages = {
   "channel.form.instructionsLabel": "Инструкции канала",
   "channel.form.instructionsResize": "Изменить размер инструкций",
   "channel.form.instructionsPlaceholder": "Над чем будет работать этот канал?",
+  "channel.form.verbosity": "Подробность ответов",
   "channel.members.title": "Участники",
   "channel.members.unavailable": "Недоступный участник {id}",
   "channel.members.isLead": "{name} — ведущий канала",
