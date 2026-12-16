@@ -66,6 +66,8 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "描述该频道的用途",
   "mobile.channel.form.instructions": "指令",
   "mobile.channel.form.instructionsPlaceholder": "该频道要处理什么工作？",
+  "mobile.channel.form.instructionsTooLong": "保存所选报告预设前请先缩短频道指令。",
+  "mobile.channel.form.verbosity": "回复详细程度",
   "mobile.channel.form.agents": "助手",
   "mobile.channel.form.verbosity": "回复详细程度",
   "mobile.channel.form.instructionsTooLong": "保存所选报告预设前请先缩短频道指令。",
