@@ -71,9 +71,6 @@ export const messages = {
     "選択したレポートプリセットを保存する前に、チャンネルの指示を短くしてください。",
   "mobile.channel.form.verbosity": "応答の詳しさ",
   "mobile.channel.form.agents": "エージェント",
-  "mobile.channel.form.verbosity": "応答の詳しさ",
-  "mobile.channel.form.instructionsTooLong":
-    "選択したレポートプリセットを保存する前に、チャンネルの指示を短くしてください。",
   "mobile.channel.form.noAgents": "このサーバーにエージェントはいません。",
   "mobile.channel.form.removeUnavailable": "利用できないエージェントを外す",
   "mobile.channel.form.lead": "リーダーのエージェント",

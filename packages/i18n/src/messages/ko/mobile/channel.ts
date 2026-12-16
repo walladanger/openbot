@@ -69,8 +69,6 @@ export const messages = {
   "mobile.channel.form.instructionsTooLong": "선택한 보고 프리셋을 저장하기 전에 채널 지침을 줄이세요.",
   "mobile.channel.form.verbosity": "응답 상세도",
   "mobile.channel.form.agents": "에이전트",
-  "mobile.channel.form.verbosity": "응답 상세도",
-  "mobile.channel.form.instructionsTooLong": "선택한 보고 프리셋을 저장하기 전에 채널 지침을 줄이세요.",
   "mobile.channel.form.noAgents": "이 서버에 에이전트가 없어요.",
   "mobile.channel.form.removeUnavailable": "사용할 수 없는 에이전트 제거",
   "mobile.channel.form.lead": "리드 에이전트",
