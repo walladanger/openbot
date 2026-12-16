@@ -36,7 +36,7 @@ export type ChannelReportingMode = (typeof CHANNEL_REPORTING_MODES)[number]["id"
 export function getChannelReportingMode(instructions: string): ChannelReportingMode {
   return (
     CHANNEL_REPORTING_MODES.find(
-      ({ policy }) => policy && (instructions === policy || instructions.startsWith(policy + "\n\n")),
+      ({ policy }) => policy && (instructions === policy || instructions.startsWith(`${policy}\n\n`)),
     )?.id ?? "custom"
   );
 }
@@ -47,5 +47,5 @@ export function withChannelReportingMode(instructions: string, mode: ChannelRepo
     ? instructions.slice(previous.policy.length + (instructions === previous.policy ? 0 : 2))
     : instructions;
   const policy = CHANNEL_REPORTING_MODES.find(({ id }) => id === mode)?.policy;
-  return policy ? policy + (original ? "\n\n" + original : "") : original;
+  return policy ? policy + (original ? `\n\n${original}` : "") : original;
 }

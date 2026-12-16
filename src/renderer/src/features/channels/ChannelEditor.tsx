@@ -194,7 +194,9 @@ export function ChannelEditor(props: ChannelEditorProps) {
     return {
       name: fields.name.trim() || current.name,
       title: fields.title,
-      instructions: instructionsTooLong(fields.instructions, INPUT_LIMITS.channelInstructions) ? current.instructions : fields.instructions,
+      instructions: instructionsTooLong(fields.instructions, INPUT_LIMITS.channelInstructions)
+        ? current.instructions
+        : fields.instructions,
       members: current.members.map((member) => ({ agentId: member.agentId })),
       leadAgentId: current.leadAgentId,
     };
@@ -339,7 +341,7 @@ export function ChannelEditor(props: ChannelEditorProps) {
         />
         <InstructionsLimit text={fields.instructions} limit={INPUT_LIMITS.channelInstructions} />
       </SettingsField>
-      <SettingsField label="Response verbosity">
+      <SettingsField label={t("channel.form.verbosity")}>
         <Select<ChannelReportingMode>
           options={CHANNEL_REPORTING_MODES.map((mode) => mode.id)}
           value={getChannelReportingMode(fields.instructions)}
@@ -360,7 +362,7 @@ export function ChannelEditor(props: ChannelEditorProps) {
             </SelectItem>
           )}
         >
-          <SelectTrigger size="sm" aria-label="Response verbosity">
+          <SelectTrigger size="sm" aria-label={t("channel.form.verbosity")}>
             <SelectValue<ChannelReportingMode>>
               {(state) => CHANNEL_REPORTING_MODES.find((mode) => mode.id === state.selectedOption())?.label}
             </SelectValue>
