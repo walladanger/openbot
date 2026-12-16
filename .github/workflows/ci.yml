@@ -320,6 +320,7 @@ jobs:
 
       - name: Run the support bridge E2E test
         env:
+          ACL_DEBUG: "1"
           E2E_DEBUG: "1"
         run: node scripts/openbot-support-bridge-e2e.mjs
 

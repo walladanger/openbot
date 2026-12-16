@@ -14,14 +14,32 @@ async function checkWindowsAcl(file) {
   if (aclCache.get(file) === stamp) return;
   const script =
     '$ErrorActionPreference="Stop"; $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl=Get-Acl -LiteralPath $env:OPENBOT_ACL_TARGET; foreach($rule in $acl.Access){if($rule.AccessControlType -eq "Allow"){ $sid=$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value; if($sid -ne $me -and $sid -ne "S-1-5-18" -and $sid -ne "S-1-5-32-544"){exit 12}}}';
+  let timer;
   try {
-    await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-      windowsHide: true,
-      timeout: 10000,
-      env: { ...process.env, OPENBOT_ACL_TARGET: file },
-    });
-  } catch {
-    throw Error("Support files require an owner-only Windows ACL. Run the Windows setup first.");
+    await Promise.race([
+      execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+        windowsHide: true,
+        timeout: 10000,
+        env: { ...process.env, OPENBOT_ACL_TARGET: file },
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error("acl probe deadline exceeded")), 15000);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (error) {
+    if (process.env.ACL_DEBUG)
+      console.error(
+        "acl-fail",
+        file,
+        error?.code,
+        JSON.stringify(error?.stderr || ""),
+        JSON.stringify(error?.stdout || ""),
+      );
+    const reason = error instanceof Error ? error.message.split("\n")[0] : String(error);
+    throw Error(`Support files require an owner-only Windows ACL. Run the Windows setup first. (${redact(reason)})`);
+  } finally {
+    clearTimeout(timer);
   }
   aclCache.set(file, stamp);
 }
