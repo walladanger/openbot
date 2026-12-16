@@ -80,6 +80,7 @@ export const messages = {
   "channel.form.instructionsLabel": "Kanalanweisungen",
   "channel.form.instructionsResize": "Größe der Anweisungen ändern",
   "channel.form.instructionsPlaceholder": "Woran soll dieser Kanal arbeiten?",
+  "channel.form.verbosity": "Antwortverbosity",
   "channel.members.title": "Mitglieder",
   "channel.members.unavailable": "Nicht verfügbares Mitglied {id}",
   "channel.members.isLead": "{name} leitet den Kanal",

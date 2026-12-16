@@ -65,6 +65,9 @@ export const messages = defineMessages("mobile.channel", {
   "mobile.channel.form.titlePlaceholder": "Describe what this channel does",
   "mobile.channel.form.instructions": "Instructions",
   "mobile.channel.form.instructionsPlaceholder": "What will this channel work on?",
+  "mobile.channel.form.instructionsTooLong":
+    "Shorten channel instructions before saving the selected reporting preset.",
+  "mobile.channel.form.verbosity": "Response verbosity",
   "mobile.channel.form.agents": "Agents",
   "mobile.channel.form.verbosity": "Response verbosity",
   "mobile.channel.form.instructionsTooLong":

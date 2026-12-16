@@ -72,6 +72,7 @@ export const messages = defineMessages("channel", {
   "channel.form.instructionsLabel": "Channel instructions",
   "channel.form.instructionsResize": "Resize instructions",
   "channel.form.instructionsPlaceholder": "What will this channel work on?",
+  "channel.form.verbosity": "Response verbosity",
   "channel.members.title": "Members",
   "channel.members.unavailable": "Unavailable member {id}",
   "channel.members.isLead": "{name} is the channel lead",
