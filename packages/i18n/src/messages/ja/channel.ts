@@ -35,6 +35,7 @@ export const messages = {
   "channel.form.instructionsLabel": "チャンネルの指示",
   "channel.form.instructionsResize": "指示欄のサイズを変更",
   "channel.form.instructionsPlaceholder": "このチャンネルは何に取り組みますか？",
+  "channel.form.verbosity": "応答の詳しさ",
   "channel.members.title": "メンバー",
   "channel.members.unavailable": "利用できないメンバー {id}",
   "channel.members.isLead": "{name} はチャンネルのリーダーです",
