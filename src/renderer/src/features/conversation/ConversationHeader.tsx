@@ -27,6 +27,9 @@ interface BadgeRuntime {
 }
 
 import { useText } from "@openbot/ui/text";
+import { agentTemplatesPort } from "../agent-templates/agent-templates-port";
+import { createPublishAgent } from "../agent-templates/PublishAgent";
+import { conversationRuntime } from "./conversation-runtime";
 
 export function ConversationHeader() {
   const { t } = useText();
@@ -50,6 +53,10 @@ export function ConversationHeader() {
     moveThreadToPanel,
     startNewThread,
   } = useConversationViewScope();
+  const publishAgent = createPublishAgent(
+    (url) => void conversationRuntime(props).openUrl(url),
+    () => agentTemplatesPort().agentTemplates,
+  );
   const runningThreads = () => props.threads?.running ?? 0;
   const openMainChat = () => {
     const header = props.threads?.header;
@@ -125,59 +132,68 @@ export function ConversationHeader() {
     return { running: runtimeLabel(running, next), next: runtimeLabel(next, running) };
   };
   return (
-    <SharedConversationHeader
-      agent={props.agent}
-      title={channel ? <channel.HeaderTitle onOpenSettings={() => setActiveRightPanel("settings")} /> : undefined}
-      onSettingsIntent={() => void loadAgentSettingsPanel()}
-      onOpenSettings={() => setActiveRightPanel("settings")}
-      onOpenChat={openMainChat()}
-      titleSelected={titleSelected()}
-      pendingModel={pendingModel()}
-      modelPicker={{
-        provider: settingsProvider(),
-        foreignProvider: props.agent ? foreignProvider(props.agent.provider) : undefined,
-        value: settingsModel(),
-        reasoningEffort: settingsReasoning(),
-        modelOptions: props.modelOptions,
-        agentStatus: props.agentStatus,
-        runtimeStatuses: props.providerRuntimeStatuses,
-        customProviders: props.customProviders,
-        customAgents: props.customAgents,
-        onDownloadProvider: props.onDownloadProvider,
-        onCancelProviderDownload: props.onCancelProviderDownload,
-        onConnectProvider: props.onConnectProvider,
-        canConnectProvider: props.canConnectProvider,
-        onManageProviders: props.onManageProviders,
-        disabledReason: t("conversation.header.modelsUnavailable"),
-        accountChoice: true,
-        providerAccountId: props.agent ? agentNextProviderAccountId(props.agent) : undefined,
-        workspaceOnly: props.agent ? workspaceAccessEnforced(props.agent) : false,
-        accountUsage: props.accountUsage,
-        onChange: (model, provider, accountId, effort) =>
-          void selectAndConfirmModel(model, provider, accountId, effort),
-        onReasoningEffortChange: (effort) => void selectAndConfirmReasoning(effort),
-        fastMode: fastMode(),
-        ultrafast: ultrafast(),
-        onFastModeChange: fastModeChange(),
-      }}
-      remoteControl={
-        props.remoteDesktopEnabled !== false && props.server?.kind === "remote"
-          ? {
-              enabled: Boolean(props.remoteDesktopSessionActive || props.server.state === "online"),
-              active: Boolean(props.remoteDesktopSessionActive),
-              visible: Boolean(props.remoteDesktopVisible),
-              onOpen: (trigger) => {
-                if (props.server) void props.onOpenRemoteDesktop(props.server.id, trigger);
-              },
-            }
-          : undefined
-      }
-      threads={
-        <Show when={props.threads}>
-          {(threads) => <ThreadHeader {...threads().header} onNew={startNewThread} onMoveToSide={moveThreadToPanel} />}
-        </Show>
-      }
-      pinnedMessages={pinnedMessages()}
-    />
+    <>
+      <SharedConversationHeader
+        agent={props.agent}
+        title={channel ? <channel.HeaderTitle onOpenSettings={() => setActiveRightPanel("settings")} /> : undefined}
+        onSettingsIntent={() => void loadAgentSettingsPanel()}
+        onOpenSettings={() => setActiveRightPanel("settings")}
+        onShare={() => {
+          const agentId = props.agent?.id;
+          if (agentId) publishAgent.open(agentId);
+        }}
+        onOpenChat={openMainChat()}
+        titleSelected={titleSelected()}
+        pendingModel={pendingModel()}
+        modelPicker={{
+          provider: settingsProvider(),
+          foreignProvider: props.agent ? foreignProvider(props.agent.provider) : undefined,
+          value: settingsModel(),
+          reasoningEffort: settingsReasoning(),
+          modelOptions: props.modelOptions,
+          agentStatus: props.agentStatus,
+          runtimeStatuses: props.providerRuntimeStatuses,
+          customProviders: props.customProviders,
+          customAgents: props.customAgents,
+          onDownloadProvider: props.onDownloadProvider,
+          onCancelProviderDownload: props.onCancelProviderDownload,
+          onConnectProvider: props.onConnectProvider,
+          canConnectProvider: props.canConnectProvider,
+          onManageProviders: props.onManageProviders,
+          disabledReason: t("conversation.header.modelsUnavailable"),
+          accountChoice: true,
+          providerAccountId: props.agent ? agentNextProviderAccountId(props.agent) : undefined,
+          workspaceOnly: props.agent ? workspaceAccessEnforced(props.agent) : false,
+          accountUsage: props.accountUsage,
+          onChange: (model, provider, accountId, effort) =>
+            void selectAndConfirmModel(model, provider, accountId, effort),
+          onReasoningEffortChange: (effort) => void selectAndConfirmReasoning(effort),
+          fastMode: fastMode(),
+          ultrafast: ultrafast(),
+          onFastModeChange: fastModeChange(),
+        }}
+        remoteControl={
+          props.remoteDesktopEnabled !== false && props.server?.kind === "remote"
+            ? {
+                enabled: Boolean(props.remoteDesktopSessionActive || props.server.state === "online"),
+                active: Boolean(props.remoteDesktopSessionActive),
+                visible: Boolean(props.remoteDesktopVisible),
+                onOpen: (trigger) => {
+                  if (props.server) void props.onOpenRemoteDesktop(props.server.id, trigger);
+                },
+              }
+            : undefined
+        }
+        threads={
+          <Show when={props.threads}>
+            {(threads) => (
+              <ThreadHeader {...threads().header} onNew={startNewThread} onMoveToSide={moveThreadToPanel} />
+            )}
+          </Show>
+        }
+        pinnedMessages={pinnedMessages()}
+      />
+      {publishAgent.dialog()}
+    </>
   );
 }

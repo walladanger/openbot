@@ -13,7 +13,7 @@
   grid-template-columns: 220px minmax(0, 1fr);
   overflow: hidden;
   outline: none;
-  background: var(--openbot-bg-canvas);
+  background: var(--openbot-chrome-fill);
   color: var(--openbot-text-primary);
   transform-origin: center;
   animation: settings-modal-in var(--openbot-duration-overlay) var(--openbot-ease-out) both;

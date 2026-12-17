@@ -23,6 +23,7 @@ import { appPort } from "./app-port";
 import { applyChatBackground } from "./chat-background";
 import { syncColorScheme } from "./color-scheme";
 import { applyThemePalette } from "./theme-palette";
+import "./portal-preset";
 import { sweepTheme } from "./theme-sweep";
 import { setWindowGlass } from "./window-glass";
 

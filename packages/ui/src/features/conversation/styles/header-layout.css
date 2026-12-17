@@ -1,13 +1,43 @@
 .conversation-header {
+  position: relative;
   display: flex;
-  height: 38px;
+  height: 52px;
   flex: 0 0 auto;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
+  gap: 8px;
   border-bottom: 0;
   padding-block: 0;
-  padding-inline: 8px 12px;
+  padding-inline: 14px;
   background: transparent;
+}
+
+.desk-share-pill {
+  height: 32px;
+  border-radius: var(--openbot-radius-pill);
+  background: var(--openbot-bg-control-hover);
+  color: var(--openbot-text-primary);
+  padding-inline: 14px;
+}
+
+.portal-round-button {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+  border: 1px solid var(--openbot-chrome-border);
+  border-radius: var(--openbot-radius-pill);
+  background: var(--openbot-chrome-fill);
+  color: var(--openbot-text-primary);
+  padding: 0;
+}
+
+.portal-round-button:hover:not(:disabled) {
+  background: var(--openbot-bg-control-hover);
+}
+
+.portal-round-button svg {
+  width: 18px;
+  height: 18px;
 }
 
 .tab-shape {
@@ -76,10 +106,15 @@
 }
 
 .conversation-heading-group {
+  position: absolute;
+  left: 50%;
   display: flex;
   min-width: 0;
+  max-width: min(420px, 46%);
   align-items: center;
+  justify-content: center;
   gap: 7px;
+  transform: translateX(-50%);
 }
 
 .chat-search {
