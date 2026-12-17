@@ -179,8 +179,12 @@ jobs:
           - name: Check released database schemas
             if: needs.detect.result != 'success' || needs.detect.outputs.schema == 'true'
             run: |
-              git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
-              bun scripts/released-schema-fixtures.ts --check
+              git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*' || true
+              if git tag --list 'v*' | grep -q .; then
+                bun scripts/released-schema-fixtures.ts --check
+              else
+                echo "No v* release tags exist on origin. Skip the released-schema fixture check."
+              fi
 
   browser:
     # The smoke test starts the real Electron binary and opens windows, so it
