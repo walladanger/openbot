@@ -361,12 +361,52 @@
       "submodules": {}
     },
     "targets": {
-      "darwin-arm64": ["Sunshine.app/Contents/MacOS/Sunshine", "web-server", "streamer"],
-      "darwin-x64": ["Sunshine.app/Contents/MacOS/Sunshine", "web-server", "streamer"],
-      "win32-x64": ["sunshine.exe", "web-server.exe", "streamer.exe"],
-      "linux-x64": ["sunshine", "web-server", "streamer"]
+      "darwin-arm64": [
+        "Sunshine.app/Contents/MacOS/Sunshine",
+        "web-server",
+        "streamer"
+      ],
+      "darwin-x64": [
+        "Sunshine.app/Contents/MacOS/Sunshine",
+        "web-server",
+        "streamer"
+      ],
+      "win32-x64": [
+        "sunshine.exe",
+        "web-server.exe",
+        "streamer.exe"
+      ],
+      "linux-x64": [
+        "sunshine",
+        "web-server",
+        "streamer"
+      ]
     },
-    "releaseArtifacts": {}
+    "releaseArtifacts": {
+      "darwin-arm64": {
+        "asset": "remote-desktop-runtime-darwin-arm64.tar.gz",
+        "sha256": "984921eabeaa03e93d590676b9b0ecd9031b45b97f4a518bc06b142560da23aa"
+      },
+      "darwin-x64": {
+        "asset": "remote-desktop-runtime-darwin-x64.tar.gz",
+        "sha256": "63a8347d0733164f86b08b6603db7541d4efbfcd13ad642f445f622727574eb5"
+      },
+      "win32-x64": {
+        "asset": "remote-desktop-runtime-win32-x64.tar.gz",
+        "sha256": "5b768f3a1115db3b02ec03d727cf91da3790ca28be012c8d9e2953f3e05be7c9"
+      },
+      "linux-x64": {
+        "asset": "remote-desktop-runtime-linux-x64.tar.gz",
+        "sha256": "2cd06e32051a5b510666047b8da0ea4a27a676d843f46062a171e56d7f3cdb78"
+      }
+    },
+    "artifactRelease": {
+      "repository": "walladanger/openbot",
+      "tag": "remote-desktop-runtime-05522fcc6e10c8006b712c27cc9857cdc9822ce1b08fae9acd7052bd56433154",
+      "inputDigest": "05522fcc6e10c8006b712c27cc9857cdc9822ce1b08fae9acd7052bd56433154",
+      "manifestAsset": "remote-desktop-runtime-manifest.json",
+      "manifestSha256": "8350bb10094288991fb16efb1e55c7190f02e1a05932768090e7a6ea1aab5128"
+    }
   },
   "bun": {
     "registry": "https://registry.npmjs.org",
