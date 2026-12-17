@@ -35,6 +35,7 @@ import { classifyFailure } from "@openbot/telemetry";
 import { Deferred, Effect, Exit, Fiber, Option, Scope } from "effect";
 import { z } from "zod";
 import { advertisedZodShape } from "./agent/advertised-json-schema";
+import { claudeDefaultReasoningEffort, normalizeClaudeEffort } from "./agent/chat-defaults";
 import { isTurnContextBlock } from "./agent/developer-instructions";
 import {
   PLAN_APPROVE,
@@ -372,6 +373,8 @@ interface ActiveTurn {
   itemId: string;
   reasoningItemId: string;
   text: string;
+  /** True after the answer item has opened, so later deltas update that item. */
+  answerStreamOpen: boolean;
   seenText: string;
   publishedText: string;
   lastNarration: { id: string; text: string } | null;
@@ -1295,9 +1298,7 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
         ];
         const supportedReasoningEfforts =
           discoveredReasoningEfforts.length > 0 ? discoveredReasoningEfforts : ["medium" as const];
-        const defaultReasoningEffort = supportedReasoningEfforts.includes("high")
-          ? "high"
-          : (supportedReasoningEfforts[0] ?? "medium");
+        const defaultReasoningEffort = claudeDefaultReasoningEffort(supportedReasoningEfforts);
         effortCapabilities.set(
           id,
           model.supportsEffort === false
@@ -1920,6 +1921,7 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
       itemId: `${turnId}:assistant`,
       reasoningItemId: `${turnId}:reasoning`,
       text: "",
+      answerStreamOpen: false,
       seenText: "",
       publishedText: "",
       lastNarration: null,
@@ -2765,9 +2767,26 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
     });
   }
 
+  /* Stream the answer as it arrives, the same way an OpenCode turn does. A later tool call
+     completes this item as commentary and the next text opens a new answer item. */
   #bufferText(runtime: ThreadRuntime, delta: string): void {
     const turn = runtime.activeTurn;
     if (!turn || !delta) return;
+    if (!turn.answerStreamOpen) {
+      turn.answerStreamOpen = true;
+      this.emit("notification", {
+        method: "item/started",
+        params: {
+          threadId: runtime.id,
+          turnId: turn.id,
+          item: { id: turn.itemId, type: "agentMessage" },
+        },
+      });
+    }
+    this.emit("notification", {
+      method: "item/agentMessage/delta",
+      params: { threadId: runtime.id, turnId: turn.id, itemId: turn.itemId, delta },
+    });
     turn.text += delta;
     turn.seenText += delta;
   }
@@ -2823,7 +2842,7 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
     const turn = runtime.activeTurn;
     if (!turn?.text) return;
     const text = turn.text;
-    const id = `${turn.id}:narration:${turn.narrationCount}`;
+    const id = turn.answerStreamOpen ? turn.itemId : `${turn.id}:narration:${turn.narrationCount}`;
     this.emit("notification", {
       method: "item/completed",
       params: {
@@ -2832,6 +2851,10 @@ export class ClaudeAgentClient extends EventEmitter<ClientEvents> {
         item: { id, type: "agentMessage", phase: "commentary", text },
       },
     });
+    if (turn.answerStreamOpen) {
+      turn.answerStreamOpen = false;
+      turn.itemId = `${turn.id}:assistant:${turn.narrationCount + 1}`;
+    }
     turn.lastNarration = { id, text };
     turn.narrationCount += 1;
     turn.publishedText += text;
@@ -3791,10 +3814,6 @@ function dynamicContent(value: unknown): CallToolResult["content"] {
 
 function normalizeClaudeModel(model: string): string {
   return model.startsWith("claude-") ? model : defaultProviderModel("claude");
-}
-
-function normalizeClaudeEffort(effort: string): ClaudeEffort {
-  return isOneOf(CLAUDE_EFFORTS, effort) ? effort : "high";
 }
 
 function promptUuid(runtime: ThreadRuntime, requested: string | null | undefined): UUID {

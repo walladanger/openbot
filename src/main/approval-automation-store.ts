@@ -2,7 +2,7 @@ import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import {
   type ApprovalAutomationPreference,
   agentAutoApprovalEnabled,
-  DEFAULT_APPROVAL_AUTOMATION_PREFERENCE,
+  defaultApprovalAutomationForPlatform,
   isApprovalAutomationPreference,
 } from "@openbot/contracts/ipc";
 import { isBoolean, isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
@@ -33,7 +33,7 @@ export const readApprovalAutomation = Effect.fn("ApprovalAutomation.read")(funct
   );
   if (Result.isFailure(loaded)) {
     const error = loaded.failure.cause;
-    if (isMissingFileError(error)) return { ...DEFAULT_APPROVAL_AUTOMATION_PREFERENCE, autoApproveOverrides: {} };
+    if (isMissingFileError(error)) return defaultApprovalAutomationForPlatform(process.platform);
     if (error instanceof SyntaxError) return DENY_ALL;
     return yield* loaded.failure;
   }

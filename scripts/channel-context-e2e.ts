@@ -551,7 +551,9 @@ try {
     pass(
       "A channel turn gets Computer Use",
       channelStart?.mcpServers?.includes(COMPUTER_USE_MCP_SERVER_NAME) === true &&
-        channelStart.instructions?.includes(`Use ${COMPUTER_USE_MCP_SERVER_NAME} for every GUI task`) === true,
+        channelStart.instructions?.includes(
+          `Use ${COMPUTER_USE_MCP_SERVER_NAME} for a GUI task outside the embedded browser`,
+        ) === true,
       JSON.stringify(channelStart?.mcpServers),
     );
 
