@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   type AgentEvent,
+  CHANNEL_PARALLEL_LIMIT,
   type ChannelBrowser,
   type ChannelMessage,
   type ChannelTask,
@@ -1106,7 +1107,14 @@ try {
     channels.store.update(channels.store.get(channel.id), { tasks: [{ ...busyTask, state: "cancelled" }] });
 
     const fullTask = queued(helper.id);
-    const runningTasks = [1, 2].map((): ChannelTask => ({ ...queued(agent.id), state: "running", assignmentCount: 1 }));
+    const runningTasks = Array.from(
+      { length: CHANNEL_PARALLEL_LIMIT },
+      (): ChannelTask => ({
+        ...queued(agent.id),
+        state: "running",
+        assignmentCount: 1,
+      }),
+    );
     const work = runningTasks.map(running);
     channels.store.update(channels.store.get(channel.id), { tasks: [fullTask, ...runningTasks], assignments: work });
     const full = waitsOf(await read(V9_PEER_CAPABILITIES));
