@@ -14,6 +14,7 @@ export default function AgentInfoLayout() {
       <Stack.Screen name="index" options={{ title: t("mobile.agent.menu.info") }} />
       <Stack.Screen name="appearance" options={{ title: t("mobile.agent.route.appearance") }} />
       <Stack.Screen name="usage" options={{ title: t("mobile.agent.info.usage.title") }} />
+      <Stack.Screen name="plan-limits" options={{ title: t("mobile.server.planLimits.title") }} />
       <Stack.Screen name="memories" options={{ title: t("mobile.agent.info.memories.title") }} />
       <Stack.Screen name="skills" options={{ title: t("mobile.agent.info.skills.title") }} />
       <Stack.Screen name="files" options={{ title: t("mobile.agent.info.files.title") }} />

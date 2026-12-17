@@ -1790,6 +1790,7 @@ export const messages = defineMessages("mobile.server", {
   "mobile.server.machine.disk": "Disk",
   "mobile.server.machine.cores": { one: "{cores} core", other: "{cores} cores" },
   "mobile.server.machine.sizeDetail": "{used} of {total}",
+  "mobile.server.machine.freeDetail": "{free} free of {total}",
   "mobile.server.machine.unknown": "Not available",
   "mobile.server.machine.unsupported": "This host does not report its machine use. Update the host to see it.",
   "mobile.server.planLimits.title": "Plan limits",

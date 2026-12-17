@@ -16,6 +16,7 @@ export function SheetFormField({
   multiline = false,
   tall = false,
   appearance = "default",
+  compact = false,
   hideLabel = false,
   ...inputProps
 }: SheetFormFieldProps) {
@@ -38,7 +39,7 @@ export function SheetFormField({
         <View className="min-w-0 flex-1">
           <Control
             accessibilityLabel={label}
-            className={`rounded-2xl bg-grouped px-4 font-sans text-body ${multiline ? "min-h-28" : "min-h-12"} ${trailing ? `border-0 bg-transparent shadow-none ${FRAMELESS}` : error ? "border border-danger shadow-none" : appearance === "soft" ? `border-0 shadow-none ${FRAMELESS}` : ""}`}
+            className={`rounded-2xl bg-grouped px-4 font-sans text-body ${multiline ? "min-h-28" : compact ? "min-h-10" : "min-h-12"} ${trailing ? `border-0 bg-transparent shadow-none ${FRAMELESS}` : error ? "border border-danger shadow-none" : appearance === "soft" ? `border-0 shadow-none ${FRAMELESS}` : ""}`}
             multiline={multiline}
             style={multiline && tall ? tallStyle : undefined}
             variant="primary"

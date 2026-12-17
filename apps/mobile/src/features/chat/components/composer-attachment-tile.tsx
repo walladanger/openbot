@@ -5,10 +5,10 @@ import { useState } from "react";
 import { Pressable, View, type ViewStyle } from "react-native";
 import Animated, { cubicBezier, Easing, Keyframe, LinearTransition, ReduceMotion } from "react-native-reanimated";
 import { useText } from "@/shared/lib/text";
+import { ATTACHMENT_TILE_SIZE, type ComposerFanPose } from "../model/composer-image-fan";
 import { attachmentTypeLabel } from "./attachment-preview";
 import type { ChatAttachment } from "./use-chat-attachments";
 
-const ATTACHMENT_TILE_SIZE = 112;
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 const TILE_ENTER = new Keyframe({
   0: { opacity: 0, transform: [{ scale: 0.9 }] },
@@ -37,6 +37,7 @@ export function ComposerAttachmentTile({
   disabled,
   foreground,
   raised,
+  fan = null,
   onPreview,
   onRemove,
 }: {
@@ -46,6 +47,7 @@ export function ComposerAttachmentTile({
   disabled: boolean;
   foreground: ViewStyle["backgroundColor"];
   raised: ViewStyle["backgroundColor"];
+  fan?: ComposerFanPose | null;
   onPreview: () => void;
   onRemove: () => void;
 }) {
@@ -58,68 +60,78 @@ export function ComposerAttachmentTile({
       entering={TILE_ENTER}
       exiting={TILE_EXIT}
       layout={TILE_REFLOW}
-      style={{ width: ATTACHMENT_TILE_SIZE, height: ATTACHMENT_TILE_SIZE }}
+      style={{
+        width: ATTACHMENT_TILE_SIZE,
+        height: ATTACHMENT_TILE_SIZE,
+        zIndex: fan?.zIndex ?? 0,
+        marginStart: fan?.marginStart ?? 0,
+      }}
     >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("mobile.chat.attachment.preview", { name: item.name })}
-        accessibilityHint={t("mobile.chat.attachment.tileHint", {
-          type,
-          size: format.fileSize(item.size),
-          position: index + 1,
-          total: count,
-        })}
-        onPress={onPreview}
-        onPressIn={() => setPressed(true)}
-        onPressOut={() => setPressed(false)}
+      <View
+        className="flex-1"
+        style={fan ? { transform: [{ translateY: fan.translateY }, { rotate: `${fan.rotate}deg` }] } : undefined}
       >
-        <Animated.View
-          className="size-28 overflow-hidden rounded-2xl bg-control p-3"
-          style={{
-            borderCurve: "continuous",
-            transform: [{ scale: pressed ? 0.97 : 1 }],
-            transitionProperty: "transform",
-            transitionDuration: 120,
-            transitionTimingFunction: PRESS_EASING,
-          }}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("mobile.chat.attachment.preview", { name: item.name })}
+          accessibilityHint={t("mobile.chat.attachment.tileHint", {
+            type,
+            size: format.fileSize(item.size),
+            position: index + 1,
+            total: count,
+          })}
+          onPress={onPreview}
+          onPressIn={() => setPressed(true)}
+          onPressOut={() => setPressed(false)}
         >
-          {image ? (
-            <Image
-              source={image}
-              contentFit="cover"
-              transition={0}
-              accessibilityLabel={item.name}
-              style={{ position: "absolute", inset: 0 }}
-            />
-          ) : (
-            <>
-              <View className="self-start rounded-md bg-success/15 px-1.5 py-0.5">
-                <Typography.Paragraph type="body-xs" className="font-semibold text-success-text">
-                  {type}
+          <Animated.View
+            className="size-28 overflow-hidden rounded-2xl bg-control p-3"
+            style={{
+              borderCurve: "continuous",
+              transform: [{ scale: pressed ? 0.97 : 1 }],
+              transitionProperty: "transform",
+              transitionDuration: 120,
+              transitionTimingFunction: PRESS_EASING,
+            }}
+          >
+            {image ? (
+              <Image
+                source={image}
+                contentFit="cover"
+                transition={0}
+                accessibilityLabel={item.name}
+                style={{ position: "absolute", inset: 0 }}
+              />
+            ) : (
+              <>
+                <View className="self-start rounded-md bg-success/15 px-1.5 py-0.5">
+                  <Typography.Paragraph type="body-xs" className="font-semibold text-success-text">
+                    {type}
+                  </Typography.Paragraph>
+                </View>
+                <Typography.Paragraph numberOfLines={2} type="body-xs" className="mt-auto font-medium text-foreground">
+                  {item.name}
                 </Typography.Paragraph>
-              </View>
-              <Typography.Paragraph numberOfLines={2} type="body-xs" className="mt-auto font-medium text-foreground">
-                {item.name}
-              </Typography.Paragraph>
-              <Typography.Paragraph type="body-xs" className="text-muted">
-                {format.fileSize(item.size)}
-              </Typography.Paragraph>
-            </>
-          )}
-        </Animated.View>
-      </Pressable>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("mobile.chat.attachment.remove", { name: item.name })}
-        accessibilityState={{ disabled }}
-        disabled={disabled}
-        hitSlop={8}
-        className="absolute top-1.5 right-1.5 size-7 items-center justify-center rounded-full"
-        style={{ backgroundColor: raised }}
-        onPress={onRemove}
-      >
-        <X color={String(foreground)} size={15} strokeWidth={2.4} />
-      </Pressable>
+                <Typography.Paragraph type="body-xs" className="text-muted">
+                  {format.fileSize(item.size)}
+                </Typography.Paragraph>
+              </>
+            )}
+          </Animated.View>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("mobile.chat.attachment.remove", { name: item.name })}
+          accessibilityState={{ disabled }}
+          disabled={disabled}
+          hitSlop={8}
+          className="absolute top-1.5 right-1.5 size-7 items-center justify-center rounded-full"
+          style={{ backgroundColor: raised }}
+          onPress={onRemove}
+        >
+          <X color={String(foreground)} size={15} strokeWidth={2.4} />
+        </Pressable>
+      </View>
     </Animated.View>
   );
 }
