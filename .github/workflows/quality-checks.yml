@@ -1,0 +1,27 @@
+name: OpenBot quality only
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bun
+        with:
+          install: ignore-scripts
+      - name: Existing Biome lint
+        run: bun run lint
+      - name: Report unused code and dependencies with Knip
+        if: "!cancelled()"
+        continue-on-error: true
+        run: bun run knip:check
