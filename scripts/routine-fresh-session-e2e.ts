@@ -621,7 +621,7 @@ try {
     routineStarts.every(
       (entry) =>
         entry.mcpServers?.includes(COMPUTER_USE_MCP_SERVER_NAME) &&
-        entry.instructions?.includes(`Use ${COMPUTER_USE_MCP_SERVER_NAME} for every GUI task`),
+        entry.instructions?.includes(`Use ${COMPUTER_USE_MCP_SERVER_NAME} for a GUI task outside the embedded browser`),
     ),
   );
   pass(

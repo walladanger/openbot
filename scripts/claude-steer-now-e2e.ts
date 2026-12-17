@@ -31,10 +31,10 @@ const STEERED_ANSWER = "Answer of the steered message.";
 const STEERED_MESSAGE = "Steered message.";
 const HELD_TOOL_ID = "toolu_held_command";
 const heldToolEvents: Array<{ method: string; turnId: string | null; status: string | null }> = [];
-const HELD_HOST_TOOL = HELD_TAKEOVER ? "tool_call" : "list_agents";
+const HELD_HOST_TOOL = HELD_TAKEOVER ? "tool_call" : "tool_search";
 const HELD_HOST_ARGUMENTS = HELD_TAKEOVER
   ? { name: "openbot_browser.request_takeover", arguments: { tabId: "tab-1", reason: "sign-in-blocked" } }
-  : {};
+  : { query: "list agents" };
 const heldHostToolCalls: Array<{ signal: AbortSignal; answer: (result: unknown) => void }> = [];
 
 function recordHeldTool(notification: AppServerNotification): void {
