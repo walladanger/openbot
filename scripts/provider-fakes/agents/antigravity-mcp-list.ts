@@ -46,7 +46,10 @@ async function callOpenBotTool(sessionId: string): Promise<boolean | null> {
   const server = (servers.get(sessionId) ?? []).find((entry) => entry.type === "http" && entry.name === "openbot");
   if (!server) return null;
   await mcpRequest(server, "initialize", 1);
-  const text = await mcpRequest(server, "tools/call", 3, { name: "list_agents", arguments: {} });
+  const text = await mcpRequest(server, "tools/call", 3, {
+    name: "tool_search",
+    arguments: { query: "list agents" },
+  });
   const answer: { result?: { isError?: boolean } } = JSON.parse(
     text.startsWith("{") ? text : (/^data: (.*)$/mu.exec(text)?.[1] ?? "{}"),
   );
