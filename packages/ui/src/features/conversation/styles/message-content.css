@@ -1,10 +1,9 @@
 .message-entry-user .ui-bubble {
-  max-width: min(420px, 100%);
+  max-width: var(--message-narrow-bubble-width);
 }
 
-/* A table needs the width of an agent table. The bubble still fits a short table. */
 .message-entry-user .ui-bubble:has(.message-markdown-table-scroll) {
-  max-width: min(720px, 100%);
+  max-width: var(--message-wide-bubble-width);
 }
 
 .message-copy {
@@ -18,6 +17,11 @@
 
 .message-markdown {
   white-space: normal;
+}
+
+.message-markdown :is(p, li, h1, h2, h3, h4, h5, h6, th, td),
+.message-markdown-task-body {
+  unicode-bidi: plaintext;
 }
 
 .message-markdown > *,
@@ -60,7 +64,7 @@
 }
 
 .message-markdown :is(ul, ol) {
-  padding-left: var(--openbot-space-6);
+  padding-inline-start: var(--openbot-space-6);
 }
 
 .message-markdown ul {
@@ -76,7 +80,8 @@
 }
 
 .message-markdown li + li,
-.message-markdown li > :is(ul, ol) {
+.message-markdown li > :is(ul, ol),
+.message-markdown .message-markdown-task-body > :is(ul, ol) {
   margin-top: var(--openbot-space-1);
 }
 
@@ -87,14 +92,19 @@
   list-style: none;
 }
 
+.message-markdown-task-body {
+  flex: 1;
+  min-width: 0;
+}
+
 .message-markdown-checkbox {
   margin-top: var(--openbot-space-1);
   opacity: 1;
 }
 
 .message-markdown blockquote {
-  border-left: var(--openbot-space-0-5) solid var(--openbot-border-strong);
-  padding-left: var(--openbot-space-3);
+  border-inline-start: var(--openbot-space-0-5) solid var(--openbot-border-strong);
+  padding-inline-start: var(--openbot-space-3);
   color: var(--openbot-text-secondary);
 }
 
@@ -137,7 +147,26 @@
   object-fit: contain;
 }
 
-/* The image opens in the image viewer. The button keeps the image's own size. */
+.message-entry-agent .message-content-blocks .message-markdown-image {
+  max-height: clamp(360px, 55vh, 640px);
+}
+
+.message-entry-agent .message-content-blocks li .message-markdown-image {
+  max-width: min(100%, 360px);
+  max-height: 360px;
+}
+
+.message-entry-agent .message-content-blocks :is(td, th) .message-markdown-image {
+  max-width: min(100%, 240px);
+  max-height: 240px;
+}
+
+.message-markdown-image-unavailable {
+  display: block;
+  color: var(--openbot-text-secondary);
+  font-size: var(--openbot-text-sm);
+}
+
 .message-markdown-image-button {
   display: block;
   width: auto;
@@ -153,16 +182,21 @@
   outline-offset: 2px;
 }
 
-.message-markdown-table-scroll {
+.message-table-frame {
   width: 100%;
-  min-width: 0;
-  overflow-x: auto;
+  border-radius: var(--openbot-radius-lg);
+}
+
+.message-markdown-table-frame {
   border-radius: var(--openbot-radius-md);
   box-shadow: 0 0 0 1px var(--openbot-data-table-ring);
 }
 
-/* Each column keeps the data table minimum, so a narrow message scrolls sideways and does not
-   break words. */
+.message-markdown-table-scroll {
+  width: 100%;
+  min-width: 0;
+}
+
 .message-markdown-table {
   width: 100%;
   min-width: calc(var(--message-markdown-table-columns) * 112px);
@@ -172,11 +206,11 @@
 }
 
 .message-markdown-table :is(th, td) {
-  border-right: 1px solid var(--openbot-data-table-border);
+  border-inline-end: 1px solid var(--openbot-data-table-border);
   border-bottom: 1px solid var(--openbot-data-table-border);
   padding: var(--openbot-space-2) var(--openbot-space-3);
   overflow-wrap: break-word;
-  text-align: left;
+  text-align: start;
   vertical-align: top;
 }
 
@@ -187,7 +221,7 @@
 }
 
 .message-markdown-table :is(th, td):last-child {
-  border-right: 0;
+  border-inline-end: 0;
 }
 
 .message-markdown-table tbody tr:last-child td {
@@ -202,12 +236,13 @@
   text-align: right;
 }
 
+:is([data-selection-message-id], [data-selection-file-quote])::selection,
+:is([data-selection-message-id], [data-selection-file-quote]) ::selection,
 ::highlight(openbot-message-selection) {
   background: var(--openbot-accent-strong);
   color: inherit;
 }
 
-/* The passage that a quote points to, after a click on the quote. */
 ::highlight(openbot-quote-target) {
   background: var(--openbot-warning);
   color: var(--openbot-paper-text);
@@ -316,7 +351,8 @@
   height: 28px;
   border: 0;
   background: transparent;
-  padding: 0 10px 0 11px;
+  padding-block: 0;
+  padding-inline: 11px 10px;
   color: var(--openbot-text-primary);
   font-size: var(--openbot-text-sm);
   font-weight: 400;
@@ -351,21 +387,25 @@
   transform: translateX(-8px);
 }
 
+:dir(rtl) :is(.selection-actions-form-shell-hidden, .selection-actions-presets-hidden) {
+  transform: translateX(8px);
+}
+
 .selection-actions-more-presets {
   max-width: 0;
   gap: 2px;
-  margin-left: 0;
+  margin-inline-start: 0;
   overflow: hidden;
   opacity: 0;
   transition:
     max-width var(--openbot-duration-overlay) cubic-bezier(0.23, 1, 0.32, 1),
     opacity var(--openbot-duration-overlay) cubic-bezier(0.23, 1, 0.32, 1),
-    margin-left var(--openbot-duration-overlay) cubic-bezier(0.23, 1, 0.32, 1);
+    margin-inline-start var(--openbot-duration-overlay) cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 .selection-actions-presets-expanded .selection-actions-more-presets {
   max-width: 262px;
-  margin-left: 2px;
+  margin-inline-start: 2px;
   opacity: 1;
 }
 
@@ -450,11 +490,15 @@
 }
 
 .selection-actions-more-divider {
-  margin-left: 1px;
+  margin-inline-start: 1px;
 }
 
 .selection-actions-expand svg {
   transition: transform var(--openbot-duration-overlay) cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+:dir(rtl) .selection-actions-expand svg {
+  scale: -1 1;
 }
 
 .selection-actions-expand[aria-expanded="true"] svg {
@@ -504,8 +548,11 @@
   max-height: 124px;
   overflow: auto;
   margin: 0;
-  border-left: 2px solid var(--openbot-accent);
-  border-radius: 0 var(--openbot-radius-sm) var(--openbot-radius-sm) 0;
+  border-inline-start: 2px solid var(--openbot-accent);
+  border-start-start-radius: 0;
+  border-start-end-radius: var(--openbot-radius-sm);
+  border-end-end-radius: var(--openbot-radius-sm);
+  border-end-start-radius: 0;
   background: var(--openbot-bg-control);
   padding: 6px 8px;
   color: var(--openbot-text-secondary);
@@ -577,14 +624,15 @@
   }
 }
 
-/* One column as wide as the bubble. The implicit `auto` column grew to the content's min-content
-   width, and a file chip's percentage cap does not count there, so a long path made the text run
-   past the bubble and the chat ask for a column wider than the window. */
 .message-content-blocks {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: 10px;
+}
+
+.message-show-full {
+  justify-self: start;
 }
 
 .message-content-resize {
@@ -597,7 +645,6 @@
   will-change: height;
 }
 
-/* Opacity only: a blur filter on text repaints every fading word on each frame. */
 .t-stream-w {
   animation: t-stream-in var(--stream-fade) var(--stream-ease) both;
 }
@@ -615,11 +662,48 @@
 }
 
 .message-entry-agent .ui-bubble:has(:is(.message-data-table-scroll, .message-code-block)) {
-  width: min(720px, 100%);
-  max-width: min(720px, 100%);
+  width: var(--message-wide-bubble-width);
+  max-width: var(--message-wide-bubble-width);
 }
 
-.message-entry-agent .ui-bubble:has(.message-data-table-scroll) > .ui-bubble-content {
+.message-entry-agent
+  .ui-bubble:has(
+    .message-content-blocks :is(.message-data-table-scroll, .message-markdown-table-scroll, .message-markdown-image)
+  ) {
+  width: fit-content;
+  min-width: min(100%, 560px);
+  max-width: 100%;
+}
+
+.message-entry-agent
+  .ui-bubble:has(.message-content-blocks :is(.message-data-table-scroll, .message-markdown-table-scroll)),
+.message-entry-agent .ui-bubble:has(.message-content-blocks .message-markdown-image):has(.message-code-block) {
+  min-width: var(--message-wide-bubble-width);
+}
+
+.message-entry-agent
+  .ui-bubble:has(
+    .message-content-blocks :is(.message-data-table-scroll, .message-markdown-table-scroll, .message-markdown-image)
+  ) {
+  --message-wide-block-contain: inline-size;
+}
+
+.message-entry-agent
+  .ui-bubble
+  :is(
+    .message-content-blocks
+      > :not(.message-markdown, .message-data-table-frame, .message-table-frame, .message-show-full),
+    .message-markdown > :not(.message-table-frame, :has(.message-markdown-image, .message-table-frame)),
+    .message-markdown
+      [data-holds-table]
+      > :not(.message-table-frame, :has(.message-markdown-image, .message-table-frame))
+  ) {
+  contain: var(--message-wide-block-contain, none);
+}
+
+.message-entry-agent
+  .ui-bubble:has(:is(.message-data-table-scroll, .message-code-block, .message-content-blocks .message-markdown-image))
+  > .ui-bubble-content {
   width: 100%;
 }
 
@@ -644,7 +728,8 @@
   gap: var(--openbot-space-2);
   border-bottom: 1px solid var(--openbot-border);
   background: var(--openbot-bg-control);
-  padding: 4px 6px 4px 10px;
+  padding-block: 4px;
+  padding-inline: 10px 6px;
 }
 
 .message-code-heading {
@@ -762,21 +847,34 @@
   font-size: var(--openbot-text-sm);
   font-variant-numeric: tabular-nums;
   line-height: 19px;
-  /* Only the inline axis: Chromium stops a vertical wheel at a contained block even when the block
-     cannot scroll, so the chat would not scroll under the pointer. */
+
   overscroll-behavior-x: contain;
   tab-size: 2;
 }
 
-.message-code-scroll:focus-visible {
-  outline: 2px solid var(--openbot-border-focus);
+.message-code-frame {
+  width: 100%;
+}
+
+.message-code-frame:has(> .scroll-edges-view:focus-visible) {
   outline-offset: -2px;
 }
 
-.message-code-scroll > code {
+.message-code-pre {
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+  font: inherit;
+}
+
+.message-code-pre > code {
   min-width: 100%;
   display: block;
   font: inherit;
+}
+
+.message-entry-agent .ui-bubble-variant-ghost .message-code-scroll {
+  background: transparent;
 }
 
 .message-code-line {
@@ -787,16 +885,16 @@
 .message-code-line-number {
   width: 40px;
   flex: none;
-  padding-right: 8px;
+  padding-inline-end: 8px;
   color: var(--openbot-text-dim);
   font-size: var(--openbot-text-sm);
-  text-align: right;
+  text-align: end;
   user-select: none;
 }
 
 .message-code-line-source {
   min-width: 0;
-  padding-right: 12px;
+  padding-inline-end: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -805,7 +903,7 @@
   width: 2px;
   height: 13px;
   display: inline-block;
-  margin-left: 2px;
+  margin-inline-start: 2px;
   border-radius: var(--openbot-radius-pill);
   background: var(--openbot-accent);
   transform: translateY(2px);
@@ -856,9 +954,6 @@
 .message-data-table-scroll {
   width: 100%;
   max-width: 100%;
-  overflow-x: auto;
-  border-radius: var(--openbot-radius-lg);
-  overscroll-behavior-inline: contain;
 }
 
 .message-data-table-frame {
@@ -866,17 +961,11 @@
   min-width: 0;
 }
 
-/* The copy actions under the table. */
 .message-data-table-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--openbot-space-1);
   margin-top: var(--openbot-space-1);
-}
-
-.message-data-table-scroll:focus-visible {
-  outline: 2px solid var(--openbot-border-focus);
-  outline-offset: 2px;
 }
 
 .message-data-table {
@@ -910,8 +999,9 @@
   color: var(--openbot-data-table-text);
   font-weight: inherit;
   overflow-wrap: break-word;
-  text-align: left;
+  text-align: start;
   vertical-align: top;
+  unicode-bidi: plaintext;
 }
 
 .message-data-table thead th {
@@ -923,12 +1013,9 @@
 
 .message-data-table th:not(:last-child),
 .message-data-table td:not(:last-child) {
-  border-right: 1px solid var(--openbot-data-table-border);
+  border-inline-end: 1px solid var(--openbot-data-table-border);
 }
 
-/* Links and code can be one long token. Break them inside the column, so they do not make the
-   table wider than the message. Auto table layout sizes a column to its longest plain word, so a
-   short column does not split a word. */
 :is(.message-data-table, .message-markdown-table) :is(th, td) :is(a, code) {
   overflow-wrap: anywhere;
 }
@@ -969,7 +1056,7 @@
   height: 14px;
   align-items: center;
   justify-content: center;
-  margin-right: 4px;
+  margin-inline-end: 4px;
   color: currentColor;
   vertical-align: -2px;
 }
@@ -1045,9 +1132,11 @@
   box-sizing: border-box;
   width: max-content;
   max-width: min(280px, calc(100vw - 16px));
-  border: 1px solid var(--openbot-border-strong);
+  border: 1px solid var(--ui-menu-edge);
   border-radius: var(--openbot-radius-md);
-  background: var(--openbot-bg-surface-raised);
+  background: var(--ui-popover-frost-bg);
+  -webkit-backdrop-filter: var(--ui-popover-frost-filter);
+  backdrop-filter: var(--ui-popover-frost-filter);
   padding: 6px 8px;
   color: var(--openbot-text-primary);
   font-size: var(--openbot-text-sm);
@@ -1055,7 +1144,7 @@
   line-height: 15px;
   overflow-wrap: anywhere;
   pointer-events: none;
-  text-align: left;
+  text-align: start;
   white-space: normal;
   opacity: 0;
   transform: translateY(4px);
@@ -1133,7 +1222,7 @@
   display: flex;
   width: 14px;
   height: 14px;
-  margin-left: -2px;
+  margin-inline-start: -2px;
   color: var(--openbot-text-dim);
   opacity: 0;
   transform: rotate(45deg) translate(-1px, 1px);
@@ -1200,8 +1289,8 @@
 .message-reply-context {
   max-width: 360px;
   margin: -1px 0 7px;
-  border-left: 2px solid var(--openbot-text-dim);
-  padding-left: 8px;
+  border-inline-start: 2px solid var(--openbot-text-dim);
+  padding-inline-start: 8px;
   color: var(--openbot-text-secondary);
 }
 
@@ -1213,10 +1302,6 @@
   line-height: 14px;
 }
 
-/*
- * The quoted message, rendered as Markdown and cut to four lines. The full body is parsed before
- * the cut, so an open code fence or a long heading cannot spill into the message under it.
- */
 .message-reply-quote {
   max-height: 60px;
   overflow: hidden;
@@ -1225,10 +1310,6 @@
   overflow-wrap: anywhere;
 }
 
-/*
- * Only a quote that the cut shortens fades out. A mask reads only alpha, and the text colour can be
- * translucent, so the mask uses an opaque token.
- */
 .message-reply-quote[data-clipped] {
   mask-image: linear-gradient(to bottom, var(--openbot-text-primary) 45px, transparent 60px);
 }
@@ -1257,17 +1338,20 @@
 }
 
 [data-slot="bubble"][data-author="user"] .message-reply-context {
-  border-left-color: var(--openbot-border-strong);
+  border-inline-start-color: var(--openbot-border-strong);
   color: var(--openbot-text-readable);
 }
 
-/* A quote that opens its original. The button lies over the whole quote, its left mark included. */
-.message-reply-context[data-opens] {
-  position: relative;
-  transition: border-left-color var(--openbot-duration-hover) var(--openbot-ease-out);
+.ui-bubble.message-bubble-solid .message-reply-context {
+  border-inline-start-color: var(--openbot-text-dim);
+  color: var(--openbot-text-secondary);
 }
 
-/* The spinner takes the right column; the author and the text flow into the left one. */
+.message-reply-context[data-opens] {
+  position: relative;
+  transition: border-inline-start-color var(--openbot-duration-hover) var(--openbot-ease-out);
+}
+
 .message-reply-context[data-loading] {
   display: grid;
   align-items: center;
@@ -1276,14 +1360,15 @@
 }
 
 .message-reply-context[data-opens]:hover {
-  border-left-color: var(--openbot-accent);
+  border-inline-start-color: var(--openbot-accent);
 }
 
 .message-reply-context .message-reply-open,
 .message-reply-context .message-reply-open:hover:not(:disabled):not([data-disabled]) {
   position: absolute;
   z-index: 1;
-  inset: 0 0 0 -2px;
+  inset-block: 0;
+  inset-inline: -2px 0;
   width: auto;
   height: auto;
   min-height: 0;
@@ -1307,7 +1392,7 @@
 }
 
 .message-reply-context[data-unavailable] {
-  border-left-style: dashed;
+  border-inline-start-style: dashed;
 }
 
 .message-reply-unavailable {
@@ -1358,7 +1443,6 @@
   white-space: nowrap;
 }
 
-/* No optical offset: the inline face's margin below already lifts the plush body to the chip's centre. */
 .message-agent-tag .agent-avatar {
   width: 16px;
   height: 16px;
@@ -1378,7 +1462,8 @@
   border: 0;
   border-radius: var(--openbot-radius-sm);
   background: transparent;
-  padding: 1px 6px 1px 3px;
+  padding-block: 1px;
+  padding-inline: 3px 6px;
   color: var(--file-reference-color);
   font: inherit;
   font-weight: 550;
@@ -1390,10 +1475,6 @@
     color var(--openbot-duration-hover) ease;
 }
 
-/* Keep message references in inline flow. Flex/grid children make Chromium add line breaks to
-   copied selections, even when the child is an icon that cannot be selected. The chip shows the
-   ellipsis itself: a percentage cap on the name resolves against the chip's shrink-to-fit width,
-   so it cut short names. */
 .reference-chip.message-reference-chip,
 .message-file-reference {
   display: inline-block;
@@ -1402,8 +1483,6 @@
   user-select: text;
 }
 
-/* A table measures its columns before it knows their widths, so the percentage cap above does not
-   apply there, and a long path makes its column as wide as the path. A fixed cap keeps it short. */
 :is(.message-data-table, .message-markdown-table) .message-file-reference {
   max-width: 240px;
 }
@@ -1413,7 +1492,8 @@
   .composer-file-reference,
   .attachment-file-visual,
   .files-file-visual,
-  .composer-attachment-preview
+  .composer-attachment-preview,
+  .side-panel-file-badge
 )[data-file-tone="source"] {
   --file-reference-color: var(--openbot-file-blue);
   --file-reference-soft: var(--openbot-file-blue-soft);
@@ -1424,7 +1504,8 @@
   .composer-file-reference,
   .attachment-file-visual,
   .files-file-visual,
-  .composer-attachment-preview
+  .composer-attachment-preview,
+  .side-panel-file-badge
 )[data-file-tone="script"] {
   --file-reference-color: var(--openbot-file-yellow);
   --file-reference-soft: var(--openbot-file-yellow-soft);
@@ -1435,7 +1516,8 @@
   .composer-file-reference,
   .attachment-file-visual,
   .files-file-visual,
-  .composer-attachment-preview
+  .composer-attachment-preview,
+  .side-panel-file-badge
 )[data-file-tone="markup"] {
   --file-reference-color: var(--openbot-file-orange);
   --file-reference-soft: var(--openbot-file-orange-soft);
@@ -1446,7 +1528,8 @@
   .composer-file-reference,
   .attachment-file-visual,
   .files-file-visual,
-  .composer-attachment-preview
+  .composer-attachment-preview,
+  .side-panel-file-badge
 )[data-file-tone="style"] {
   --file-reference-color: var(--openbot-file-teal);
   --file-reference-soft: var(--openbot-file-teal-soft);
@@ -1457,7 +1540,8 @@
   .composer-file-reference,
   .attachment-file-visual,
   .files-file-visual,
-  .composer-attachment-preview
+  .composer-attachment-preview,
+  .side-panel-file-badge
 )[data-file-tone="data"] {
   --file-reference-color: var(--openbot-file-green);
   --file-reference-soft: var(--openbot-file-green-soft);
@@ -1468,7 +1552,8 @@
   .composer-file-reference,
   .attachment-file-visual,
   .files-file-visual,
-  .composer-attachment-preview
+  .composer-attachment-preview,
+  .side-panel-file-badge
 )[data-file-tone="document"] {
   --file-reference-color: var(--openbot-file-red);
   --file-reference-soft: var(--openbot-file-red-soft);
@@ -1479,7 +1564,8 @@
   .composer-file-reference,
   .attachment-file-visual,
   .files-file-visual,
-  .composer-attachment-preview
+  .composer-attachment-preview,
+  .side-panel-file-badge
 )[data-file-tone="media"] {
   --file-reference-color: var(--openbot-file-pink);
   --file-reference-soft: var(--openbot-file-pink-soft);
@@ -1535,7 +1621,6 @@
   letter-spacing: -0.4px;
 }
 
-/* The page icon is on a 20-unit grid, so its stroke is scaled to match lucide's 24, as `.ui-glyph-20` does. */
 .attachment-reference-visual > svg {
   width: 12px;
   height: 12px;
@@ -1548,6 +1633,10 @@
 
 [data-slot="bubble"][data-author="user"] .message-file-reference {
   color: var(--file-reference-color);
+}
+
+.ui-bubble.message-bubble-colored.message-bubble-solid > .ui-bubble-content .message-file-reference {
+  color: var(--message-solid-text);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -1565,7 +1654,6 @@
   }
 }
 
-/* The action that failed, over the text of the failure. Only an error bubble draws one. */
 .message-error-label {
   margin: 0 0 var(--openbot-space-1);
   color: var(--openbot-text-muted);
@@ -1595,101 +1683,18 @@
   stroke: currentColor;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-width: var(--openbot-icon-stroke);
+  stroke-width: var(--openbot-icon-stroke-lg);
 }
 
-.choice-card {
-  display: grid;
-  width: min(540px, 100%);
-  gap: var(--openbot-space-4);
-}
-
-.choice-card-hint {
-  margin: calc(-1 * var(--openbot-space-2)) 0 0;
-  color: var(--openbot-text-muted);
-  font-size: var(--openbot-text-lg);
-  line-height: var(--openbot-leading-lg);
-  overflow-wrap: anywhere;
-}
-.choice-options {
-  min-width: 0;
-  overflow: hidden;
-  border: 1px solid var(--openbot-border);
-  border-radius: var(--openbot-radius-md);
-  background: var(--openbot-bg-surface);
-}
-
-.choice-option {
-  display: flex;
-  width: 100%;
-  min-height: var(--openbot-control-xl);
-  align-items: center;
-  gap: var(--openbot-space-2);
-  border: 0;
-  border-bottom: 1px solid var(--openbot-border);
-  padding: var(--openbot-space-2) var(--openbot-space-3);
-  color: var(--openbot-text-secondary);
-  font-size: var(--openbot-text-lg);
-  text-align: left;
-  overflow-wrap: anywhere;
-}
-
-.choice-option-item:last-child .choice-option {
-  border-bottom: 0;
-}
-
-.choice-option-item:not([data-disabled]) .choice-option:hover,
-.choice-option-selected {
-  background: var(--openbot-bg-control-hover);
-  color: var(--openbot-text-primary);
-}
-
-.choice-option-item:focus-within .choice-option {
-  outline: 1px solid var(--openbot-border-focus);
-  outline-offset: -1px;
-}
-
-.choice-option-item[data-disabled] {
-  opacity: 0.5;
-}
-
-.choice-key {
-  display: grid;
-  width: var(--openbot-icon-lg);
-  height: var(--openbot-icon-lg);
-  flex: 0 0 auto;
-  place-items: center;
-  border-radius: var(--openbot-radius-xs);
-  background: var(--openbot-bg-control-hover);
-  color: var(--openbot-text-muted);
-  font-family: var(--openbot-font-mono);
-  font-size: var(--openbot-text-sm);
-}
-
-.choice-input {
-  width: 100%;
-  min-width: 0;
-  border-radius: var(--openbot-radius-pill);
-  background: var(--openbot-bg-surface);
-  font-size: var(--openbot-text-lg);
-}
-
-.choice-input::placeholder {
-  color: var(--openbot-text-muted);
-}
-
-/* Inline icons align to the top of the chip's line, not to `middle`, which sets them by the text's
-   x-height and puts them below the centre of the name. */
 .reference-chip.message-reference-chip .reference-chip-icon,
 .message-file-reference .attachment-reference-visual {
   display: inline-block;
-  margin-right: var(--openbot-space-1);
+  margin-inline-end: var(--openbot-space-1);
   text-align: center;
   vertical-align: top;
   user-select: none;
 }
 
-/* A file chip's line is 20px high and its icon 16px. */
 .message-file-reference .attachment-reference-visual {
   margin-top: var(--openbot-space-0-5);
   font-size: var(--openbot-glyph-sm);
@@ -1706,7 +1711,6 @@
   vertical-align: top;
 }
 
-/* The page icon is 12px in the 16px badge. */
 .message-file-reference .attachment-reference-visual > svg {
   display: inline;
   margin-top: var(--openbot-space-0-5);
@@ -1719,14 +1723,13 @@
   vertical-align: top;
 }
 
-/* A line icon is 12px in the 16px box, as the page icon of a file chip is. */
 .reference-chip.message-reference-chip .reference-chip-icon > svg.lucide {
   margin-top: var(--openbot-space-0-5);
 }
 
-/* The face is 128% of the avatar. The grid avatar centres it; inline, half the excess goes left and up. */
 .reference-chip.message-reference-chip .agent-avatar > svg {
-  margin: -14% 0 0 -14%;
+  margin-block: -14% 0;
+  margin-inline: -14% 0;
 }
 
 .reference-chip.message-reference-chip .reference-chip-name,
@@ -1736,4 +1739,37 @@
 
 .reference-chip.message-reference-chip > .sr-only {
   user-select: none;
+}
+
+.message-remote-picture {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--openbot-space-3);
+  max-width: 100%;
+  padding: var(--openbot-space-2) var(--openbot-space-3);
+  border: 1px dashed var(--openbot-border-strong);
+  border-radius: var(--openbot-radius-md);
+  background: var(--openbot-bg-control);
+  vertical-align: middle;
+}
+
+.message-remote-picture-icon {
+  flex: none;
+  width: var(--openbot-icon-md);
+  height: var(--openbot-icon-md);
+  color: var(--openbot-text-muted);
+}
+
+.message-remote-picture-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--openbot-space-0-5);
+  min-width: 0;
+  font-size: var(--openbot-text-sm);
+  line-height: var(--openbot-leading-sm);
+}
+
+.message-remote-picture-note {
+  color: var(--openbot-text-secondary);
 }

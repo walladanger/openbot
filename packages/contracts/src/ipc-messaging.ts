@@ -1,19 +1,13 @@
-/**
- * Messaging connections: a chat platform workspace, such as a Slack workspace or a Discord guild that
- * installed the OpenBot app, or a Telegram chat that added the OpenBot bot, where the agents of this
- * computer answer. Each new conversation goes to the
- * workspace's orchestrator agent, which asks its teammates and answers. The connection belongs to the
- * computer that runs the agents. Tokens travel only towards that host; no result carries one.
- */
-
 import type { AgentModelId, AgentReasoningEffort } from "./ipc-agent-identity";
 import type { AgentProviderId } from "./ipc-agent-status";
 import { isBoundedString, isIdentifier, isNullableBoundedString } from "./ipc-bounded-values";
 import { isBoolean, isDynamicRecord, isOneOf } from "./runtime-values";
 import { TELEGRAM_ROUTE_CHATS_LIMIT } from "./signal-protocol/telegram-route";
 
-export const MESSAGING_PLATFORMS = ["slack", "discord", "telegram"] as const;
+export const MESSAGING_PLATFORMS = ["slack", "discord", "telegram", "whatsapp"] as const;
 export type MessagingPlatform = (typeof MESSAGING_PLATFORMS)[number];
+export const CONNECTOR_MESSAGING_PLATFORMS = ["slack", "discord", "telegram"] as const;
+export type ConnectorMessagingPlatform = (typeof CONNECTOR_MESSAGING_PLATFORMS)[number];
 
 export const MESSAGING_CONNECTION_STATES = [
   "connecting",
@@ -25,11 +19,9 @@ export const MESSAGING_CONNECTION_STATES = [
   "rate_limited",
   "secret_storage_unavailable",
   "error",
-  // Slack, Discord and Telegram send their events through Signal, and this host cannot reach it: it
-  // is signed out, has no name yet, or Signal is down.
   "relay_unavailable",
-  // The OpenBot bot is no longer in the Telegram chat.
   "removed",
+  "not_linked",
 ] as const;
 export type MessagingConnectionState = (typeof MESSAGING_CONNECTION_STATES)[number];
 
@@ -41,36 +33,31 @@ export const MESSAGING_LIMITS = {
   scope: 64,
   scopes: 32,
   connections: 32,
-  /** The roles one Discord server can allow. */
   allowedRoles: 50,
-  /** Discord's own limit of roles in a server. */
+  allowedSenders: 200,
+  pendingRequests: 3,
+  groups: 500,
   roles: 250,
   roleName: 100,
 } as const;
 
 export interface MessagingConnection {
-  /** The Slack workspace ID, the Discord guild ID, or the Telegram chat ID. */
   workspaceId: string;
   platform: MessagingPlatform;
   enabled: boolean;
   state: MessagingConnectionState;
   workspaceName: string;
-  /** The platform user that OpenBot posts as. */
   botUserId: string | null;
   missingScopes: string[];
-  /** When the connection tries again after a rate limit, as an ISO time. */
   retryAt: string | null;
   credentials: MessagingCredentialState;
-  /** The agent that receives every new conversation. Null until the user adds it: nothing answers. */
   orchestratorAgentId: string | null;
 }
 
-/** The workspaces of one platform connected on this computer. */
 export interface MessagingOverview {
   connections: MessagingConnection[];
 }
 
-/** One workspace of a platform: a Slack workspace ID, a Discord guild ID or a Telegram chat ID. */
 export interface MessagingWorkspaceInput {
   workspaceId: string;
 }
@@ -80,7 +67,6 @@ export interface SetMessagingEnabledInput {
   enabled: boolean;
 }
 
-/** Creates the workspace's orchestrator agent. Absent, the provider and model are a new agent's default. */
 export interface AddMessagingOrchestratorInput {
   workspaceId: string;
   provider?: AgentProviderId;
@@ -88,27 +74,20 @@ export interface AddMessagingOrchestratorInput {
   reasoningEffort?: AgentReasoningEffort;
 }
 
-/** The new orchestrator, and the sidebar section it went to, which the screen shows collapsed. */
 export interface AddMessagingOrchestratorResult {
   agentId: string;
   sectionId: string | null;
 }
 
-/** One Discord role, by the name it had when the host read it. */
 export interface MessagingRole {
   id: string;
   name: string;
 }
 
-/**
- * Who can use OpenBot in one Discord server: the members with one of these roles. Empty lets everyone.
- * OpenBot ignores a mention from anyone else.
- */
 export interface DiscordAccess {
   allowedRoles: MessagingRole[];
 }
 
-/** The roles of a Discord server that a person can have, highest first, to choose from. */
 export interface DiscordRoleList {
   roles: MessagingRole[];
 }
@@ -118,45 +97,35 @@ export interface SetDiscordAccessInput {
   allowedRoles: MessagingRole[];
 }
 
-/** The Discord server of a joined server: its Discord guild ID. */
 export interface HostDiscordAccessInput {
   workspaceId: string;
 }
 
 export type HostSetDiscordAccessInput = SetDiscordAccessInput;
 
-/** The Slack workspaces connected on this computer. */
 export type SlackOverview = MessagingOverview;
 export type SlackWorkspaceInput = MessagingWorkspaceInput;
 export type SetSlackEnabledInput = SetMessagingEnabledInput;
 export type AddSlackOrchestratorInput = AddMessagingOrchestratorInput;
 export type AddSlackOrchestratorResult = AddMessagingOrchestratorResult;
 
-/** The Telegram chats linked to this computer. Each is one connection; one orchestrator answers all. */
 export type TelegramOverview = MessagingOverview;
 export type TelegramChatInput = MessagingWorkspaceInput;
 export type SetTelegramEnabledInput = SetMessagingEnabledInput;
 
-/** Where the user adds the OpenBot bot: a group, or a direct chat with the bot. */
 export interface ConnectTelegramChatInput {
   place: "group" | "direct";
 }
 
-/**
- * The page that a connect opens. A joined server opens no page and returns it to the client. `nonce`
- * names the Slack or Discord install, which ends in a deep link to the client; Telegram has none.
- */
 export interface MessagingConnectPage {
   url: string;
   nonce: string | null;
 }
 
-/** One platform of a joined server, which an owner or admin manages from their own computer. */
 export interface HostMessagingPlatformInput {
-  platform: MessagingPlatform;
+  platform: ConnectorMessagingPlatform;
 }
 
-/** `place` is where a Telegram chat adds the bot; Slack and Discord ignore it. */
 export interface HostMessagingConnectInput extends HostMessagingPlatformInput {
   place: ConnectTelegramChatInput["place"] | null;
 }
@@ -169,30 +138,23 @@ export interface HostSetMessagingEnabledInput extends HostMessagingWorkspaceInpu
   enabled: boolean;
 }
 
-/** Telegram has one orchestrator for all chats, so its `workspaceId` is null. */
 export interface HostAddMessagingOrchestratorInput extends HostMessagingPlatformInput {
   workspaceId: string | null;
 }
 
-/** The host of each platform's connect page. A joined server names the page, so nothing else opens. */
-const MESSAGING_PAGE_HOSTS: Record<MessagingPlatform, string> = {
+const MESSAGING_PAGE_HOSTS: Record<ConnectorMessagingPlatform, string> = {
   slack: "slack.com",
   discord: "discord.com",
   telegram: "t.me",
 };
 
-/** The connect page that a joined server named, when it is the platform's own https page. */
-export function messagingPage(platform: MessagingPlatform, address: string | null): string | null {
+export function messagingPage(platform: ConnectorMessagingPlatform, address: string | null): string | null {
   const url = address === null ? null : URL.parse(address);
   return url?.protocol === "https:" && url.hostname === MESSAGING_PAGE_HOSTS[platform] && url.port === ""
     ? url.toString()
     : null;
 }
 
-/**
- * Reads a joined server's connections. A later host can name a state or a credential state that this
- * build does not know: it shows as an error, and the connection stays in the list.
- */
 export function decodeHostMessagingOverview(value: unknown): MessagingOverview {
   const connections =
     isDynamicRecord(value) && Array.isArray(value.connections) && value.connections.length <= TELEGRAM_ROUTE_CHATS_LIMIT
@@ -213,7 +175,6 @@ export function decodeHostMessagingOverview(value: unknown): MessagingOverview {
   return overview;
 }
 
-/** Creates the Telegram Orchestrator, which every Telegram chat shares. */
 export type AddTelegramOrchestratorInput = Omit<AddMessagingOrchestratorInput, "workspaceId">;
 
 function isScopeList(value: unknown): value is string[] {
@@ -255,7 +216,6 @@ export function isAddMessagingOrchestratorResult(value: unknown): value is AddMe
   );
 }
 
-/** One connection per chat, so a host has as many as the account service links to it. */
 export function isTelegramOverview(value: unknown): value is TelegramOverview {
   return (
     isDynamicRecord(value) &&
@@ -288,9 +248,307 @@ export function isDiscordRoleList(value: unknown): value is DiscordRoleList {
   return isDynamicRecord(value) && isRoleList(value.roles, MESSAGING_LIMITS.roles);
 }
 
-/** A new role list, or null when it is too long, repeats a role, or has an invalid role. */
 export function parseDiscordAllowedRoles(value: unknown): MessagingRole[] | null {
   if (!isRoleList(value, MESSAGING_LIMITS.allowedRoles)) return null;
   const ids = new Set(value.map((role) => role.id));
   return ids.size === value.length ? value.map((role) => ({ id: role.id, name: role.name })) : null;
+}
+
+export interface WhatsAppSender {
+  id: string;
+  kind: "contact" | "group";
+  name: string;
+  readOnly?: boolean;
+}
+
+export interface WhatsAppPairingRequest {
+  code: string;
+  senderId: string;
+  name: string;
+  expiresAt: string;
+}
+
+export interface WhatsAppAccount {
+  workspaceId: string;
+  ownNumber: boolean;
+  workingMessage?: boolean;
+  statusReactions?: boolean;
+  allowedSenders: WhatsAppSender[];
+  pendingRequests: WhatsAppPairingRequest[];
+}
+
+export interface WhatsAppOverview extends MessagingOverview {
+  accounts: WhatsAppAccount[];
+}
+
+export interface StartWhatsAppLinkInput {
+  method: "qr" | "code";
+  phoneNumber: string | null;
+  ownNumber: boolean;
+}
+
+export interface WhatsAppLinkState {
+  status: "idle" | "waiting" | "linked" | "failed";
+  qr: string | null;
+  code: string | null;
+  workspaceId: string | null;
+  error: "timeout" | "refused" | "busy" | "unavailable" | null;
+}
+
+export interface WhatsAppGroup {
+  id: string;
+  name: string;
+}
+
+export interface WhatsAppGroupList {
+  groups: WhatsAppGroup[];
+}
+
+export interface WhatsAppSenderInput {
+  workspaceId: string;
+  sender: WhatsAppSender;
+}
+
+export interface RemoveWhatsAppSenderInput {
+  workspaceId: string;
+  senderId: string;
+}
+
+export interface AnswerWhatsAppRequestInput {
+  workspaceId: string;
+  code: string;
+  approve: boolean;
+}
+
+export interface SetWhatsAppOwnNumberInput {
+  workspaceId: string;
+  ownNumber: boolean;
+}
+
+export interface SetWhatsAppWorkingMessageInput {
+  workspaceId: string;
+  workingMessage: boolean;
+}
+
+export interface WhatsAppWorkingMessageList {
+  numbers: { workspaceId: string; workingMessage: boolean }[];
+}
+
+export interface SetWhatsAppStatusReactionsInput {
+  workspaceId: string;
+  statusReactions: boolean;
+}
+
+export interface WhatsAppStatusReactionsList {
+  numbers: { workspaceId: string; statusReactions: boolean }[];
+}
+
+export interface SetWhatsAppSenderReadOnlyInput {
+  workspaceId: string;
+  senderId: string;
+  readOnly: boolean;
+}
+
+export interface WhatsAppReadOnlyList {
+  numbers: { workspaceId: string; readOnly: string[] }[];
+}
+
+export type AddWhatsAppOrchestratorInput = Omit<AddMessagingOrchestratorInput, "workspaceId">;
+
+const WHATSAPP_NUMBER = /^[0-9]{5,20}$/u;
+const WHATSAPP_GROUP = /^[0-9-]{5,64}@g\.us$/u;
+const WHATSAPP_CODE = /^[A-Z0-9]{6}$/u;
+const PAIRING_CODE = /^[A-Z0-9]{8}$/u;
+
+export function isWhatsAppSender(value: unknown): value is WhatsAppSender {
+  return (
+    isDynamicRecord(value) &&
+    typeof value.id === "string" &&
+    (value.kind === "contact"
+      ? WHATSAPP_NUMBER.test(value.id)
+      : value.kind === "group" && WHATSAPP_GROUP.test(value.id)) &&
+    isBoundedString(value.name, MESSAGING_LIMITS.name) &&
+    (value.readOnly === undefined || isBoolean(value.readOnly))
+  );
+}
+
+function isWhatsAppPairingRequest(value: unknown): value is WhatsAppPairingRequest {
+  return (
+    isDynamicRecord(value) &&
+    typeof value.code === "string" &&
+    WHATSAPP_CODE.test(value.code) &&
+    typeof value.senderId === "string" &&
+    WHATSAPP_NUMBER.test(value.senderId) &&
+    isBoundedString(value.name, MESSAGING_LIMITS.name) &&
+    isBoundedString(value.expiresAt, 64)
+  );
+}
+
+function isWhatsAppAccount(value: unknown): value is WhatsAppAccount {
+  return (
+    isDynamicRecord(value) &&
+    isIdentifier(value.workspaceId) &&
+    isBoolean(value.ownNumber) &&
+    (value.workingMessage === undefined || isBoolean(value.workingMessage)) &&
+    (value.statusReactions === undefined || isBoolean(value.statusReactions)) &&
+    Array.isArray(value.allowedSenders) &&
+    value.allowedSenders.length <= MESSAGING_LIMITS.allowedSenders &&
+    value.allowedSenders.every(isWhatsAppSender) &&
+    Array.isArray(value.pendingRequests) &&
+    value.pendingRequests.length <= MESSAGING_LIMITS.pendingRequests &&
+    value.pendingRequests.every(isWhatsAppPairingRequest)
+  );
+}
+
+export function isWhatsAppOverview(value: unknown): value is WhatsAppOverview {
+  return (
+    isMessagingOverview(value) &&
+    isDynamicRecord(value) &&
+    Array.isArray(value.accounts) &&
+    value.accounts.length <= MESSAGING_LIMITS.connections &&
+    value.accounts.every(isWhatsAppAccount)
+  );
+}
+
+export function isWhatsAppLinkState(value: unknown): value is WhatsAppLinkState {
+  return (
+    isDynamicRecord(value) &&
+    isOneOf(["idle", "waiting", "linked", "failed"] as const, value.status) &&
+    isNullableBoundedString(value.qr, 1_024) &&
+    (value.code === null || (typeof value.code === "string" && PAIRING_CODE.test(value.code))) &&
+    (value.workspaceId === null || isIdentifier(value.workspaceId)) &&
+    (value.error === null || isOneOf(WHATSAPP_LINK_ERRORS, value.error))
+  );
+}
+
+const WHATSAPP_LINK_ERRORS = ["timeout", "refused", "busy", "unavailable"] as const;
+
+export function decodeHostWhatsAppOverview(value: unknown): WhatsAppOverview {
+  const overview = { ...decodeHostMessagingOverview(value), accounts: isDynamicRecord(value) ? value.accounts : null };
+  if (!isWhatsAppOverview(overview)) throw new Error("Invalid WhatsApp response.");
+  return overview;
+}
+
+export function isWhatsAppWorkingMessageList(value: unknown): value is WhatsAppWorkingMessageList {
+  return (
+    isDynamicRecord(value) &&
+    Array.isArray(value.numbers) &&
+    value.numbers.length <= MESSAGING_LIMITS.connections &&
+    value.numbers.every(
+      (entry: unknown) => isDynamicRecord(entry) && isIdentifier(entry.workspaceId) && isBoolean(entry.workingMessage),
+    )
+  );
+}
+
+export function withWhatsAppWorkingMessages(
+  overview: WhatsAppOverview,
+  settings: WhatsAppWorkingMessageList | null,
+): WhatsAppOverview {
+  if (!settings) return overview;
+  const values = new Map(settings.numbers.map((entry) => [entry.workspaceId, entry.workingMessage]));
+  return {
+    ...overview,
+    accounts: overview.accounts.map((account) => {
+      const workingMessage = values.get(account.workspaceId);
+      return workingMessage === undefined ? account : { ...account, workingMessage };
+    }),
+  };
+}
+
+export function isWhatsAppStatusReactionsList(value: unknown): value is WhatsAppStatusReactionsList {
+  return (
+    isDynamicRecord(value) &&
+    Array.isArray(value.numbers) &&
+    value.numbers.length <= MESSAGING_LIMITS.connections &&
+    value.numbers.every(
+      (entry: unknown) => isDynamicRecord(entry) && isIdentifier(entry.workspaceId) && isBoolean(entry.statusReactions),
+    )
+  );
+}
+
+export function withWhatsAppStatusReactions(
+  overview: WhatsAppOverview,
+  settings: WhatsAppStatusReactionsList | null,
+): WhatsAppOverview {
+  if (!settings) return overview;
+  const values = new Map(settings.numbers.map((entry) => [entry.workspaceId, entry.statusReactions]));
+  return {
+    ...overview,
+    accounts: overview.accounts.map((account) => {
+      const statusReactions = values.get(account.workspaceId);
+      return statusReactions === undefined ? account : { ...account, statusReactions };
+    }),
+  };
+}
+
+export function isWhatsAppReadOnlyList(value: unknown): value is WhatsAppReadOnlyList {
+  return (
+    isDynamicRecord(value) &&
+    Array.isArray(value.numbers) &&
+    value.numbers.length <= MESSAGING_LIMITS.connections &&
+    value.numbers.every(
+      (entry: unknown) =>
+        isDynamicRecord(entry) &&
+        isIdentifier(entry.workspaceId) &&
+        Array.isArray(entry.readOnly) &&
+        entry.readOnly.length <= MESSAGING_LIMITS.allowedSenders &&
+        entry.readOnly.every((id: unknown) => isBoundedString(id, 128)),
+    )
+  );
+}
+
+export function withWhatsAppReadOnly(
+  overview: WhatsAppOverview,
+  settings: WhatsAppReadOnlyList | null,
+): WhatsAppOverview {
+  if (!settings) return overview;
+  const values = new Map(settings.numbers.map((entry) => [entry.workspaceId, new Set(entry.readOnly)]));
+  return {
+    ...overview,
+    accounts: overview.accounts.map((account) => {
+      const readOnly = values.get(account.workspaceId);
+      return readOnly
+        ? {
+            ...account,
+            allowedSenders: account.allowedSenders.map((sender) => ({ ...sender, readOnly: readOnly.has(sender.id) })),
+          }
+        : account;
+    }),
+  };
+}
+
+export function decodeHostWhatsAppLinkState(value: unknown): WhatsAppLinkState {
+  const state =
+    isDynamicRecord(value) && value.error !== null && !isOneOf(WHATSAPP_LINK_ERRORS, value.error)
+      ? { ...value, error: "unavailable" }
+      : value;
+  if (!isWhatsAppLinkState(state)) throw new Error("Invalid WhatsApp response.");
+  return state;
+}
+
+export function isWhatsAppGroupList(value: unknown): value is WhatsAppGroupList {
+  return (
+    isDynamicRecord(value) &&
+    Array.isArray(value.groups) &&
+    value.groups.length <= MESSAGING_LIMITS.groups &&
+    value.groups.every(
+      (group: unknown) =>
+        isDynamicRecord(group) &&
+        typeof group.id === "string" &&
+        WHATSAPP_GROUP.test(group.id) &&
+        isBoundedString(group.name, MESSAGING_LIMITS.name),
+    )
+  );
+}
+
+export function parseWhatsAppPhoneNumber(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const digits = value.replace(/[\s()+-]/gu, "");
+  return WHATSAPP_NUMBER.test(digits) ? digits : null;
+}
+
+export function parseWhatsAppRequestCode(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const code = value.trim().toUpperCase();
+  return WHATSAPP_CODE.test(code) ? code : null;
 }

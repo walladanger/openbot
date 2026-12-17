@@ -1,10 +1,10 @@
 {
-  "version": "1.4.5",
+  "version": "1.4.15",
   "highlights": [
-    "Tap the speaker under an agent message to hear it read aloud with your reply voice.",
-    "Manage the server from the phone: providers and their accounts, custom providers, the ACP registry, browser profiles, agent folders and backup models.",
-    "Move a server with the new Transfer page, or import agents from a Grok Bot or Hermes Agent export.",
-    "The server Usage screen shows how much of each provider plan limit is left and when it resets.",
-    "The app reconnects within about 30 seconds after the server comes back, and keeps working when a server changes its key."
+    "Chats open faster, and long chats scroll and stream more smoothly.",
+    "Agents, channels and the newest messages now stay up to date by themselves.",
+    "Change the provider or model of an agent while it works: it uses the new choice from its next turn.",
+    "New privacy setting: \"Load remote content in chats\", in Server Settings > Agents.",
+    "On Android, dictation now continues until you tap Stop."
   ]
 }

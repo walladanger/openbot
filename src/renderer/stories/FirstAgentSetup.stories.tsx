@@ -12,8 +12,6 @@ import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { STORY_AGENT_STATUS, STORY_MODELS } from "./fixtures";
 
-// The first face, as the app picks one at random. Story args are made before a provider renders, so
-// the default name is English.
 const DEFAULT_FIRST_AGENT_DRAFT = createFirstAgentDraft(() => 0);
 
 function draftFromSuggestion(suggestion: FirstAgentSuggestion): FirstAgentDraft {
@@ -55,6 +53,9 @@ const args: FirstAgentSetupProps = {
   value: DEFAULT_FIRST_AGENT_DRAFT,
   suggestions: FIRST_AGENT_SUGGESTIONS,
   submitting: false,
+  modelOptions: STORY_MODELS,
+  agentStatus: STORY_AGENT_STATUS,
+  onManageProviders: fn(),
   onChange: fn(),
   onSubmit: fn(),
 };
@@ -103,11 +104,6 @@ export const SmallWindow: Story = {
   parameters: { viewport: { defaultViewport: "firstAgentSmall" } },
 };
 
-/** The model picker lists only the providers that can run, and its plus opens the provider settings. */
-export const ModelPicker: Story = {
-  args: { modelOptions: STORY_MODELS, agentStatus: STORY_AGENT_STATUS, onManageProviders: fn() },
-};
-
 export const LongPrompt: Story = {
   args: {
     value: {
@@ -117,8 +113,6 @@ export const LongPrompt: Story = {
         (_, index) => `Task ${index + 1}: Help me organize my notes, errands, and plans for the week.`,
       ).join("\n"),
     },
-    modelOptions: STORY_MODELS,
-    agentStatus: STORY_AGENT_STATUS,
   },
   parameters: { viewport: { defaultViewport: "firstAgentSmall" } },
 };

@@ -3,10 +3,6 @@ import { Show } from "solid-js";
 import { ThreadTabIcon } from "./ThreadStatusMark";
 import { carriedThreadTab, type ThreadTabRow } from "./thread-tab-drag";
 
-/**
- * A copy of the tab that the pointer holds over the other row. The row that the tab comes from draws
- * it, so the copy shows once.
- */
 export function ThreadTabGhost(props: { from: ThreadTabRow }) {
   const carried = () => {
     const carry = carriedThreadTab();
@@ -23,7 +19,9 @@ export function ThreadTabGhost(props: { from: ThreadTabRow }) {
                 <ThreadTabIcon status={carry().thread.status} />
               </span>
             </span>
-            <span class="side-panel-tab-label">{carry().thread.title}</span>
+            <span class="side-panel-tab-label" dir="auto">
+              {carry().thread.title}
+            </span>
           </div>
         </Portal>
       )}

@@ -1,10 +1,13 @@
+import type { ExpressionId } from "@norbert_bodziony/bloub";
 import { agentProviderDescriptor } from "@openbot/contracts/agent-providers";
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import type {
+  AccountUsage,
   AgentModelId,
   AgentProviderId,
   AgentReasoningEffort,
   AgentStatus,
+  AvatarColor,
   AvatarHue,
   ClientAgentModelOption,
   CustomAgentSummary,
@@ -14,12 +17,18 @@ import type {
 import type { AppTextKey, AppTranslate } from "@openbot/i18n";
 import { Button, Field, Input, Textarea } from "@openbot/ui";
 import { createSignal, For, onSettled, Show } from "solid-js";
-import { AVATAR_HUE_CHOICES, avatarCandidateSeeds, avatarHeadColor, avatarHueSwatch } from "../../bloub-avatar";
+import {
+  AVATAR_COLOR_CHOICES,
+  avatarHeadColor,
+  avatarSeedForFace,
+  isAvatarColorChoice,
+  type SupportedAvatarSilhouetteId,
+} from "../../bloub-avatar";
 import { ProviderModelPicker } from "../../components/ProviderModelPicker";
 import { currentText, useText } from "../../text";
 import { prefersReducedMotion } from "../../utils";
 import { AgentAvatar } from "./AgentAvatar";
-import { AVATAR_HUE_LABEL } from "./avatar-hue-label";
+import { avatarColorChoiceLabel } from "./avatar-hue-label";
 import { InstructionsLimit, instructionsTooLong } from "./InstructionsLimit";
 
 export interface FirstAgentDraft {
@@ -27,17 +36,14 @@ export interface FirstAgentDraft {
   purpose: string;
   avatarSeed: string;
   avatarHue: AvatarHue | null;
+  avatarColor?: AvatarColor | null | undefined;
   suggestionId: string | null;
   provider: AgentProviderId;
   model: AgentModelId;
-  /** The reasoning level the user chose. Absent, the agent starts on the model's default level. */
   reasoningEffort?: AgentReasoningEffort | undefined;
+  providerAccountId?: string | undefined;
 }
 
-/**
- * A suggested agent. The name, description and purpose are catalog keys: selecting the suggestion
- * copies their text in the interface language into the draft, so the created agent gets that text.
- */
 export interface FirstAgentSuggestion {
   id: string;
   nameKey: AppTextKey;
@@ -54,36 +60,47 @@ export interface FirstAgentSetupProps {
   mode?: "first" | "additional";
   submitting?: boolean;
   error?: string | null;
-  /** The live catalog behind the model picker. Absent, the form keeps no model choice. */
   modelOptions?: ClientAgentModelOption[] | undefined;
   agentStatus?: AgentStatus | undefined;
+  accountChoice?: boolean | undefined;
+  accountUsage?: AccountUsage | null | undefined;
   runtimeStatuses?: Partial<Record<AgentProviderId, ProviderRuntimeStatus>> | undefined;
   customProviders?: readonly CustomProviderSummary[] | undefined;
-  /** The user's own ACP agents on this computer, for the model picker's Custom tab. */
   customAgents?: readonly CustomAgentSummary[] | undefined;
   onDownloadProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onCancelProviderDownload?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onConnectProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onAddCustomProvider?: ((trigger: HTMLElement) => void) | undefined;
-  /** Opens the provider settings from a plus button in the model picker. */
   onManageProviders?: ((trigger: HTMLElement) => void) | undefined;
   onChange: (value: FirstAgentDraft) => void;
   onSubmit: (value: FirstAgentDraft) => void | Promise<void>;
   onCancel?: (() => void) | undefined;
 }
 
-export const FIRST_AGENT_AVATAR_SEEDS = avatarCandidateSeeds("first-bot", "first-bot", 0);
+const FIRST_AGENT_FACES: ReadonlyArray<{ shape: SupportedAvatarSilhouetteId; expression: ExpressionId }> = [
+  { shape: "cercle", expression: "attentif" },
+  { shape: "squircle", expression: "curieux" },
+  { shape: "triangle", expression: "neutre" },
+  { shape: "hexagone", expression: "surpris" },
+  { shape: "carre", expression: "attentif" },
+  { shape: "galet", expression: "curieux" },
+  { shape: "pentagone", expression: "neutre" },
+  { shape: "capsule", expression: "attentif" },
+  { shape: "losange", expression: "curieux" },
+  { shape: "nuage", expression: "surpris" },
+  { shape: "squircle", expression: "neutre" },
+  { shape: "cercle", expression: "curieux" },
+];
+
+export const FIRST_AGENT_AVATAR_SEEDS = FIRST_AGENT_FACES.map((face) => avatarSeedForFace("first-bot", face));
 
 const SUGGESTION_MOMENTUM_FRICTION = 0.88;
 const SUGGESTION_MOMENTUM_MINIMUM = 0.01;
 const SUGGESTION_MOMENTUM_MAXIMUM = 1.75;
 const SUGGESTION_DRAG_THRESHOLD = 8;
 const MOTION_FRAME_DURATION = 1000 / 60;
+const FACE_CHOICE_EYE_SCALE = 1.25;
 
-/**
- * A new draft. Its name is the default name in the interface language when the draft is made: the
- * name is the user's value from then on, and becomes the created agent's name.
- */
 export function createFirstAgentDraft(random: () => number = Math.random): FirstAgentDraft {
   const index = Math.min(FIRST_AGENT_AVATAR_SEEDS.length - 1, Math.floor(random() * FIRST_AGENT_AVATAR_SEEDS.length));
   return {
@@ -159,7 +176,8 @@ function matchesSuggestion(draft: FirstAgentDraft, suggestion: FirstAgentSuggest
     draft.name === t(suggestion.nameKey) &&
     draft.purpose === t(suggestion.purposeKey) &&
     draft.avatarSeed === suggestion.avatarSeed &&
-    draft.avatarHue === suggestion.avatarHue
+    draft.avatarHue === suggestion.avatarHue &&
+    (draft.avatarColor ?? null) === null
   );
 }
 
@@ -231,10 +249,25 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
       props.onCancel();
     };
     const list = suggestionList;
-    if (list) observer.observe(list);
+    const scrollOnWheel = (event: WheelEvent) => {
+      if (event.ctrlKey) return;
+      if (!list || props.submitting || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      const rightToLeft = getComputedStyle(list).direction === "rtl";
+      const position = rightToLeft ? -list.scrollLeft : list.scrollLeft;
+      const maximumScroll = list.scrollWidth - list.clientWidth;
+      if (event.deltaY > 0 ? position >= maximumScroll - 1 : position <= 1) return;
+      event.preventDefault();
+      stopSuggestionMomentum();
+      list.scrollLeft += rightToLeft ? -event.deltaY : event.deltaY;
+    };
+    if (list) {
+      observer.observe(list);
+      list.addEventListener("wheel", scrollOnWheel, { passive: false });
+    }
     document.addEventListener("keydown", closeOnEscape);
     return () => {
       observer.disconnect();
+      list?.removeEventListener("wheel", scrollOnWheel);
       document.removeEventListener("keydown", closeOnEscape);
       stopSuggestionMomentum();
     };
@@ -287,6 +320,10 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
     }, 0);
   }
 
+  function automaticColor(): boolean {
+    return props.value.avatarHue === null && (props.value.avatarColor ?? null) === null;
+  }
+
   function updateDraft(updates: Partial<FirstAgentDraft>): void {
     if (props.submitting) return;
     const next = { ...props.value, ...updates };
@@ -304,25 +341,31 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
       purpose: t(suggestion.purposeKey),
       avatarSeed: suggestion.avatarSeed,
       avatarHue: suggestion.avatarHue,
+      avatarColor: null,
       suggestionId: suggestion.id,
       provider: props.value.provider,
       model: props.value.model,
       reasoningEffort: props.value.reasoningEffort,
+      providerAccountId: props.value.providerAccountId,
     });
   }
 
   const modelOption = (provider: AgentProviderId, model: AgentModelId) =>
     props.modelOptions?.find((option) => option.provider === provider && option.id === model);
-  /** The level the agent starts on: the user's choice, else the model's default. */
   const reasoningEffort = () =>
     props.value.reasoningEffort ?? modelOption(props.value.provider, props.value.model)?.defaultReasoningEffort;
 
-  /** A new model keeps the chosen level when it supports it, and else starts on its own default. */
-  function selectModel(model: AgentModelId, provider: AgentProviderId): void {
-    const kept = props.value.reasoningEffort;
+  function selectModel(
+    model: AgentModelId,
+    provider: AgentProviderId,
+    accountId?: string | null,
+    effort?: AgentReasoningEffort,
+  ): void {
+    const kept = effort ?? props.value.reasoningEffort;
     updateDraft({
       model,
       provider,
+      providerAccountId: props.accountChoice ? (accountId ?? undefined) : undefined,
       reasoningEffort:
         kept && modelOption(provider, model)?.supportedReasoningEfforts.includes(kept) ? kept : undefined,
     });
@@ -336,7 +379,12 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
           data-avatar-seed={props.value.avatarSeed}
           data-avatar-hue={props.value.avatarHue ?? "automatic"}
         >
-          <AgentAvatar seed={props.value.avatarSeed} hue={props.value.avatarHue} motion="idle" />
+          <AgentAvatar
+            seed={props.value.avatarSeed}
+            hue={props.value.avatarHue}
+            color={props.value.avatarColor ?? null}
+            motion="idle"
+          />
           <h1 aria-live="polite">{displayName()}</h1>
         </div>
         <Show when={props.mode === "additional" && props.onCancel}>
@@ -373,6 +421,7 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
             <AgentAvatar
               seed={props.value.avatarSeed}
               hue={props.value.avatarHue}
+              color={props.value.avatarColor ?? null}
               motion="idle"
               animationOffset={0.4}
             />
@@ -387,28 +436,30 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
                 size="sm"
                 class="first-agent-color-choice"
                 aria-label={t("agent.setup.colorAutomatic")}
-                aria-pressed={props.value.avatarHue === null ? "true" : "false"}
+                aria-pressed={automaticColor() ? "true" : "false"}
                 data-cuelume-tap="select"
-                onClick={() => updateDraft({ avatarHue: null })}
+                onClick={() => updateDraft({ avatarHue: null, avatarColor: null })}
               >
                 <span
                   class="first-agent-color-swatch"
                   style={{ background: avatarHeadColor(props.value.avatarSeed, null) }}
                 />
               </Button>
-              <For each={AVATAR_HUE_CHOICES}>
+              <For each={AVATAR_COLOR_CHOICES}>
                 {(option) => (
                   <Button
                     variant="ghost"
                     type="button"
                     size="sm"
                     class="first-agent-color-choice"
-                    aria-label={t("agent.setup.colorOption", { color: t(AVATAR_HUE_LABEL[option.hue]) })}
-                    aria-pressed={props.value.avatarHue === option.hue ? "true" : "false"}
+                    aria-label={t("agent.setup.colorOption", { color: t(avatarColorChoiceLabel(option)) })}
+                    aria-pressed={
+                      isAvatarColorChoice(option, props.value.avatarHue, props.value.avatarColor) ? "true" : "false"
+                    }
                     data-cuelume-tap="select"
-                    onClick={() => updateDraft({ avatarHue: option.hue })}
+                    onClick={() => updateDraft({ avatarHue: option.hue, avatarColor: option.color })}
                   >
-                    <span class="first-agent-color-swatch" style={{ background: avatarHueSwatch(option.hue) }} />
+                    <span class="first-agent-color-swatch" style={{ background: option.swatch }} />
                   </Button>
                 )}
               </For>
@@ -433,8 +484,10 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
                     <AgentAvatar
                       seed={seed}
                       hue={props.value.avatarHue}
+                      color={props.value.avatarColor ?? null}
                       motion="idle"
                       animationOffset={index() * 0.16}
+                      eyeScale={FACE_CHOICE_EYE_SCALE}
                     />
                   </Button>
                 )}
@@ -474,6 +527,9 @@ export function FirstAgentSetup(props: FirstAgentSetupProps) {
                       value={props.value.model}
                       modelOptions={options()}
                       agentStatus={status()}
+                      accountChoice={props.accountChoice === true}
+                      providerAccountId={props.value.providerAccountId}
+                      accountUsage={props.accountUsage}
                       runtimeStatuses={props.runtimeStatuses}
                       customProviders={props.customProviders}
                       customAgents={props.customAgents}

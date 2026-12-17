@@ -32,12 +32,14 @@
       "!tools/ui-foundation/fixtures",
       "!!coverage",
       "!!.openbot-build",
+      "!!scripts/provider-live/.e2e",
       "!!Agents",
       "!!Bots",
       "!!Shared",
       "!!.worktrees",
       "!!.agents",
       "!src/renderer/src/vendor",
+      "!packages/whatsapp/vendor",
       "!marketplace/production-catalog/bundles"
     ]
   },
@@ -277,6 +279,10 @@
         "./tools/biome/anti-slop/rules/no-collections-in-stores.grit",
         "./tools/biome/anti-slop/rules/no-cleanup-in-effect-callbacks.grit"
       ]
+    },
+    {
+      "includes": ["src/backend/**", "src/main/**", "!src/backend/database/sqlite-transaction.ts"],
+      "plugins": ["./tools/biome/anti-slop/rules/no-raw-sqlite-transaction.grit"]
     },
     {
       "includes": ["**/*.stories.ts", "**/*.stories.tsx"],

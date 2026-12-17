@@ -2,7 +2,7 @@ name: Remote desktop runtime
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, recovery/openbot-0.81.2]
     paths:
       - ".github/workflows/remote-desktop-runtime.yml"
       - "native-runtime.lock.json"
@@ -186,8 +186,8 @@ jobs:
         with:
           bun-version: 1.4.2
 
-      - name: Set up Windows Node.js
-        if: runner.os == 'Windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+      - name: Set up Node.js
+        if: (runner.os == 'Windows' || runner.os == 'macOS') && steps.runtime-cache.outputs.cache-hit != 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -203,12 +203,22 @@ jobs:
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS' && steps.runtime-cache.outputs.cache-hit != 'true'
+        env:
+          CMAKE_VERSION: 4.1.2
+          CMAKE_SHA256: 3be85f5b999e327b1ac7d804cbc9acd767059e9f603c42ec2765f6ab68fbd367
         # Sunshine does not build with OpenSSL 4. Runner images since 2026-10-28 link openssl@4 into the
         # Homebrew prefix, where CMake finds it before the keg-only openssl@3.
         run: |
-          brew install cmake ninja node pkgconf icu4c@78 miniupnpc openssl@3 opus
+          brew install ninja pkgconf icu4c@78 miniupnpc openssl@3 opus
           if brew list openssl@4 >/dev/null 2>&1; then brew unlink openssl@4; fi
           brew link --force --overwrite openssl@3
+          cmake_archive="$RUNNER_TEMP/cmake-$CMAKE_VERSION.tar.gz"
+          curl -fsSL -o "$cmake_archive" "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/cmake-$CMAKE_VERSION-macos-universal.tar.gz"
+          echo "$CMAKE_SHA256  $cmake_archive" | shasum -a 256 -c -
+          tar -xzf "$cmake_archive" -C "$RUNNER_TEMP"
+          cmake_bin="$RUNNER_TEMP/cmake-$CMAKE_VERSION-macos-universal/CMake.app/Contents/bin"
+          "$cmake_bin/cmake" --version
+          echo "$cmake_bin" >> "$GITHUB_PATH"
 
       - name: Set up Windows build dependencies
         if: runner.os == 'Windows' && steps.runtime-cache.outputs.cache-hit != 'true'
@@ -218,6 +228,7 @@ jobs:
           update: true
           install: >-
             git
+            wget
             mingw-w64-ucrt-x86_64-boost
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-cppwinrt
@@ -229,9 +240,16 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-nlohmann-json
             mingw-w64-ucrt-x86_64-onevpl
-            mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-toolchain
+
+      - name: Install the OpenSSL 3 package for the Windows build
+        if: runner.os == 'Windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          wget https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-openssl-3.6.5-1-any.pkg.tar.zst
+          echo "773e021ebad83f14b5c103db467411e8ff064663e1c7e7f730e2be72f4117064  mingw-w64-ucrt-x86_64-openssl-3.6.5-1-any.pkg.tar.zst" | sha256sum -c
+          pacman -Udd --noconfirm mingw-w64-ucrt-x86_64-openssl-3.6.5-1-any.pkg.tar.zst
 
       # The Linux build captures X11 and encodes in software; the packages match
       # LINUX_SUNSHINE_OPTIONS in scripts/build-remote-desktop-runtime.ts.

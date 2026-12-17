@@ -67,7 +67,6 @@ export function decodeProfileV4Request(generate: boolean, value: unknown): TeamP
 export function decodeProfileV4Response(generate: boolean, value: unknown): TeamProtocolV4BaseJsonObject {
   if (generate) return decodeProfileV4Draft(value, true);
   if (!isDynamicRecord(value)) throw new Error("Invalid profile v4 response.");
-  // Agent and sidebar fields retain their already frozen v1 representations and projections.
   return {
     agent: decodeTeamProtocolV4BaseHttpResponse("PATCH", "/v1/agents/profile-saved", 200, value.agent),
     layout: decodeTeamProtocolV4BaseHttpResponse("GET", "/v1/sidebar-layout", 200, value.layout),

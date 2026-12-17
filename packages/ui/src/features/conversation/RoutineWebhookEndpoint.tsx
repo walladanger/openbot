@@ -1,17 +1,25 @@
 import { MASKED_WEBHOOK_SECRET } from "@openbot/contracts/event-filter-value";
-import { Button, ConfirmDialog, CopyButton, IconButton, RefreshCw, Text } from "@openbot/ui";
-import { createSignal, Show } from "solid-js";
+import {
+  Bot,
+  Button,
+  ConfirmDialog,
+  CopyButton,
+  Field,
+  IconButton,
+  Input,
+  KeyRound,
+  RefreshCw,
+  Text,
+} from "@openbot/ui";
+import { createEffect, createMemo, createSignal, Show } from "solid-js";
 import { useText } from "../../text";
 
 export interface RoutineWebhookUrlFieldProps {
-  /** The URL the host made. Null until the relay registers the route. */
   url: string | null;
-  /** The relay connection of the host. Null when it is not known. */
   connected: boolean | null;
   onCopy?: (() => void) | undefined;
 }
 
-/** The URL of a saved webhook trigger, with a copy action beside it. */
 export function RoutineWebhookUrlField(props: RoutineWebhookUrlFieldProps) {
   const { t } = useText();
   return (
@@ -27,7 +35,6 @@ export function RoutineWebhookUrlField(props: RoutineWebhookUrlFieldProps) {
       >
         {(url) => (
           <>
-            {/* The row leaves out "https://" to show more of the path. Copy gives the full URL. */}
             <code class="routine-webhook-value" title={url()}>
               {url().replace(/^https:\/\//, "")}
             </code>
@@ -45,22 +52,74 @@ export function RoutineWebhookUrlField(props: RoutineWebhookUrlFieldProps) {
   );
 }
 
+export interface RoutineWebhookAgentSecret {
+  routineId: string;
+  agentName: string;
+  give: () => Promise<void>;
+}
+
 export interface RoutineWebhookSecretFieldProps {
-  /** The signing secret that the host returned once. Null when there is nothing to show. */
   secret: string | null;
   onSecretDismiss: () => void;
-  /** Makes a new secret. The parent shows it through `secret`. */
   onRegenerateSecret: () => Promise<void>;
+  onUseSenderSecret?: ((secret: string) => Promise<void>) | undefined;
+  agentSecret?: RoutineWebhookAgentSecret | undefined;
   onCopy?: (() => void) | undefined;
 }
 
-/**
- * The signing secret of a saved webhook trigger: shown once with a copy action and a warning,
- * then masked with a regenerate action that asks first.
- */
 export function RoutineWebhookSecretField(props: RoutineWebhookSecretFieldProps) {
   const { t, errorMessage } = useText();
   const [confirm, setConfirm] = createSignal<{ pending: boolean; error: string | null } | null>(null);
+  const [sender, setSender] = createSignal<{ value: string; pending: boolean; error: string | null } | null>(null);
+  const [agent, setAgent] = createSignal<{ pending: boolean; error: string | null; given: boolean }>({
+    pending: false,
+    error: null,
+    given: false,
+  });
+  const [agentConfirm, setAgentConfirm] = createSignal(false);
+  const agentRoutine = createMemo(() => props.agentSecret?.routineId);
+  createEffect(agentRoutine, () => {
+    setAgent({ pending: false, error: null, given: false });
+    setAgentConfirm(false);
+  });
+
+  async function giveToAgent(): Promise<void> {
+    const action = props.agentSecret;
+    if (!action || agent().pending) return;
+    const sameRoutine = () => props.agentSecret?.routineId === action.routineId;
+    setAgent({ pending: true, error: null, given: false });
+    try {
+      await action.give();
+      if (!sameRoutine()) return;
+      setAgent({ pending: false, error: null, given: true });
+      setAgentConfirm(false);
+    } catch (cause) {
+      if (!sameRoutine()) return;
+      setAgent({
+        pending: false,
+        error: errorMessage(cause, t("routine.webhook.giveSecretFailed", { name: action.agentName })),
+        given: false,
+      });
+    }
+  }
+
+  async function saveSenderSecret(): Promise<void> {
+    const current = sender();
+    const action = props.onUseSenderSecret;
+    if (!current || current.pending || !action) return;
+    const value = current.value.trim();
+    if (!value) {
+      setSender({ ...current, error: t("error.backend.webhookSenderSecretInvalid") });
+      return;
+    }
+    setSender({ ...current, pending: true, error: null });
+    try {
+      await action(value);
+      setSender(null);
+    } catch (cause) {
+      setSender({ ...current, pending: false, error: errorMessage(cause, t("routine.webhook.senderSecretFailed")) });
+    }
+  }
 
   async function regenerate(): Promise<void> {
     if (confirm()?.pending) return;
@@ -85,6 +144,19 @@ export function RoutineWebhookSecretField(props: RoutineWebhookSecretFieldProps)
                 {MASKED_WEBHOOK_SECRET}
               </code>
               <span class="sr-only">{t("routine.webhook.secretHidden")}</span>
+            </>
+          }
+        >
+          {(secret) => (
+            <code class="routine-webhook-value routine-webhook-secret" title={secret()}>
+              {secret()}
+            </code>
+          )}
+        </Show>
+        <span class="routine-webhook-actions">
+          <Show
+            when={props.secret}
+            fallback={
               <IconButton
                 variant="ghost"
                 label={t("routine.webhook.regenerateSecret")}
@@ -92,14 +164,9 @@ export function RoutineWebhookSecretField(props: RoutineWebhookSecretFieldProps)
               >
                 <RefreshCw aria-hidden="true" />
               </IconButton>
-            </>
-          }
-        >
-          {(secret) => (
-            <>
-              <code class="routine-webhook-value routine-webhook-secret" title={secret()}>
-                {secret()}
-              </code>
+            }
+          >
+            {(secret) => (
               <CopyButton
                 value={secret()}
                 label={t("routine.webhook.copySecret")}
@@ -107,9 +174,32 @@ export function RoutineWebhookSecretField(props: RoutineWebhookSecretFieldProps)
                 iconOnly
                 onCopy={() => props.onCopy?.()}
               />
-            </>
-          )}
-        </Show>
+            )}
+          </Show>
+          <Show when={props.agentSecret}>
+            {(action) => (
+              <IconButton
+                variant="ghost"
+                label={t("routine.webhook.giveSecret", { name: action().agentName })}
+                onClick={() => {
+                  setAgent({ pending: false, error: null, given: false });
+                  setAgentConfirm(true);
+                }}
+              >
+                <Bot aria-hidden="true" />
+              </IconButton>
+            )}
+          </Show>
+          <Show when={props.onUseSenderSecret}>
+            <IconButton
+              variant="ghost"
+              label={t("routine.webhook.useSenderSecret")}
+              onClick={() => setSender({ value: "", pending: false, error: null })}
+            >
+              <KeyRound aria-hidden="true" />
+            </IconButton>
+          </Show>
+        </span>
       </div>
       <Show when={props.secret}>
         <div class="routine-webhook-note routine-webhook-secret-note">
@@ -120,6 +210,13 @@ export function RoutineWebhookSecretField(props: RoutineWebhookSecretFieldProps)
             {t("common.done")}
           </Button>
         </div>
+      </Show>
+      <Show when={!props.secret && agent().given ? props.agentSecret : undefined}>
+        {(action) => (
+          <Text variant="caption" tone="success" role="status" class="routine-webhook-note">
+            {t("routine.webhook.secretGiven", { name: action().agentName })}
+          </Text>
+        )}
       </Show>
 
       <ConfirmDialog
@@ -135,23 +232,70 @@ export function RoutineWebhookSecretField(props: RoutineWebhookSecretFieldProps)
         onCancel={() => setConfirm(null)}
         onConfirm={regenerate}
       />
+      <ConfirmDialog
+        open={agentConfirm()}
+        tone="default"
+        icon={<Bot />}
+        title={t("routine.webhook.giveSecretTitle", { name: props.agentSecret?.agentName ?? "" })}
+        description={t("routine.webhook.giveSecretDescription", { name: props.agentSecret?.agentName ?? "" })}
+        confirmLabel={t("routine.webhook.giveSecretConfirm")}
+        cancelLabel={t("common.cancel")}
+        pending={agent().pending}
+        error={agent().error ?? undefined}
+        initialFocus="cancel"
+        onCancel={() => setAgentConfirm(false)}
+        onConfirm={giveToAgent}
+      />
+      <ConfirmDialog
+        open={sender() !== null}
+        tone="default"
+        icon={<KeyRound />}
+        title={t("routine.webhook.senderSecretTitle")}
+        description={t("routine.webhook.senderSecretDescription")}
+        confirmLabel={t("routine.webhook.senderSecretConfirm")}
+        cancelLabel={t("common.cancel")}
+        pending={sender()?.pending ?? false}
+        error={sender()?.error ?? undefined}
+        initialFocus="field"
+        onCancel={() => setSender(null)}
+        onConfirm={saveSenderSecret}
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveSenderSecret();
+          }}
+        >
+          <Field label={t("routine.webhook.senderSecretLabel")}>
+            <Input
+              type="password"
+              size="sm"
+              autocomplete="off"
+              spellcheck={false}
+              disabled={sender()?.pending ?? false}
+              value={sender()?.value ?? ""}
+              onInput={(event) => {
+                const current = sender();
+                if (current) setSender({ ...current, value: event.currentTarget.value });
+              }}
+            />
+          </Field>
+        </form>
+      </ConfirmDialog>
     </>
   );
 }
 
 export interface RoutineWebhookEndpointProps {
-  /** The URL the host made. Null until the relay registers the route. */
   url: string | null;
-  /** The relay connection of the host. Null when it is not known. */
   connected: boolean | null;
-  /** The signing secret that the host returned once. Null when there is nothing to show. */
   secret: string | null;
   onSecretDismiss: () => void;
-  /** Makes a new secret. The parent shows it through `secret`. */
   onRegenerateSecret: () => Promise<void>;
+  onUseSenderSecret?: ((secret: string) => Promise<void>) | undefined;
+  agentSecret?: RoutineWebhookAgentSecret | undefined;
 }
 
-/** The URL and the signing secret of a saved webhook trigger, each with one action beside it. */
 export function RoutineWebhookEndpoint(props: RoutineWebhookEndpointProps) {
   const { t } = useText();
   return (
@@ -166,6 +310,8 @@ export function RoutineWebhookEndpoint(props: RoutineWebhookEndpointProps) {
         secret={props.secret}
         onSecretDismiss={props.onSecretDismiss}
         onRegenerateSecret={props.onRegenerateSecret}
+        onUseSenderSecret={props.onUseSenderSecret}
+        agentSecret={props.agentSecret}
       />
     </>
   );

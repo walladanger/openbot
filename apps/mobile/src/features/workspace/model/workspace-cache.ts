@@ -1,47 +1,79 @@
-import type { ConversationPage, SidebarLayoutSnapshot } from "@openbot/contracts/ipc";
-import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
+import { isStorageGb } from "@openbot/contracts/billing";
+import {
+  type AvatarColor,
+  type ChannelPage,
+  type ChannelSummary,
+  type ConversationPage,
+  decodeChannelPage,
+  decodeChannelSummaries,
+  isAvatarColor,
+  ROUTINE_QUIET_ANSWER_ITEM_TYPE,
+  type SidebarLayoutSnapshot,
+} from "@openbot/contracts/ipc";
+import { type DynamicRecord, isBoolean, isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
+import { optionalServerAppearanceField } from "@openbot/contracts/team-protocol/host-appearance-v1";
+import type { RemoteTeamHost } from "@openbot/team-client";
 import * as Crypto from "expo-crypto";
 import * as FileSystem from "expo-file-system/legacy";
 import * as LockedKeychain from "@/shared/lib/locked-keychain";
 import { decodeConversationPage } from "./conversation";
+import { type DrawerSnapshot, decodeDrawerSnapshot } from "./drawer-snapshot";
 import { decodeAgentSummaries, decodeSidebarLayout, type RemoteAgent } from "./workspace-records";
 
-/** What the phone shows for one server before its connection is back. The host stays the source of truth. */
 interface CachedServer {
   agents: RemoteAgent[];
-  /** The host's hidden agents, or null for a host without `agent-hidden-v1`. */
   hidden: string[] | null;
+  colors: { agentId: string; color: AvatarColor }[] | null;
   sidebar: SidebarLayoutSnapshot | null;
   conversations: ConversationPage[];
+  capabilities: readonly string[] | null;
+  drawer: DrawerSnapshot | null;
+  channels: { channels: ChannelSummary[]; pages: ChannelPage[] } | null;
+}
+
+export interface CachedPages {
+  conversations: ConversationPage[];
+  channelPages: ChannelPage[];
+}
+
+interface CachedWorkspace {
+  agents: RemoteAgent[];
+  hidden: string[] | null;
+  colors: { agentId: string; color: AvatarColor }[] | null;
+  sidebar: SidebarLayoutSnapshot | null;
+  capabilities: readonly string[] | null;
+  drawer: DrawerSnapshot | null;
+  channels: ChannelSummary[] | null;
+  readPages(): Promise<CachedPages | null>;
 }
 
 export interface WorkspaceCache {
-  read(serverId: string): Promise<CachedServer | null>;
-  write(serverId: string, value: CachedServer): Promise<void>;
+  read(serverId: string): Promise<CachedWorkspace | null>;
+  write(serverId: string, value: CachedServer): Promise<boolean>;
   remove(serverId: string): Promise<void>;
-  /** Deletes the files of the servers that the account no longer lists, also those removed while the app was closed. */
   retain(serverIds: readonly string[]): Promise<void>;
+  readHosts(): Promise<RemoteTeamHost[] | null>;
+  writeHosts(hosts: readonly RemoteTeamHost[]): Promise<void>;
 }
 
 const FORMAT = 1;
+const SPLIT_FORMAT = 2;
 const ROOT = "workspace-cache-v1/";
 const KEY_NAME = "openbot.mobile.workspace-cache-key.v1";
-/**
- * The escaped JSON of a server file. Base64 adds a third, so the file stays under 4 MB. A server with
- * more keeps its agents and the chats that fit, newest first.
- */
+const HOSTS_NAME = "~hosts";
+const WORKSPACE_PART = "workspace";
+const PAGES_PART = "pages";
 const MAX_JSON_LENGTH = 3 * 1024 * 1024;
+
+type CachePart = typeof WORKSPACE_PART | typeof PAGES_PART;
 
 const segment = (value: string) => value.replace(/[^A-Za-z0-9._-]/gu, "_").replace(/^\.+/u, "_");
 const rootDirectory = () => (FileSystem.cacheDirectory ? `${FileSystem.cacheDirectory}${ROOT}` : null);
+const serverFileNames = (name: string) =>
+  [name, `${name}~${WORKSPACE_PART}`, `${name}~${PAGES_PART}`].flatMap((base) => [`${base}.bin`, `${base}.next.bin`]);
 
 let keyLoad: Promise<Crypto.AESEncryptionKey | null> | null = null;
 
-/**
- * The device key of the cache, in the keychain that a locked phone can read after the first unlock.
- * It stays on this device. A keychain that does not open gives no cache in this run; a new key is
- * made only when the keychain has none.
- */
 function cacheKey(): Promise<Crypto.AESEncryptionKey | null> {
   keyLoad ??= (async () => {
     let stored: string | null;
@@ -56,17 +88,12 @@ function cacheKey(): Promise<Crypto.AESEncryptionKey | null> {
     return key;
   })().catch(() => null);
   const load = keyLoad;
-  // A failed load tries again on the next use.
   void load.then((key) => {
     if (!key && keyLoad === load) keyLoad = null;
   });
   return load;
 }
 
-/**
- * JSON in ASCII only: each other UTF-16 unit is a `\u` escape, so the bytes are the characters. No
- * `u` flag: with it, a character outside the Basic Multilingual Plane would not match.
- */
 function asciiJson(value: unknown): string {
   return JSON.stringify(value).replace(
     /[\u007f-\uffff]/g,
@@ -80,47 +107,157 @@ function asciiBytes(text: string): Uint8Array {
   return bytes;
 }
 
+const nativeTextDecoder = typeof TextDecoder === "function" ? new TextDecoder() : null;
+
 function asciiText(bytes: Uint8Array): string {
+  if (nativeTextDecoder) return nativeTextDecoder.decode(bytes);
   let text = "";
   for (let index = 0; index < bytes.length; index += 8192)
     text += String.fromCharCode(...bytes.subarray(index, index + 8192));
   return text;
 }
 
-function decodeCachedServer(value: unknown): CachedServer {
-  if (
-    !isDynamicRecord(value) ||
-    value.format !== FORMAT ||
-    !Array.isArray(value.conversations) ||
-    (value.hidden !== null && !(Array.isArray(value.hidden) && value.hidden.every(isString)))
-  )
-    throw new Error("The workspace cache is invalid.");
+function decodeCachedColors(value: unknown): CachedServer["colors"] {
+  if (!Array.isArray(value)) return null;
+  return value.flatMap((entry: unknown) =>
+    isDynamicRecord(entry) && isString(entry.agentId) && isAvatarColor(entry.color)
+      ? [{ agentId: entry.agentId, color: entry.color }]
+      : [],
+  );
+}
+
+function decodeCachedChannels(value: unknown): CachedServer["channels"] {
+  if (!isDynamicRecord(value) || !Array.isArray(value.pages)) return null;
+  try {
+    return { channels: decodeChannelSummaries(value.channels), pages: value.pages.map(decodeChannelPage) };
+  } catch {
+    return null;
+  }
+}
+
+function decodeCachedChannelSummaries(value: unknown): ChannelSummary[] | null {
+  if (value === null) return null;
+  try {
+    return decodeChannelSummaries(value);
+  } catch {
+    return null;
+  }
+}
+
+function decodeHidden(value: unknown): string[] | null {
+  if (value === null) return null;
+  if (Array.isArray(value) && value.every(isString)) return value;
+  throw new Error("The workspace cache is invalid.");
+}
+
+function decodeWorkspaceFields(value: DynamicRecord) {
+  const capabilities = value.capabilities;
   return {
     agents: decodeAgentSummaries(value.agents),
-    hidden: value.hidden,
+    hidden: decodeHidden(value.hidden),
+    colors: decodeCachedColors(value.colors),
     sidebar: value.sidebar === null ? null : decodeSidebarLayout(value.sidebar),
-    conversations: value.conversations.map(decodeConversationPage),
+    capabilities: Array.isArray(capabilities) && capabilities.every(isString) ? capabilities : null,
+    drawer: decodeDrawerSnapshot(value.drawer),
   };
 }
 
-/**
- * The agents, sections and recent chats of each server of one account, so the app shows them at
- * once after a start, before the connection is back. Each server has one file in `Library/Caches`,
- * which is not in a backup and which the system can delete when the device is low on storage. The
- * files are sealed with AES-256-GCM and bound to the account and the server.
- */
+function decodeLegacyServer(value: unknown): CachedWorkspace {
+  if (!isDynamicRecord(value) || value.format !== FORMAT || !Array.isArray(value.conversations))
+    throw new Error("The workspace cache is invalid.");
+  const channels = decodeCachedChannels(value.channels);
+  const conversations: unknown[] = value.conversations;
+  return {
+    ...decodeWorkspaceFields(value),
+    channels: channels?.channels ?? null,
+    readPages: async () => ({
+      conversations: conversations.map(decodeConversationPage),
+      channelPages: channels?.pages ?? [],
+    }),
+  };
+}
+
+function decodeWorkspacePart(value: unknown) {
+  if (!isDynamicRecord(value) || value.format !== SPLIT_FORMAT || !isString(value.pagesId))
+    throw new Error("The workspace cache is invalid.");
+  return {
+    pagesId: value.pagesId,
+    workspace: { ...decodeWorkspaceFields(value), channels: decodeCachedChannelSummaries(value.channels) },
+  };
+}
+
+function pagesDecoder(pagesId: string) {
+  return (value: unknown): CachedPages => {
+    if (
+      !isDynamicRecord(value) ||
+      value.format !== SPLIT_FORMAT ||
+      value.pagesId !== pagesId ||
+      !Array.isArray(value.conversations) ||
+      !Array.isArray(value.channelPages)
+    )
+      throw new Error("The workspace cache is invalid.");
+    return {
+      conversations: value.conversations.map(decodeConversationPage),
+      channelPages: value.channelPages.map(decodeChannelPage),
+    };
+  };
+}
+
+function decodeCachedHost(value: unknown): RemoteTeamHost {
+  if (!isDynamicRecord(value)) throw new Error("The cached server list is invalid.");
+  const { hostId, name, logoKey, devicePublicKey, membershipId, role, memberLimit, hosted, keyChangedAt } = value;
+  const { restartAvailable, storageGb, appearance, hidden } = value;
+  if (
+    !isString(hostId) ||
+    !isString(name) ||
+    (logoKey !== null && !isString(logoKey)) ||
+    !isString(devicePublicKey) ||
+    !devicePublicKey ||
+    !isString(membershipId) ||
+    (role !== "owner" && role !== "admin" && role !== "member") ||
+    (memberLimit !== undefined && !(isNumber(memberLimit) && Number.isSafeInteger(memberLimit))) ||
+    (hosted !== undefined && !isBoolean(hosted)) ||
+    (keyChangedAt !== undefined && !isNumber(keyChangedAt))
+  )
+    throw new Error("The cached server list is invalid.");
+  return {
+    hostId,
+    name,
+    logoKey,
+    devicePublicKey,
+    membershipId,
+    role,
+    ...(memberLimit === undefined ? {} : { memberLimit }),
+    ...(hosted === undefined ? {} : { hosted }),
+    ...(hidden === true ? { hidden } : {}),
+    ...(isBoolean(restartAvailable) ? { restartAvailable } : {}),
+    ...(isStorageGb(storageGb) ? { storageGb } : {}),
+    ...optionalServerAppearanceField(appearance),
+    ...(keyChangedAt === undefined ? {} : { keyChangedAt }),
+  };
+}
+
+function decodeCachedHosts(value: unknown): RemoteTeamHost[] {
+  if (!isDynamicRecord(value) || value.format !== FORMAT || !Array.isArray(value.hosts))
+    throw new Error("The cached server list is invalid.");
+  return value.hosts.map(decodeCachedHost);
+}
+
 export function createWorkspaceCache(scope: string): WorkspaceCache | null {
   const root = rootDirectory();
   if (!root) return null;
   const account = Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, scope);
-  const paths = async (serverId: string) => {
-    const folder = `${root}${await account}/`;
-    return { folder, file: `${folder}${segment(serverId)}.bin`, next: `${folder}${segment(serverId)}.next.bin` };
+  const folder = async () => `${root}${await account}/`;
+  const paths = async (serverId: string | null, part?: CachePart) => {
+    const base = serverId === null ? HOSTS_NAME : segment(serverId);
+    const name = part ? `${base}~${part}` : base;
+    const directory = await folder();
+    return { folder: directory, file: `${directory}${name}.bin`, next: `${directory}${name}.next.bin` };
   };
-  const binding = async (serverId: string) => asciiBytes(asciiJson([FORMAT, await account, serverId]));
-  // A remove that follows a write of the same server runs after it, so the file does not come back.
-  const queues = new Map<string, Promise<unknown>>();
-  const inOrder = <T>(serverId: string, operation: () => Promise<T>): Promise<T> => {
+  const binding = async (serverId: string | null, part?: CachePart) =>
+    asciiBytes(asciiJson(part ? [SPLIT_FORMAT, await account, serverId, part] : [FORMAT, await account, serverId]));
+  const queues = new Map<string | null, Promise<unknown>>();
+  const inOrder = <T>(serverId: string | null, operation: () => Promise<T>): Promise<T> => {
     const result = (queues.get(serverId) ?? Promise.resolve()).then(operation, operation);
     const tail = result.catch(() => undefined);
     queues.set(serverId, tail);
@@ -129,74 +266,139 @@ export function createWorkspaceCache(scope: string): WorkspaceCache | null {
     });
     return result;
   };
+  const unseal = async <T>(
+    key: Crypto.AESEncryptionKey,
+    serverId: string | null,
+    part: CachePart | undefined,
+    decode: (value: unknown) => T,
+  ): Promise<T | null> => {
+    const { file } = await paths(serverId, part);
+    if (!(await FileSystem.getInfoAsync(file)).exists) return null;
+    try {
+      const sealed = Crypto.AESSealedData.fromCombined(await FileSystem.readAsStringAsync(file));
+      const plain = await Crypto.aesDecryptAsync(sealed, key, {
+        output: "bytes",
+        additionalData: await binding(serverId, part),
+      });
+      return decode(JSON.parse(asciiText(plain)));
+    } catch {
+      await FileSystem.deleteAsync(file, { idempotent: true });
+      return null;
+    }
+  };
+  const seal = async (
+    serverId: string | null,
+    part: CachePart | undefined,
+    key: Crypto.AESEncryptionKey,
+    json: string,
+  ) => {
+    const sealed = await Crypto.aesEncryptAsync(asciiBytes(json), key, {
+      additionalData: await binding(serverId, part),
+    });
+    const { folder: directory, file, next } = await paths(serverId, part);
+    await FileSystem.makeDirectoryAsync(directory, { intermediates: true });
+    await FileSystem.writeAsStringAsync(next, await sealed.combined("base64"));
+    await FileSystem.deleteAsync(file, { idempotent: true });
+    await FileSystem.moveAsync({ from: next, to: file });
+  };
+  const deleteFiles = async (serverId: string, part?: CachePart) => {
+    const { file, next } = await paths(serverId, part);
+    await FileSystem.deleteAsync(file, { idempotent: true });
+    await FileSystem.deleteAsync(next, { idempotent: true });
+  };
+  const readPages = (serverId: string, pagesId: string) =>
+    inOrder(serverId, async () => {
+      const key = await cacheKey();
+      return key ? unseal(key, serverId, PAGES_PART, pagesDecoder(pagesId)) : null;
+    });
 
   return {
     read: (serverId) =>
       inOrder(serverId, async () => {
         const key = await cacheKey();
         if (!key) return null;
-        const { file } = await paths(serverId);
-        if (!(await FileSystem.getInfoAsync(file)).exists) return null;
-        try {
-          const sealed = Crypto.AESSealedData.fromCombined(await FileSystem.readAsStringAsync(file));
-          const plain = await Crypto.aesDecryptAsync(sealed, key, {
-            output: "bytes",
-            additionalData: await binding(serverId),
-          });
-          return decodeCachedServer(JSON.parse(asciiText(plain)));
-        } catch {
-          // A file of an older format, of another key or a damaged one: the server loads as before.
-          await FileSystem.deleteAsync(file, { idempotent: true });
-          return null;
-        }
+        const legacy = await unseal(key, serverId, undefined, decodeLegacyServer);
+        if (legacy) return legacy;
+        const split = await unseal(key, serverId, WORKSPACE_PART, decodeWorkspacePart);
+        if (!split) return null;
+        return { ...split.workspace, readPages: () => readPages(serverId, split.pagesId) };
+      }),
+    readHosts: () =>
+      inOrder(null, async () => {
+        const key = await cacheKey();
+        return key ? unseal(key, null, undefined, decodeCachedHosts) : null;
+      }),
+    writeHosts: (hosts) =>
+      inOrder(null, async () => {
+        const key = await cacheKey();
+        if (key) await seal(null, undefined, key, asciiJson({ format: FORMAT, hosts }));
       }),
     write: (serverId, value) =>
       inOrder(serverId, async () => {
         const key = await cacheKey();
-        if (!key) return;
-        // A provider that this build does not know goes back to `provider`, where the decoder reads it.
+        if (!key) return false;
         const agents = value.agents.map(({ foreignProvider, ...agent }) => ({
           ...agent,
           provider: agent.provider ?? foreignProvider,
         }));
-        // Each page counts with its escapes and the comma before it.
-        const conversations: ConversationPage[] = [];
-        let length = asciiJson({ format: FORMAT, ...value, agents, conversations }).length;
-        for (const page of [...value.conversations].sort((a, b) =>
-          (b.messages.at(-1)?.createdAt ?? "").localeCompare(a.messages.at(-1)?.createdAt ?? ""),
-        )) {
-          length += asciiJson(page).length + 1;
+        const pagesId = Crypto.randomUUID();
+        const head = asciiJson({
+          format: SPLIT_FORMAT,
+          pagesId,
+          agents,
+          hidden: value.hidden,
+          colors: value.colors,
+          sidebar: value.sidebar,
+          capabilities: value.capabilities,
+          drawer: value.drawer,
+          channels: value.channels?.channels ?? null,
+        });
+        let length = head.length;
+        const conversations: string[] = [];
+        const channelPages: string[] = [];
+        const pages = [
+          ...value.conversations.map((page) => {
+            const messages = page.messages.filter(({ itemType }) => itemType !== ROUTINE_QUIET_ANSWER_ITEM_TYPE);
+            return { page: { ...page, messages }, at: messages.at(-1)?.createdAt ?? "", kept: conversations };
+          }),
+          ...(value.channels?.pages ?? []).map((page) => ({
+            page,
+            at: page.messages.at(-1)?.message.createdAt ?? "",
+            kept: channelPages,
+          })),
+        ].sort((a, b) => b.at.localeCompare(a.at));
+        for (const { page, kept } of pages) {
+          const json = asciiJson(page);
+          length += json.length + 1;
           if (length > MAX_JSON_LENGTH) break;
-          conversations.push(page);
+          kept.push(json);
         }
-        const sealed = await Crypto.aesEncryptAsync(
-          asciiBytes(asciiJson({ format: FORMAT, ...value, agents, conversations })),
-          key,
-          { additionalData: await binding(serverId) },
-        );
-        const { folder, file, next } = await paths(serverId);
-        await FileSystem.makeDirectoryAsync(folder, { intermediates: true });
-        await FileSystem.writeAsStringAsync(next, await sealed.combined("base64"));
-        await FileSystem.deleteAsync(file, { idempotent: true });
-        await FileSystem.moveAsync({ from: next, to: file });
+        const pagesJson = `{"format":${SPLIT_FORMAT},"pagesId":${asciiJson(pagesId)},"conversations":[${conversations.join(",")}],"channelPages":[${channelPages.join(",")}]}`;
+        await seal(serverId, PAGES_PART, key, pagesJson);
+        await seal(serverId, WORKSPACE_PART, key, head);
+        await deleteFiles(serverId);
+        return true;
       }),
     remove: (serverId) =>
       inOrder(serverId, async () => {
-        const { file, next } = await paths(serverId);
-        await FileSystem.deleteAsync(file, { idempotent: true });
-        await FileSystem.deleteAsync(next, { idempotent: true });
+        await deleteFiles(serverId);
+        await deleteFiles(serverId, WORKSPACE_PART);
+        await deleteFiles(serverId, PAGES_PART);
       }),
     retain: async (serverIds) => {
-      const folder = `${root}${await account}/`;
-      if (!(await FileSystem.getInfoAsync(folder)).exists) return;
-      const kept = new Set(serverIds.flatMap((id) => [`${segment(id)}.bin`, `${segment(id)}.next.bin`]));
-      for (const name of await FileSystem.readDirectoryAsync(folder))
-        if (!kept.has(name)) await FileSystem.deleteAsync(`${folder}${name}`, { idempotent: true });
+      const directory = await folder();
+      if (!(await FileSystem.getInfoAsync(directory)).exists) return;
+      const kept = new Set([
+        `${HOSTS_NAME}.bin`,
+        `${HOSTS_NAME}.next.bin`,
+        ...serverIds.flatMap((serverId) => serverFileNames(segment(serverId))),
+      ]);
+      for (const name of await FileSystem.readDirectoryAsync(directory))
+        if (!kept.has(name)) await FileSystem.deleteAsync(`${directory}${name}`, { idempotent: true });
     },
   };
 }
 
-/** Deletes the cache of every account and its key, such as on sign-out. A file left behind cannot be read. */
 export async function deleteWorkspaceCaches(): Promise<void> {
   keyLoad = null;
   await LockedKeychain.deleteItemAsync(KEY_NAME).catch(() => undefined);

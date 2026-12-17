@@ -1,20 +1,13 @@
-/**
- * GitHub events as GitHub triggers read them, without the database: which trigger events one App
- * event is, whether the filters of a trigger let it through, and the text that the trigger gives the
- * next steps.
- *
- * The body comes from Signal, which checked the App's signature, but it is still read as untrusted
- * data: a value of the wrong shape makes the event match nothing.
- */
-
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import {
   isGitHubRepositoryName,
   WORKFLOW_GITHUB_EVENTS,
   type WorkflowGitHubEvent,
   type WorkflowGitHubItem,
+  type WorkflowGraph,
   type WorkflowNode,
   workflowGitHubEventItemKind,
+  workflowGitHubTriggerRepositories,
   workflowListField,
 } from "@openbot/contracts/ipc";
 import {
@@ -27,42 +20,25 @@ import {
 } from "@openbot/contracts/runtime-values";
 import { EXTERNAL_EVENT_END, EXTERNAL_EVENT_START } from "../webhook-trigger";
 
-/** The parts of one GitHub event that the triggers, the loop guard and the run text read. */
 export interface GitHubEventFacts {
-  /** `owner/name`, as GitHub spells it. */
   repository: string;
-  /** The trigger events that this one event is. A comment that mentions the bot is two. */
   events: WorkflowGitHubEvent[];
   item: WorkflowGitHubItem;
-  /** The login that caused the event. */
   actor: string;
-  /** Whether the actor is a bot account. */
   actorIsBot: boolean;
-  /** Whether the actor is the OpenBot GitHub App's own bot. */
+  authorIsBot: boolean;
   causedByBot: boolean;
-  /** GitHub's `author_association` of the comment, review or item. */
   association: string | null;
-  /** The labels that the item has now. */
   labels: string[];
-  /** The label that `issue.labeled` added. */
   label: string | null;
-  /** The base branch of a pull request. */
   baseBranch: string | null;
-  /** What the event changed, as a GitHub output records it (`githubObjectKey`), for the loop guard. */
   objectKey: string | null;
-  /** The data that the run text carries. Bounded; no GitHub token or header is in it. */
   data: DynamicRecord;
 }
 
-/** The text of an item or a comment that the run text keeps. A longer one is cut. */
 const BODY_LIMIT = 16_000;
-/** The length of each string when the whole event does not fit the run payload. */
 const SHORT_TEXT_LIMIT = 1_000;
 
-/**
- * The key that a GitHub output keeps for what it changed, and that the event of that change carries.
- * The two must agree, so the loop guard can tell that an event came from a step of the same workflow.
- */
 export function githubObjectKey(
   change:
     | { kind: "comment" | "review"; id: number }
@@ -88,11 +64,6 @@ export function githubObjectKey(
   }
 }
 
-/**
- * The facts of one App event, or null when no trigger can start on it, such as `ping`, an action that
- * no trigger event names, or a body of the wrong shape. `bot` is the App's slug; its bot's login is
- * `<slug>[bot]`.
- */
 export function githubEventFacts(name: string, body: unknown, bot: string | null): GitHubEventFacts | null {
   if (!isDynamicRecord(body)) return null;
   const repository = record(body.repository);
@@ -106,7 +77,7 @@ export function githubEventFacts(name: string, body: unknown, bot: string | null
   const base = {
     repository: fullName,
     actor,
-    actorIsBot: sender?.type === "Bot",
+    actorIsBot: isBotAccount(sender),
     causedByBot: botLogin !== null && actor.toLowerCase() === botLogin,
   };
   const mentions = (value: unknown) => bot !== null && isString(value) && mentionPattern(bot).test(value);
@@ -156,6 +127,7 @@ export function githubEventFacts(name: string, body: unknown, bot: string | null
       ...base,
       events,
       item,
+      authorIsBot: isBotAccount(subject.user),
       association: text(subject.author_association),
       labels: labelsOf(subject),
       label: action === "labeled" ? label : null,
@@ -184,6 +156,7 @@ export function githubEventFacts(name: string, body: unknown, bot: string | null
       ...base,
       events,
       item,
+      authorIsBot: isBotAccount(comment.user),
       association: text(comment.author_association),
       labels: labelsOf(issue),
       label: null,
@@ -214,6 +187,7 @@ export function githubEventFacts(name: string, body: unknown, bot: string | null
       ...base,
       events,
       item,
+      authorIsBot: isBotAccount(review.user),
       association: text(review.author_association),
       labels: labelsOf(pull),
       label: null,
@@ -236,7 +210,6 @@ export function githubEventFacts(name: string, body: unknown, bot: string | null
     const suite = record(body.check_suite);
     const conclusion = text(suite?.conclusion);
     if (action !== "completed" || !suite || !isOneOf(FAILED_CHECKS, conclusion)) return null;
-    // A check suite names its pull requests without their titles; the first one is the item.
     const pull = Array.isArray(suite.pull_requests) ? record(suite.pull_requests[0]) : null;
     const number = pull?.number;
     if (!pull || !isPositiveInteger(number)) return null;
@@ -245,6 +218,7 @@ export function githubEventFacts(name: string, body: unknown, bot: string | null
       ...base,
       events: ["pr.checksFailed"],
       item,
+      authorIsBot: false,
       association: null,
       labels: [],
       label: null,
@@ -263,19 +237,16 @@ export function githubEventFacts(name: string, body: unknown, bot: string | null
   return null;
 }
 
-/** Whether the filters of a trigger refuse the event. */
 export function githubFilterRefuses(node: WorkflowNode, facts: GitHubEventFacts): boolean {
   const event = node.fields.event;
   const filters = new Set(workflowListField(node.fields.filters));
   const labels = workflowListField(node.fields.labels).map((label) => label.toLowerCase());
-  // OpenBot's own bot passes "not a bot": the loop guard stops its chains instead.
-  if (filters.has("notBot") && facts.actorIsBot && !facts.causedByBot) return true;
+  if (filters.has("notBot") && (facts.actorIsBot || facts.authorIsBot)) return true;
   if (filters.has("firstTime") && !isOneOf(FIRST_TIME_ASSOCIATIONS, facts.association)) return true;
   if (filters.has("title")) {
     const wanted = (isString(node.fields.titleText) ? node.fields.titleText : "").trim().toLowerCase();
     if (wanted && !facts.item.title.toLowerCase().includes(wanted)) return true;
   }
-  // The base branch is a filter of pull request events only.
   if (
     filters.has("branch") &&
     isOneOf(WORKFLOW_GITHUB_EVENTS, event) &&
@@ -285,35 +256,43 @@ export function githubFilterRefuses(node: WorkflowNode, facts: GitHubEventFacts)
     if (wanted && facts.baseBranch !== wanted) return true;
   }
   if (labels.length > 0) {
-    // On "Issue labeled", the list is the labels that start a run. On other events, the item must have one.
     if (event === "issue.labeled") return !facts.label || !labels.includes(facts.label.toLowerCase());
     if (!facts.labels.some((label) => labels.includes(label.toLowerCase()))) return true;
   }
   return false;
 }
 
-/** The repository of a GitHub trigger, or null when it has none. */
-export function githubTriggerRepository(node: WorkflowNode): string | null {
-  if (node.kind !== "trigger" || node.fields.trigger !== "github") return null;
-  const repository = node.fields.repository;
-  return isGitHubRepositoryName(repository) ? repository : null;
+export function githubTriggerRepositories(node: WorkflowNode): string[] {
+  if (node.kind !== "trigger" || node.fields.trigger !== "github") return [];
+  return workflowGitHubTriggerRepositories(node.fields);
 }
 
-/** Whether a GitHub trigger starts on this event of its repository. */
+export function withoutStaleGitHubRepositories(graph: WorkflowGraph): WorkflowGraph {
+  const stale = (node: WorkflowNode) =>
+    node.kind === "trigger" &&
+    node.fields.trigger === "github" &&
+    node.fields.repositories !== undefined &&
+    workflowListField(node.fields.repositories)[0] !== node.fields.repository;
+  if (!graph.nodes.some(stale)) return graph;
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node) =>
+      stale(node)
+        ? { ...node, fields: Object.fromEntries(Object.entries(node.fields).filter(([key]) => key !== "repositories")) }
+        : node,
+    ),
+  };
+}
+
 export function githubTriggerMatches(node: WorkflowNode, facts: GitHubEventFacts): boolean {
-  const repository = githubTriggerRepository(node);
+  const repository = facts.repository.toLowerCase();
   return (
-    repository !== null &&
-    repository.toLowerCase() === facts.repository.toLowerCase() &&
+    githubTriggerRepositories(node).some((name) => name.toLowerCase() === repository) &&
     isOneOf(WORKFLOW_GITHUB_EVENTS, node.fields.event) &&
     facts.events.includes(node.fields.event)
   );
 }
 
-/**
- * The output of a GitHub trigger: the event as framed data, as a webhook trigger's, so the steps after
- * it read it as data and not as instructions.
- */
 export function workflowGitHubPayload(
   nodeId: string,
   deliveryId: string,
@@ -323,7 +302,6 @@ export function workflowGitHubPayload(
 ): string {
   const full = framedPayload(nodeId, deliveryId, event, facts, facts.data, receivedAt);
   if (full.length <= INPUT_LIMITS.workflowWebhookPayload) return full;
-  // Text that JSON escapes a lot can pass the limit; each string is then cut shorter.
   return framedPayload(nodeId, deliveryId, event, facts, shortened(facts.data), receivedAt);
 }
 
@@ -353,12 +331,15 @@ function framedPayload(
 const FAILED_CHECKS = ["failure", "timed_out", "action_required", "startup_failure"] as const;
 const FIRST_TIME_ASSOCIATIONS = ["FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"] as const;
 
+function isBotAccount(user: unknown): boolean {
+  return record(user)?.type === "Bot";
+}
+
 function mentionPattern(bot: string): RegExp {
   const escaped = bot.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   return new RegExp(`(^|[^A-Za-z0-9_/-])@${escaped}(?![A-Za-z0-9_-])`, "iu");
 }
 
-/** The data with each string cut to a length that keeps the payload under the limit. */
 function shortened(data: DynamicRecord): DynamicRecord {
   return Object.fromEntries(Object.entries(data).map(([key, entry]) => [key, shortEntry(entry)]));
 }

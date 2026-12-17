@@ -1,27 +1,22 @@
 import type { AppTextKey } from "@openbot/i18n";
-import type { JSX } from "@solidjs/web";
 import { createEffect, createSignal, For, onCleanup, onSettled, untrack } from "solid-js";
-import { ErrorReference } from "../../error-reference";
+import { documentStillFaces } from "../../document-rendering";
 import { PlushLoader } from "../../plush-loader";
 import { useText } from "../../text";
 import { prefersReducedMotion } from "../../utils";
-import { CrewPileStage } from "./CrewPileStage";
+import { type CrewHop, CrewPileStage } from "./CrewPileStage";
 import { CrewPile, randomCrewSeed } from "./crew-pile";
 
-/*
- * The app loading screen. In the `pile` scene, a different crew of felt plushes rains into a pile on
- * each run, and the lilac OpenBot plush lands on top; a user can grab and throw them. When the app is
- * ready, the crew hop out and the screen fades. The `thinking` scene shows the lilac plush, which
- * watches three felt balls bounce. Joke status lines change below, unless the screen has a title.
- */
 const STATUS_EVERY_S = 2.4;
-// When the app is ready before this time, the screen only fades. The crew do not hop out.
 const QUICK_EXIT_S = 0.6;
-// The longest exit is the rush to the end of the intro, the hops and the fade. If no `animationend`
-// comes, the screen ends after this time, so it cannot cover the app.
-const EXIT_LIMIT_MS = 2500;
+const EXIT_LIMIT_MS = 3000;
+const EXIT_FADE_DELAY_MS = 300;
+const MIN_RAIN_S = 2;
+const MIN_SHOWN_S = 1.5;
 const EXIT_ANIMATION = "app-loading-exit";
+const ENTER_ANIMATION = "app-loading-enter";
 const THINKING_SIZE = 132;
+const ENTER_DELAY_S = 0.25;
 
 const STATUS_LINES = [
   "webClient.loadingLine.wake",
@@ -32,30 +27,25 @@ const STATUS_LINES = [
   "webClient.loadingLine.almost",
 ] as const satisfies readonly AppTextKey[];
 
-/*
- * The screens on one page share one pile. The `/app` page shows a screen while the web client's code
- * loads, and the web client then shows its own. The second screen continues the pile of the first,
- * so the crew do not fall again at the handoff. Only the first screen that still shows a pile moves
- * it. A pile whose crew started to hop out is not shared again: a new screen gets a new pile.
- */
 const HANDOFF_MS = 1000;
 
 interface PileRun {
   pile: CrewPile;
-  /** When the run started, from `performance.now()`. */
   start: number;
-  /** The screens that show this pile, in mount order. */
   screens: object[];
+  handedOver: Set<object>;
   leaving: boolean;
+  playThrough: boolean;
 }
 
 interface PileSeat {
   pile: CrewPile;
   start: number;
   owns: () => boolean;
-  /** No other screen shows this pile, so its crew can hop out. */
   alone: () => boolean;
-  /** The crew hop out: no new screen can show this pile. */
+  handOver: () => void;
+  playThrough: () => boolean;
+  playToEnd: () => void;
   hopOut: () => void;
   leave: () => void;
 }
@@ -66,10 +56,17 @@ const shared: { run: PileRun | undefined; lastUnmount: number } = {
 };
 
 function newRun(seed: number, reduced: boolean, now: number): PileRun {
-  return { pile: new CrewPile(seed, reduced), start: now, screens: [], leaving: false };
+  const room = typeof window === "undefined" ? undefined : { width: window.innerWidth, height: window.innerHeight };
+  return {
+    pile: new CrewPile(seed, reduced, room),
+    start: now,
+    screens: [],
+    handedOver: new Set(),
+    leaving: false,
+    playThrough: false,
+  };
 }
 
-/** A pile for a screen that mounts now. A screen with its own seed gets its own pile. */
 function takeSeat(seed: number | undefined, reduced: boolean): PileSeat {
   const now = performance.now();
   let run: PileRun;
@@ -78,119 +75,159 @@ function takeSeat(seed: number | undefined, reduced: boolean): PileSeat {
   } else {
     const last = shared.run;
     const recent = last && (last.screens.length > 0 || now - shared.lastUnmount <= HANDOFF_MS);
-    const reusable = last && !last.leaving && last.pile.phase !== "exit" && last.pile.reduced === reduced;
+    const reusable = last && !last.leaving && last.pile.reduced === reduced;
     run = last && recent && reusable ? last : newRun(randomCrewSeed(), reduced, now);
     shared.run = run;
   }
   const token = {};
   run.screens.push(token);
+  const waiting = () => run.screens.filter((screen) => !run.handedOver.has(screen));
   return {
     pile: run.pile,
     start: run.start,
-    owns: () => run.screens[0] === token,
-    alone: () => run.screens.length === 1,
+    owns: () => (waiting()[0] ?? run.screens[0]) === token,
+    alone: () => waiting().length === 1,
+    handOver: () => {
+      run.handedOver.add(token);
+    },
+    playThrough: () => run.playThrough,
+    playToEnd: () => {
+      run.playThrough = true;
+    },
     hopOut: () => {
       run.leaving = true;
     },
     leave: () => {
       run.screens = run.screens.filter((screen) => screen !== token);
+      run.handedOver.delete(token);
       shared.lastUnmount = performance.now();
     },
   };
 }
 
-type Phase = "loading" | "leaving" | "fade" | "exit";
+type Phase = "loading" | "fade" | "exit";
 
 export interface AppLoadingScreenProps {
-  /** The app is ready: the crew hop out and the screen fades. Remove the screen in `onExited`. */
-  ready?: boolean;
-  onExited?: () => void;
-  /** `pile` is the crew pile-up. `thinking` is the lilac plush with its three balls. */
-  scene?: "pile" | "thinking";
-  /** The same seed always makes the same crew, for a story. The default is a new crew each run. */
+  ready?: boolean | undefined;
+  onExited?: (() => void) | undefined;
+  onMountViews?: (() => void) | undefined;
+  scene?: "pile" | "thinking" | "quiet";
   seed?: number;
-  /** What the screen waits for, for a screen reader. The default is the app load. */
   label?: string;
   title?: string;
-  detail?: string;
-  /** The code of the failure in `detail`, for a user to copy into a report. */
-  reference?: string | null;
-  actions?: JSX.Element;
-  /** Content under the actions, such as an offer that the wait makes useful. */
-  footer?: JSX.Element;
+  exit?: "playToEnd" | "holdThenFade" | "fade" | undefined;
+  immediate?: boolean;
 }
 
 export function AppLoadingScreen(props: AppLoadingScreenProps) {
   const { t } = useText();
-  const reducedMotion = prefersReducedMotion();
-  // A screen keeps its scene and its pile.
-  const pileScene = untrack(() => props.scene !== "thinking");
+  const reducedMotion = prefersReducedMotion() || documentStillFaces();
+  const scene = untrack(() => props.scene ?? "pile");
+  const pileScene = scene === "pile";
   const seat = pileScene
     ? takeSeat(
         untrack(() => props.seed),
         reducedMotion,
       )
     : undefined;
-  // A screen can be disposed before it settles, so the seat is given back on cleanup.
   onCleanup(() => seat?.leave());
   const start = seat?.start ?? performance.now();
   const age = () => (performance.now() - start) / 1000;
   const mountedAt = age();
+  const enterAt = untrack(() => props.immediate) ? Math.max(mountedAt, ENTER_DELAY_S) : mountedAt;
   const [clock, setClock] = createSignal(mountedAt);
   const [phase, setPhase] = createSignal<Phase>("loading");
   const status = () => STATUS_LINES[Math.floor(clock() / STATUS_EVERY_S) % STATUS_LINES.length] ?? STATUS_LINES[0];
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  let hopFrame = 0;
   let exited = false;
+  let viewsMounted = false;
+  let exitWanted = false;
+  let shownAt: number | undefined;
+  const shownFor = () => (shownAt === undefined ? 0 : (performance.now() - shownAt) / 1000);
+  const [hop, setHop] = createSignal(false);
+  const [fadeDelay, setFadeDelay] = createSignal(EXIT_FADE_DELAY_MS);
   let root: HTMLElement | undefined;
+
+  function mountViews(): void {
+    if (viewsMounted) return;
+    viewsMounted = true;
+    props.onMountViews?.();
+  }
 
   function finishExit(): void {
     if (exited) return;
     exited = true;
     clearTimeout(exitTimer);
+    mountViews();
     props.onExited?.();
   }
 
-  // The effect runs after the DOM shows the new phase, so the computed style has its animation.
   createEffect(phase, (current) => {
     if (current !== "fade" && current !== "exit") return;
-    // Without the stylesheet, or in a test DOM, the exit does not animate: end the screen now.
     if (root && !getComputedStyle(root).animationName.includes(EXIT_ANIMATION)) queueMicrotask(finishExit);
   });
 
   createEffect(
-    () => props.ready,
-    (ready) => {
-      if (!ready || untrack(phase) !== "loading") return;
+    () => [props.ready, untrack(() => props.exit)] as const,
+    ([ready, exit]) => {
+      if (!ready || untrack(phase) !== "loading" || exitWanted) return;
       clearTimeout(statusTimer);
-      exitTimer ??= setTimeout(finishExit, EXIT_LIMIT_MS);
-      const hop = seat && !reducedMotion && seat.owns() && seat.alone() && age() >= QUICK_EXIT_S;
-      if (hop) seat.hopOut();
-      setPhase(hop ? "leaving" : "fade");
+      if (exit === "playToEnd") seat?.playToEnd();
+      const quick = exit === "fade" || exit === "holdThenFade" || (!seat?.playThrough() && age() < QUICK_EXIT_S);
+      const hopOut = seat && !reducedMotion && seat.owns() && seat.alone() && !quick;
+      const holdS = hopOut ? MIN_RAIN_S - age() : exit === "holdThenFade" ? MIN_SHOWN_S - shownFor() : 0;
+      const holdLeft = Math.max(0, holdS) * 1000;
+      exitTimer ??= setTimeout(finishExit, holdLeft + EXIT_LIMIT_MS);
+      if (seat && !hopOut && !seat.alone()) seat.handOver();
+      if (!hopOut && holdLeft === 0) {
+        setPhase("fade");
+        return;
+      }
+      exitWanted = true;
+      if (!hopOut) {
+        mountViews();
+        holdTimer = setTimeout(() => setPhase("fade"), holdLeft);
+        return;
+      }
+      seat.hopOut();
+      holdTimer = setTimeout(() => {
+        mountViews();
+        hopFrame = requestAnimationFrame(() => setHop(true));
+      }, holdLeft);
     },
   );
 
-  /** The owner of the pile moves it, and the screen fades when the crew start to hop out. */
-  function onFrame(seconds: number): void {
-    if (!seat?.owns()) return;
-    const current = phase();
-    seat.pile.tick(seconds, current === "leaving");
-    if (current === "leaving" && seat.pile.phase === "exit") setPhase("exit");
+  function handleHop(started: CrewHop): void {
+    if (untrack(phase) !== "loading") return;
+    setFadeDelay(started.delay + EXIT_FADE_DELAY_MS);
+    setPhase("exit");
+    clearTimeout(exitTimer);
+    exitTimer = setTimeout(finishExit, started.delay + EXIT_LIMIT_MS);
   }
 
-  // The status line changes at each step of the run's clock, so screens on one pile show the same line.
   onSettled(() => {
+    shownAt = performance.now();
     const next = () => {
       const now = age();
       setClock(now);
       statusTimer = setTimeout(next, (STATUS_EVERY_S - (now % STATUS_EVERY_S)) * 1000 + 16);
     };
-    if (!props.ready) next();
+    if (!props.ready && !pileScene) next();
     return () => {
       clearTimeout(statusTimer);
       clearTimeout(exitTimer);
+      clearTimeout(holdTimer);
+      cancelAnimationFrame(hopFrame);
     };
   });
+
+  function handleAnimationStart(event: AnimationEvent): void {
+    if (event.animationName === ENTER_ANIMATION) shownAt = performance.now();
+    if (event.animationName === EXIT_ANIMATION && event.target === event.currentTarget) mountViews();
+  }
 
   function handleAnimationEnd(event: AnimationEvent): void {
     if (event.animationName === EXIT_ANIMATION && event.target === event.currentTarget) finishExit();
@@ -202,28 +239,27 @@ export function AppLoadingScreen(props: AppLoadingScreenProps) {
         root = element;
       }}
       class="app-loading"
-      style={{ "--app-loading-at": `${mountedAt}s` }}
-      data-scene={pileScene ? "pile" : "thinking"}
+      style={{ "--app-loading-at": `${enterAt}s`, "--app-loading-exit-delay": `${fadeDelay()}ms` }}
+      data-scene={scene}
       data-phase={phase()}
       role="status"
       aria-live="polite"
       aria-busy={props.ready ? "false" : "true"}
+      onAnimationStart={handleAnimationStart}
       onAnimationEnd={handleAnimationEnd}
     >
       <span class="sr-only">{props.label ?? t("webClient.loading")}</span>
       <div class="app-loading-stage">
         {seat ? (
-          <CrewPileStage pile={seat.pile} onFrame={onFrame} />
+          <CrewPileStage pile={seat.pile} start={seat.start} hop={hop()} onHop={handleHop} />
         ) : (
           <PlushLoader layout="stack" size={THINKING_SIZE} />
         )}
-        <p class="app-loading-status">
-          {props.title ?? <For each={[status()]}>{(line) => <span class="app-loading-line">{t(line)}</span>}</For>}
-        </p>
-        {props.detail && <p class="server-connection-detail">{props.detail}</p>}
-        <ErrorReference reference={props.reference} />
-        {props.actions && <div class="server-connection-actions">{props.actions}</div>}
-        {props.footer}
+        {!pileScene && (
+          <p class="app-loading-status">
+            {props.title ?? <For each={[status()]}>{(line) => <span class="app-loading-line">{t(line)}</span>}</For>}
+          </p>
+        )}
       </div>
     </main>
   );

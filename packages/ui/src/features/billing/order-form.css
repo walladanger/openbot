@@ -1,10 +1,4 @@
-/*
- * The order form of the pricing page and of Billing. The public site does not load the app's primitives or
- * transitions, so this file styles its own digits, buttons and hidden text. Every rule is scoped under `.order-form`.
- */
-
 .order-form {
-  /* The colour of the order. The pricing page sets it from the size of the order. */
   --order-accent: var(--openbot-accent);
   --order-spring: cubic-bezier(0.34, 1.36, 0.64, 1);
   --order-move: 300ms;
@@ -18,7 +12,6 @@
   --order-text-label: 15px;
   --order-text-saving: 11px;
   --order-text-badge: 10px;
-  /* The rolling digits of the app (`transitions.css`). */
   --order-digit-dur: 500ms;
   --order-digit-distance: 12px;
   --order-digit-stagger: 70ms;
@@ -27,19 +20,6 @@
   container: order-form / inline-size;
 }
 
-.order-form .sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
-}
-
-/* The heading slot on the left and the switches on the right. */
 .order-form-top {
   position: relative;
   z-index: 2;
@@ -55,17 +35,15 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
-/* Month or year, and the currency: the same pill switch as the app's billing switch. */
 .order-form-segment {
   position: relative;
   display: inline-grid;
   grid-template-columns: repeat(var(--order-count, 2), minmax(0, 1fr));
   min-width: 0;
   padding: 3px;
-  /* Frosted glass: the glow behind it shows through, blurred. */
   border: 1px solid var(--openbot-glass-border);
   border-radius: var(--openbot-radius-pill);
   background: var(--openbot-glass-surface);
@@ -76,18 +54,21 @@
   backdrop-filter: blur(20px) saturate(180%);
 }
 
-/* The light pill under the chosen option. It slides with a spring. */
 .order-form-segment::before {
   position: absolute;
   top: 3px;
   bottom: 3px;
-  left: 3px;
+  inset-inline-start: 3px;
   width: calc((100% - 6px) / var(--order-count, 2));
   border-radius: var(--openbot-radius-pill);
   background: var(--openbot-surface-light);
   content: "";
   transform: translateX(calc(var(--order-index, 0) * 100%));
   transition: transform var(--order-move) var(--order-spring);
+}
+
+.order-form-segment:dir(rtl)::before {
+  transform: translateX(calc(var(--order-index, 0) * -100%));
 }
 
 .order-form-segment[data-disabled] {
@@ -107,7 +88,6 @@
   justify-content: center;
   padding: 0 14px;
   border-radius: var(--openbot-radius-pill);
-  /* Primary text: the glow behind the glass can be bright. */
   color: var(--openbot-text-primary);
   font-size: var(--openbot-text-md);
   font-weight: 500;
@@ -150,7 +130,6 @@
   padding: 0 9px;
   border-radius: var(--openbot-radius-pill);
   background: color-mix(in srgb, var(--order-accent) 18%, var(--openbot-transparent));
-  /* The text mixes in the text colour, so a dark accent stays readable. */
   color: color-mix(in srgb, var(--order-accent) 65%, var(--openbot-text-primary));
   font-family: var(--openbot-font-mono);
   font-size: var(--order-text-badge);
@@ -185,7 +164,6 @@
   font-size: var(--openbot-text-lg);
 }
 
-/* Rolling digits, as the app's `t-digit` transition. A rise comes up from below; a fall comes down from above. */
 @keyframes order-form-digit-in {
   0% {
     transform: translateY(calc(var(--order-digit-distance) * var(--digit-dir-y, 1)));
@@ -202,14 +180,21 @@
 
 .order-form .t-digit-group {
   display: inline-flex;
+  direction: ltr;
+}
+
+.order-form .t-digit-run {
+  display: inline-flex;
+}
+
+.order-form .t-digit-word {
+  white-space: pre;
 }
 
 .order-form .t-digit {
   display: inline-block;
 }
 
-/* `backwards`, not `both`: the group keeps `is-animating`, and a kept end frame (a transform and a blur filter)
-   puts the digits on their own layer. Firefox then snaps them to another pixel row than the "€" beside them. */
 .order-form .t-digit-group.is-animating .t-digit {
   animation: order-form-digit-in var(--order-digit-dur) var(--order-digit-ease) backwards;
 }
@@ -222,7 +207,6 @@
   animation-delay: calc(var(--order-digit-stagger) * 2);
 }
 
-/* The colour of the order lights the edge of the form and spills under it as a glow. */
 .order-form-frame {
   position: relative;
   z-index: 1;
@@ -242,7 +226,6 @@
     box-shadow var(--order-glow) var(--openbot-ease-out);
 }
 
-/* A hairline of the accent colour along the top edge. */
 .order-form-frame::after {
   position: absolute;
   top: 0;
@@ -261,10 +244,9 @@
 }
 
 .order-form-half + .order-form-half {
-  border-left: 1px solid var(--openbot-border);
+  border-inline-start: 1px solid var(--openbot-border);
 }
 
-/* The yearly discount: a success-toned pill by the heading, lit when yearly billing is on. */
 .order-form-half-title {
   display: flex;
   flex-wrap: wrap;
@@ -337,7 +319,6 @@
   border-color: var(--openbot-border-strong);
 }
 
-/* The chosen row: four corner marks in the accent colour close in around it, like a selection in a game. */
 .order-form-choice[data-checked] {
   border-color: color-mix(in srgb, var(--order-accent) 25%, var(--openbot-transparent));
   background-color: color-mix(in srgb, var(--order-accent) 5%, var(--openbot-bg-surface));
@@ -448,7 +429,7 @@
   flex-direction: column;
   align-items: flex-end;
   gap: 2px;
-  text-align: right;
+  text-align: end;
 }
 
 .order-form-choice-amount {
@@ -466,7 +447,6 @@
   font-size: var(--openbot-text-sm);
 }
 
-/* The monthly price, struck through in yearly billing. It opens to its own width, so the price beside it moves smoothly. */
 .order-form-was {
   display: inline-grid;
   grid-template-columns: 0fr;
@@ -488,7 +468,7 @@
 
 .order-form-was s {
   display: inline-block;
-  margin-right: 8px;
+  margin-inline-end: 8px;
   color: var(--openbot-text-muted);
   font-size: var(--openbot-text-xl);
   font-weight: 500;
@@ -504,7 +484,8 @@
   border: 0;
   align-items: center;
   gap: 12px;
-  padding: 0 18px 16px 50px;
+  padding-block: 0 16px;
+  padding-inline: 50px 18px;
   color: var(--openbot-text-primary);
   font-size: var(--openbot-text-lg);
   font-variant-numeric: tabular-nums;
@@ -552,7 +533,6 @@
   outline-offset: 2px;
 }
 
-/* The summary: each part under its own half, then the total and the buttons in one row under both. */
 .order-form-summary {
   display: grid;
   grid-column: 1 / -1;
@@ -560,7 +540,6 @@
   border-top: 1px solid var(--openbot-border);
 }
 
-/* Without server plans the license fills the form. */
 .order-form:not([data-servers]) .order-form-frame,
 .order-form:not([data-servers]) .order-form-summary {
   grid-template-columns: minmax(0, 1fr);
@@ -576,7 +555,6 @@
   transition: padding var(--order-move) ease;
 }
 
-/* A half with nothing chosen takes no room. */
 .order-form-summary-lines:not(:has([data-open])) {
   padding-block: 0;
 }
@@ -590,19 +568,18 @@
 }
 
 .order-form-summary-license:has([data-open]) {
-  border-left: 1px solid var(--openbot-border);
+  border-inline-start: 1px solid var(--openbot-border);
 }
 
 .order-form:not([data-servers]) .order-form-summary-license {
   grid-column: 1;
-  border-left: 0;
+  border-inline-start: 0;
 }
 
 .order-form-summary-personal {
   grid-column: 1 / -1;
 }
 
-/* A line opens to its own height and closes to none, so the total moves smoothly. */
 .order-form-summary-line {
   display: grid;
   grid-template-rows: 0fr;
@@ -641,7 +618,6 @@
   white-space: nowrap;
 }
 
-/* Discounts are smaller, success-toned lines under the part that they come off. */
 .order-form-summary-line[data-minus] > div > div {
   padding: 2px 0;
   font-size: var(--openbot-text-lg);
@@ -654,7 +630,6 @@
   letter-spacing: 0;
 }
 
-/* A gap after the minus sign, so its bar does not run into the bars of "€". */
 .order-form-summary-line[data-minus] .t-digit-group {
   margin-left: 0.12em;
 }
@@ -678,7 +653,7 @@
 }
 
 .order-form-total .order-form-price {
-  margin-right: auto;
+  margin-inline-end: auto;
 }
 
 .order-form-action {
@@ -690,7 +665,7 @@
 @container order-form (max-width: 760px) {
   .order-form-controls {
     justify-content: flex-start;
-    margin-left: 0;
+    margin-inline-start: 0;
   }
 
   .order-form-frame,
@@ -700,7 +675,7 @@
 
   .order-form-half + .order-form-half {
     border-top: 1px solid var(--openbot-border);
-    border-left: 0;
+    border-inline-start: 0;
   }
 
   .order-form-summary-lines {
@@ -710,7 +685,7 @@
 
   .order-form-summary-license:has([data-open]) {
     border-top: 1px solid var(--openbot-border);
-    border-left: 0;
+    border-inline-start: 0;
   }
 
   .order-form-total {
@@ -731,7 +706,7 @@
   }
 
   .order-form-was s {
-    margin-right: 0;
+    margin-inline-end: 0;
     font-size: var(--openbot-text-md);
   }
 
@@ -740,7 +715,8 @@
   }
 
   .order-form-stepper {
-    padding: 0 14px 14px 46px;
+    padding-block: 0 14px;
+    padding-inline: 46px 14px;
   }
 }
 

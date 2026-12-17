@@ -1,10 +1,12 @@
 import {
   type AgentSummary,
+  type AvatarColor,
   type ClientAgentSummary,
   type ForeignProviderId,
   foreignProvider,
   isAgentMarketplaceSource,
   isAgentModel,
+  isAgentPendingRuntime,
   isAgentProvider,
   isAgentProviderRef,
   isAvatarHue,
@@ -26,11 +28,18 @@ export type RemoteAgent = Pick<
   Partial<
     Pick<
       AgentSummary,
-      "provider" | "model" | "reasoningEffort" | "avatarUrl" | "notifications" | "workspacePath" | "marketplaceSource"
+      | "provider"
+      | "model"
+      | "reasoningEffort"
+      | "pendingRuntime"
+      | "avatarUrl"
+      | "notifications"
+      | "workspacePath"
+      | "marketplaceSource"
     >
   > & { foreignProvider?: ForeignProviderId | undefined };
 
-export function projectAgent(serverId: string, agent: RemoteAgent): MobileAgent {
+export function projectAgent(serverId: string, agent: RemoteAgent, avatarColor: AvatarColor | null): MobileAgent {
   return {
     id: agent.id,
     serverId,
@@ -39,22 +48,24 @@ export function projectAgent(serverId: string, agent: RemoteAgent): MobileAgent 
     description: agent.description,
     preview: agent.preview,
     updatedLabel: formatUpdatedAt(agent.updatedAt),
+    updatedAt: agent.updatedAt,
     provider: agent.provider,
     foreignProvider: agent.foreignProvider,
     model: agent.model,
     reasoningEffort: agent.reasoningEffort,
+    pendingRuntime: agent.pendingRuntime,
     notifications: agent.notifications,
     workspacePath: agent.workspacePath,
     avatarUrl: agent.avatarUrl ?? null,
     avatarSeed: agent.avatarSeed,
     avatarHue: agent.avatarHue,
+    avatarColor,
     marketplaceSource: agent.marketplaceSource
       ? { listingId: agent.marketplaceSource.listingId, version: agent.marketplaceSource.version }
       : undefined,
   };
 }
 
-/** An agent of a host event. A provider that this build does not know moves to `foreignProvider`. */
 export function remoteAgentOf(agent: ClientAgentSummary): RemoteAgent {
   const { provider, ...rest } = agent;
   return isKnownAgentProvider(provider)
@@ -84,16 +95,15 @@ export function decodeAgent(value: unknown): RemoteAgent {
     preview: value.preview,
     updatedAt: value.updatedAt,
     provider: isAgentProvider(value.provider) ? value.provider : undefined,
-    // A provider of a newer host stays on the agent: the host still runs it.
     foreignProvider: isAgentProviderRef(value.provider) ? foreignProvider(value.provider) : undefined,
     model: isAgentModel(value.model) ? value.model : undefined,
     reasoningEffort: isReasoningEffort(value.reasoningEffort) ? value.reasoningEffort : undefined,
+    pendingRuntime: isAgentPendingRuntime(value.pendingRuntime) ? value.pendingRuntime : undefined,
     notifications: isBoolean(value.notifications) ? value.notifications : undefined,
     workspacePath: isString(value.workspacePath) && value.workspacePath ? value.workspacePath : undefined,
     avatarUrl: isString(value.avatarUrl) ? value.avatarUrl : null,
     avatarSeed: value.avatarSeed,
     avatarHue: value.avatarHue,
-    // An older host sends no listing; a malformed one is left out rather than failing the agent list.
     marketplaceSource: isAgentMarketplaceSource(value.marketplaceSource) ? value.marketplaceSource : undefined,
   };
 }
@@ -103,9 +113,14 @@ export function decodeAgentSummaries(value: unknown): RemoteAgent[] {
   return value.map(decodeAgent);
 }
 
-export function decodeConversationReads(value: unknown): Record<string, { unreadCount: number }> {
+export interface MobileConversationRead {
+  unreadCount: number;
+  firstUnreadMessageId: string | null;
+}
+
+export function decodeConversationReads(value: unknown): Record<string, MobileConversationRead> {
   if (!isDynamicRecord(value)) throw new Error("The server returned invalid read states.");
-  const reads: Record<string, { unreadCount: number }> = {};
+  const reads: Record<string, MobileConversationRead> = {};
   for (const [agentId, readState] of Object.entries(value)) {
     if (
       !isDynamicRecord(readState) ||
@@ -115,14 +130,15 @@ export function decodeConversationReads(value: unknown): Record<string, { unread
     ) {
       throw new Error("The server returned an invalid read state.");
     }
-    reads[agentId] = { unreadCount: readState.unreadCount };
+    const firstUnreadMessageId = isString(readState.firstUnreadMessageId) ? readState.firstUnreadMessageId : null;
+    reads[agentId] = { unreadCount: readState.unreadCount, firstUnreadMessageId };
   }
   return reads;
 }
 
 export function ignoreResponse(): void {}
 
-export function updateAgentPayload(input: UpdateAgentInput): TeamProtocolV2Json {
+export function updateAgentPayload(input: UpdateAgentInput): { [key: string]: TeamProtocolV2Json } {
   return {
     agentId: input.agentId,
     ...(input.name === undefined ? {} : { name: input.name }),

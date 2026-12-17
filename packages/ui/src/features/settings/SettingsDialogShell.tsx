@@ -1,33 +1,38 @@
+import { PageHeader, type PageHeaderParent } from "@openbot/ui/features/window/PageHeader";
 import { cx, prefersReducedMotion } from "@openbot/ui/utils";
 import { type JSX, Portal } from "@solidjs/web";
 import { createEffect, createSignal, createUniqueId, onCleanup, Show, untrack } from "solid-js";
 
-/** Where a settings page puts its parts, when the settings show as a page of the window. */
 export interface SettingsPagePlacement {
-  /** The element that holds the section list. */
   nav: HTMLElement;
-  /** The element that holds the panel. */
   content: HTMLElement;
+  path: HTMLElement;
+  onBack?: (back: SettingsPageBack | null) => void;
+}
+
+export interface SettingsCrumb {
+  title: string;
+  back: () => void;
+}
+
+export interface SettingsPageBack {
+  name: string;
+  back: () => void;
 }
 
 interface SettingsDialogShellProps {
   open: boolean;
-  title: JSX.Element;
+  title: string;
   description: JSX.Element;
+  crumb?: SettingsCrumb | null | undefined;
   sidebar: JSX.Element;
   contentKey: string;
   children: JSX.Element;
   class?: string;
   footer?: JSX.Element;
-  /**
-   * Content the shell places over the end of the panel, such as an error toast. It is the caller's
-   * to position, and the caller sets `--settings-modal-floating-space` on the modal element with its
-   * height, so the panel keeps its last control above it.
-   */
   floatingContent?: JSX.Element;
   onContentElement?: (element: HTMLElement) => void;
   restoreFocusTarget?: HTMLElement | null | undefined;
-  /** Where the settings show, or nothing while their page is not on screen. The page has no close button. */
   page: SettingsPagePlacement | undefined;
 }
 
@@ -38,7 +43,6 @@ function durationToMilliseconds(value: string, fallback: number): number {
   return fallback;
 }
 
-/** The collapse clock when the stylesheet cannot answer, so a closing bar always leaves the tree. */
 const SAVE_BAR_CLOSE_FALLBACK = 250;
 
 function saveBarCloseDuration(element: HTMLElement | undefined): number {
@@ -47,30 +51,10 @@ function saveBarCloseDuration(element: HTMLElement | undefined): number {
 }
 
 interface SaveBarDockProps<T> {
-  /** What the bar reports, or `null` when there is nothing to save. The dock holds the last one it got. */
   value: T | null;
-  /** The bar itself. It is called with the held value, so it keeps its content through the close. */
   children: (value: () => T) => JSX.Element;
 }
 
-/**
- * A dock for a settings save bar: the bar grows out of the bottom edge when there is something to
- * save and shrinks back into it when there is not. The dock is a grid track that opens from `0fr` to
- * `1fr`, so the bar's own height is what the transition tweens and no pixel value is measured.
- *
- * Any `SettingsDialogShell` footer can use it. The bar mounts closed, because an element that mounts
- * already open cannot transition, and it stays mounted through the close, because a bar that leaves
- * the tree at once has nothing left to shrink. It is `inert` while closed, so a bar on its way out
- * cannot take focus.
- *
- * ```tsx
- * footer={
- *   <SaveBarDock value={dirty() ? true : null}>
- *     {() => <section class="settings-modal-save-bar" aria-label="Unsaved changes">…</section>}
- *   </SaveBarDock>
- * }
- * ```
- */
 export function SaveBarDock<T>(props: SaveBarDockProps<T>) {
   const [held, setHeld] = createSignal<T | null>(null);
   const [open, setOpen] = createSignal(false);
@@ -83,7 +67,6 @@ export function SaveBarDock<T>(props: SaveBarDockProps<T>) {
       window.clearTimeout(closeTimer);
       if (next !== null) {
         setHeld(() => next);
-        // Reading a layout property settles the closed state before the open attribute lands.
         window.requestAnimationFrame(() => {
           void dock?.offsetHeight;
           setOpen(true);
@@ -110,8 +93,22 @@ export function SaveBarDock<T>(props: SaveBarDockProps<T>) {
   );
 }
 
+export function SettingsNavGroupLabel(props: { label: string }) {
+  return (
+    <div class="settings-modal-nav-heading" aria-hidden="true">
+      {props.label}
+    </div>
+  );
+}
+
 export function SettingsDialogShell(props: SettingsDialogShellProps) {
   const titleId = createUniqueId();
+  const descriptionId = createUniqueId();
+  const pathTitle = () => props.crumb?.title ?? props.title;
+  const pathParents = (): PageHeaderParent[] => {
+    const crumb = props.crumb;
+    return crumb ? [{ title: props.title, onSelect: crumb.back }] : [];
+  };
   const [canScrollUp, setCanScrollUp] = createSignal(false);
   const [canScrollDown, setCanScrollDown] = createSignal(false);
   let shown = untrack(() => props.open);
@@ -120,7 +117,6 @@ export function SettingsDialogShell(props: SettingsDialogShellProps) {
   let scrollElement: HTMLDivElement | undefined;
   let scrollResizeObserver: ResizeObserver | undefined;
 
-  /** Puts the focus back on the opener, unless the page that replaced this one took the focus. */
   function restoreFocus(): void {
     if (!restoreTarget?.isConnected) return;
     const target = restoreTarget;
@@ -170,6 +166,19 @@ export function SettingsDialogShell(props: SettingsDialogShellProps) {
     },
   );
 
+  createEffect(
+    () => {
+      const page = props.open ? props.page : undefined;
+      const crumb = props.crumb;
+      return page ? { page, back: crumb ? { name: props.title, back: crumb.back } : null } : undefined;
+    },
+    (shown) => {
+      if (!shown) return;
+      shown.page.onBack?.(shown.back);
+      return () => shown.page.onBack?.(null);
+    },
+  );
+
   onCleanup(() => {
     scrollResizeObserver?.disconnect();
     if (restoreFrame !== undefined) window.cancelAnimationFrame(restoreFrame);
@@ -187,22 +196,33 @@ export function SettingsDialogShell(props: SettingsDialogShellProps) {
               ref={(element) => props.onContentElement?.(element)}
               class={cx("settings-modal settings-modal-page", props.class)}
               aria-labelledby={titleId}
+              aria-describedby={descriptionId}
             >
               <div class="settings-modal-main">
-                <header class="settings-modal-header">
-                  <div>
-                    <h2 id={titleId} class="settings-modal-title">
-                      {props.title}
-                    </h2>
-                    <p class="settings-modal-description">{props.description}</p>
-                  </div>
-                </header>
+                <Show when={props.crumb}>
+                  <Portal mount={page().path}>
+                    <PageHeader
+                      class="settings-page-path"
+                      title={pathTitle()}
+                      headingId={titleId}
+                      path={pathParents()}
+                    />
+                  </Portal>
+                </Show>
+                <p id={descriptionId} class="settings-page-description">
+                  {props.description}
+                </p>
                 <div
                   class="settings-modal-scroll-frame"
                   data-scroll-up={canScrollUp() ? "" : undefined}
                   data-scroll-down={canScrollDown() ? "" : undefined}
                 >
                   <div ref={registerScrollElement} class="settings-modal-content" onScroll={updateScrollFades}>
+                    <Show when={!props.crumb}>
+                      <h2 id={titleId} class="settings-page-heading">
+                        {props.title}
+                      </h2>
+                    </Show>
                     {props.children}
                   </div>
                 </div>

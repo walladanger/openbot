@@ -1,7 +1,6 @@
 import { defineMessages } from "../../message";
 
 export const messages = defineMessages("onboarding", {
-  // The saved setup could not be read. Retry, or set up again with no saved state.
   "onboarding.readFailed.title": "OpenBot could not read your setup.",
   "onboarding.readFailed.description":
     "Your local data did not change. Try again. If the problem continues, set up OpenBot again.",
@@ -42,6 +41,9 @@ export const messages = defineMessages("onboarding", {
   "onboarding.provider.cursorPlan": "Cursor plan or API key",
   "onboarding.provider.clineAccount": "Free models with a Cline account",
   "onboarding.provider.kimiAccount": "Kimi models with a Kimi Code account",
+  "onboarding.provider.devinAccount": "Many models with a Devin account",
+  "onboarding.provider.copilotAccount": "Many models with a Copilot plan",
+  "onboarding.provider.mistralAccount": "Mistral models with a Mistral account",
   "onboarding.provider.hermesNous": "Nous Portal plan or your Hermes setup",
   "onboarding.provider.inceptionKey": "Mercury models with an Inception API key",
   "onboarding.provider.deepseekKey": "DeepSeek models with a DeepSeek API key",
@@ -75,16 +77,23 @@ export const messages = defineMessages("onboarding", {
   "onboarding.toast.connecting": "Connecting {provider}. Finish the sign-in if a browser window opens.",
   "onboarding.progress": "Onboarding step {step} of {total}",
   "onboarding.choice.title": "Build your AI team.",
-  "onboarding.choice.description": "Pick one. You can change this later.",
-  "onboarding.choice.startFree": "Start free",
-  "onboarding.choice.freeDetail": "Free models. No subscription needed.",
-  "onboarding.choice.subscription": "I have a subscription",
+  "onboarding.choice.description": "OpenBot is free for personal use. Choose the AI for your agents.",
+  "onboarding.choice.startFree": "Use free models",
+  "onboarding.choice.freeDetail": "No AI subscription needed.",
+  "onboarding.choice.subscription": "Use my AI subscription",
   "onboarding.choice.subscriptionDetail": "ChatGPT, Claude, or Grok",
-  "onboarding.choice.startFreeInstead": "Start free instead",
+  "onboarding.choice.startFreeInstead": "Use free models instead",
+  "onboarding.existing.title": "Welcome back.",
+  "onboarding.existing.description": "Your account already has OpenBot. Open a server to continue here.",
+  "onboarding.existing.open": "Open {name}",
+  "onboarding.existing.openDetail": "Opens its agents and chats here.",
+  "onboarding.existing.offlineDetail": "Offline now. It opens when it is on.",
+  "onboarding.existing.startNew": "Start new on this computer",
+  "onboarding.existing.startNewDetail": "Make a new team here. Your servers keep their agents and chats.",
+  "onboarding.existing.openFailed": "OpenBot could not open {name}.",
   "onboarding.consent.notice": "By continuing, you accept the {terms} and acknowledge the {privacy}.",
   "onboarding.consent.analyticsTitle": "Help make OpenBot better",
-  "onboarding.consent.analyticsDetail":
-    "Link feature use to your account and email, and share visited websites, tool use and a daily summary of your setup. Without this, only basic usage goes, with a random install ID. Never your chats, files or prompts.",
+  "onboarding.consent.analyticsDetail": "Share usage with your account. Never chats or files.",
   "onboarding.consent.thanksTitle": "Thank you! The team owes you one.",
   "onboarding.consent.thanksToast": "Thanks for helping make OpenBot better 💜",
   "onboarding.consent.thanksToastDetail": "You can change this at any time in Settings.",
@@ -98,7 +107,7 @@ export const messages = defineMessages("onboarding", {
   "onboarding.action.connect": "Connect",
   "onboarding.action.open": "Open OpenBot",
   "onboarding.action.next": "Next",
-  "onboarding.server.title": "Set up {server}",
+  "onboarding.server.title": "Welcome to {server}",
   "onboarding.server.description":
     "OpenBot does not include an AI subscription. Connect your own provider to this server before you make an agent.",
   "onboarding.server.label": "Choose the AI provider of this server",

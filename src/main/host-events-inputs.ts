@@ -8,11 +8,10 @@ import {
   type ListEventRoutineRunsInput,
   type ListEventRoutinesInput,
   type SaveEventRoutineInput,
+  type SetWebhookSecretInput,
 } from "@openbot/contracts/ipc-events";
 import { type DynamicRecord, isDynamicRecord } from "@openbot/contracts/runtime-values";
 import { sourceText } from "@openbot/i18n/source";
-
-// Each parser decodes an untrusted renderer or Team API body. A failure has only catalog text.
 
 const invalidEventInput = () => new Error(sourceText("error.backend.webhookSettingsInvalid"));
 
@@ -40,6 +39,11 @@ export function parseEventRoutineRef(value: unknown): EventRoutineRef {
   return { id: requiredString(input.id, 128), owner: owner(input.owner) };
 }
 
+export function parseSetWebhookSecret(value: unknown): SetWebhookSecretInput {
+  const input = record(value);
+  return { id: requiredString(input.id, 128), owner: owner(input.owner), secret: requiredString(input.secret, 1024) };
+}
+
 export function parseSaveEventRoutine(value: unknown): SaveEventRoutineInput {
   const input = record(value);
   const { trigger } = input;
@@ -51,6 +55,7 @@ export function parseSaveEventRoutine(value: unknown): SaveEventRoutineInput {
   if (input.missedPolicy !== undefined && input.missedPolicy !== "skip" && input.missedPolicy !== "run-once") {
     throw invalidEventInput();
   }
+  if (input.runIn !== undefined && input.runIn !== "chat" && input.runIn !== "thread") throw invalidEventInput();
   return {
     ...(input.id === undefined ? {} : { id: requiredString(input.id, 128) }),
     owner: owner(input.owner),
@@ -58,7 +63,6 @@ export function parseSaveEventRoutine(value: unknown): SaveEventRoutineInput {
     instruction: requiredString(input.instruction, 100_000),
     active: input.active,
     timezone: requiredString(input.timezone, 128),
-    // Copy only the known fields, so unknown keys from the sender do not reach storage.
     trigger:
       trigger.kind === "schedule"
         ? { kind: "schedule", schedule: trigger.schedule }
@@ -69,6 +73,7 @@ export function parseSaveEventRoutine(value: unknown): SaveEventRoutineInput {
           },
     ...(input.limitPolicy === undefined ? {} : { limitPolicy: input.limitPolicy }),
     ...(input.missedPolicy === undefined ? {} : { missedPolicy: input.missedPolicy }),
+    ...(input.runIn === undefined ? {} : { runIn: input.runIn }),
   };
 }
 

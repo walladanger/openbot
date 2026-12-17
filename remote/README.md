@@ -111,7 +111,8 @@ A socket with a Discord route gets a `discord-session` token and the list of the
 bearer of its calls to `POST /v1/discord/api`: post, edit or delete a message, add or remove a
 reaction, read the messages after one message, read a member or channel name, list the guild's roles, answer a button press,
 and upload one file of at most 10 MB. Signal makes each call with the bot token, only in a guild that
-is routed to that socket, and only in a channel of that guild. No post can ping anyone. The token is
+is routed to that socket, and only in a channel of that guild. Only a new text post can ping, and only
+a user that it mentions, never a role or `@everyone`. The token is
 valid while the socket is open.
 
 So the answers and files of Discord conversations pass through Signal. Signal does not store them or
@@ -161,7 +162,9 @@ until the host sends `queued-delivery-ack`. While a host has kept events, Signal
 again once a minute, because a start can fail after the account service answered. A host that
 sent no key gets nothing kept. A restart of Signal loses the queue and the keys: until a sleeping
 host connects again, its events start it but are not kept. Signal remembers at most 100,000 keys
-and 100,000 route answers, and drops the oldest first. Signal names the
+and 100,000 route answers, and drops the oldest first. A generic webhook for a route with no socket
+starts a sleeping hosted server too, at most once in 30 minutes for each host, but Signal keeps
+nothing and answers 503: only the host can check the signature, and the sender sends again. Signal names the
 `ingress-queue` capability in `ready` only when the account service answered `/v2/remote/route-wake`
 when Signal started: only then does a hosted server with a live connection sleep. Deploy the account
 service before Signal.
@@ -171,7 +174,10 @@ service before Signal.
 - Linux with Docker Engine and Docker Compose.
 - A static public IPv4 address.
 - `signal.openbot.run` and `turn.openbot.run` records in DNS only mode.
-- Open ports TCP 443, TCP/UDP 3478, TCP 5349 and UDP 49152-65535.
+- Open ports TCP 443, TCP/UDP 3478, TCP 5349 and UDP 16384-65535 (the coturn relay range). With
+  ufw: `ufw allow 16384:65535/udp comment 'OpenBot TURN relay UDP'`. coturn uses host networking,
+  so ufw applies to it. Without this rule, the firewall drops the first packets that a peer sends to
+  a relay address, and relay connections become slow or fail.
 - A Cloudflare token scoped to DNS edit for the `openbot.run` zone.
 
 The `signal.openbot.run` and `turn.openbot.run` records must be in **DNS only** mode. Do not enable the
@@ -181,6 +187,52 @@ If you already run a reverse proxy on port `443`, set `REMOTE_SIGNAL_BIND_ADDRES
 `REMOTE_SIGNAL_PUBLIC_PORT=8081`, `REMOTE_SIGNAL_PORT=8081` and `REMOTE_TLS_DISABLED=true`. The reverse proxy
 must terminate TLS and forward the WebSocket to `http://127.0.0.1:8081`. Also set
 `REMOTE_TRUST_PROXY=true` so the IP limits use the client address from `X-Forwarded-For`.
+
+Each Signal socket uses two Nginx connections: one from the client and one to Signal. The Nginx
+default of 768 connections for each worker holds only about 12,000 sockets on a 32-core machine, less
+than one machine must hold after a failover. Set these in `/etc/nginx/nginx.conf`, and add `reuseport`
+to the `listen 443` lines of the Signal server, so that new sockets go to all workers:
+
+```nginx
+worker_rlimit_nofile 65535;
+events {
+  worker_connections 8192;
+}
+```
+
+A machine with 4 vCPUs has only 4 workers, so 8192 connections for each worker hold only about
+32,000 connections, and each WebSocket uses two of them. When the busiest worker
+(`ls /proc/<worker pid>/fd | wc -l`) is near 8192, set `worker_connections 32768` and
+`worker_rlimit_nofile 65535`.
+
+One source address can open only one connection to the same address and port for each local port, so
+the Linux default port range (32768-60999) limits each hop to about 28,000 connections to Signal.
+On a slots home, Nginx connects to Bun directly, and the configuration spreads these connections over
+the source addresses `127.0.0.2` to `127.0.0.5` (`split_clients` and `proxy_bind`). Linux has all of
+`127.0.0.0/8` on `lo`, so these addresses need no setup. Signal reads the client address from
+`X-Forwarded-For` (`REMOTE_TRUST_PROXY=true`), not from the source address. On a single home, the
+Docker proxy opens a second hop from one address to the container, and `proxy_bind` does not change
+that hop. Count both hops with `ss -tanH state established '( dport = :8081 )' | wc -l`.
+
+When a hop is near the limit, make the port range larger in `/etc/sysctl.d/90-openbot-signal.conf`.
+Keep the start above the fixed ports of the machine, and reserve each TCP port that a service on the
+machine listens on in the new range (`ss -ltnH`), also the ports of stopped containers. For example,
+on `signal1`:
+
+```ini
+net.ipv4.ip_local_port_range = 10000 65535
+net.ipv4.ip_local_reserved_ports = 11211,18123,45432
+```
+
+Apply only this file with `sudo sysctl -p /etc/sysctl.d/90-openbot-signal.conf`. Do not use
+`sysctl --system`: it applies all files again and can undo settings made at run time. To roll back,
+set `net.ipv4.ip_local_port_range = 32768 60999` and an empty `ip_local_reserved_ports`, then delete
+the file. The coturn relay range (16384-65535) already shares ports with the default range; coturn
+tries another port when one is in use.
+
+Before you reload Nginx with `proxy_bind`, make sure that Signal accepts a connection from another
+loopback address: `curl -fsS --interface 127.0.0.2 http://127.0.0.1:8081/health/live` (use the
+Signal port of the machine).
 
 The configuration in `nginx/signal.openbot.run.conf` uses the certificate from the ACME volume. Install
 `openbot-remote-nginx-reload.path` and `openbot-remote-nginx-reload.service` into `/etc/systemd/system/` as
@@ -214,6 +266,23 @@ Updating Signal may close the WebSocket. An active WebRTC connection stays up. `
 into drain and waits for the allocations to finish. Forcing a coturn restart ends
 active relay sessions. The client performs an ICE restart and resumes a file transfer from the last
 acknowledged offset once the service is back.
+
+## Signal restart without a gap
+
+A home can run Signal in two slots (`remote-api-blue`, `remote-api-green`, profile `slots`) and
+restart with `remote/scripts/signal-handoff.sh`. The new process takes the state of the old one, and
+the old one closes its sockets in waves. See [Signal restart](../docs/architecture/signal-restart.md).
+These settings are optional:
+
+| Setting | Default | Use |
+| --- | --- | --- |
+| `REMOTE_HANDOFF_TOKEN` | `REMOTE_METRICS_TOKEN` when it has at least 32 bytes | Token of the `/handoff/*` routes on the health port |
+| `REMOTE_HANDOFF_PEER_PORT` | none | Health port of the other slot. Without it, the process runs alone. |
+| `REMOTE_DRAIN_SECONDS` | 90 | Time in which the old process closes its host and client sockets in waves |
+| `REMOTE_DRAIN_INGRESS_PER_SECOND` | 10 | Ingress sockets that the old process closes each second, at the same time as the host and client waves |
+| `REMOTE_STATE_DIR` | none | Directory of the sealed state snapshot. Without it, no snapshot is written. |
+| `REMOTE_STATE_SNAPSHOT_SECONDS` | 30 | Time between two snapshot writes |
+| `REMOTE_HOST_HOME_CHECK_SECONDS` | 300 | Time between two checks that close host sockets whose stored Signal home is another home |
 
 ## Two Signal machines
 
@@ -269,8 +338,17 @@ Signal picks then, and restarts ICE. `/metrics` shows the last probe of each
 relay as `openbot_remote_turn_relay_available{host="<relay>"}`. `/health/turn` still reports only the
 relay of `TURN_HOST`; the Signal on the machine of each other relay reports that relay.
 
-Production uses `turn2.openbot.run` on the standby host as the second relay; see
-[the deployment procedure](../docs/remote-session-deployment.md#standby-signal).
+Each allocation uses one UDP port of the relay range (`min-port` to `max-port` in
+`coturn/turnserver.conf`), also for a client that connects over TCP or TLS. So the range limits the
+allocations of one relay: 16384-65535 gives 49,152 ports, and `total-quota` (40,000) stays below it.
+A browser allocates for each network interface and for each TURN URL (UDP, TCP and TLS), on both
+peers, also when the connection does not use the relay. Production had about 4 allocations for each
+peer connection. When the relay is full, coturn refuses each new allocation with 486, and every
+connection that needs a relay fails. The `signal_capacity` analytics event shows the allocations of
+each relay every 5 minutes.
+
+Production uses `turn2.openbot.run` on the second Signal machine as the second relay; see
+[the deployment procedure](../docs/remote-session-deployment.md#second-signal-machine).
 
 Current hosts advertise `multiplex: true` and support independent device sessions at the same time.
 Reconnecting one session replaces only that session's Signal socket. Disconnecting or revoking one device

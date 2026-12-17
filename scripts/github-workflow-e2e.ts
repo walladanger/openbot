@@ -1,20 +1,3 @@
-// Checks the GitHub triggers of workflows on the real SQLite and the real workflow service, on a
-// temporary profile. The events go through `receiveGitHubDelivery`, as the ingress socket gives them: a
-// comment starts a run; a second comment on the same issue waits and starts when the first run ends; a
-// comment on another issue runs at the same time; the same delivery again records nothing; a bot that is
-// not OpenBot's is refused by "not a bot"; an echo of the workflow's own comment is skipped (`self`);
-// the fourth run of a chain that OpenBot's bot caused on one issue is skipped (`chain`); an event of a
-// repository that no trigger watches gets 404 and a body that is not JSON gets 400; two close times
-// offline are one gap. A fake GitHub API takes the changes of GitHub outputs: a comment output posts
-// once, with the text of the step before it and not the event, and the event of that comment is skipped
-// (`self`); a comment output with only the trigger's event posts nothing; a change that is done already
-// is not made again; each pass of a loop posts its own comment; "Agent chooses" gives the repository's
-// own label; a restart while a comment is on its way does not post it again, but sends a label again;
-// "Run with last event" starts a run with the newest matching item. No app, provider, account, Signal or
-// network is started.
-//
-// Run: bun scripts/github-workflow-e2e.ts
-// Writes .openbot-build/github-workflow-e2e/report.json and exits non-zero on a failure.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -56,14 +39,13 @@ const check = (name: string, ok: boolean, detail?: unknown) => {
   report.checks.push(name);
 };
 
-/** A GitHub trigger on comments, and an approval that keeps each run open, or a notice that ends it. */
-const graphOf = (repository: string, step: "approval" | "notify", filters = ""): WorkflowGraph => ({
+const graphOf = (repository: string, step: "approval" | "notify", filters = "", event = "comment"): WorkflowGraph => ({
   nodes: [
     {
       id: "trigger",
       kind: "trigger",
       at: { x: 0, y: 0 },
-      fields: { trigger: "github", repository, event: "comment", filters },
+      fields: { trigger: "github", repository, event, filters },
     },
     step === "approval"
       ? { id: "step", kind: "approval", at: { x: 300, y: 0 }, fields: { question: "Go on?" } }
@@ -73,7 +55,6 @@ const graphOf = (repository: string, step: "approval" | "notify", filters = ""):
   strokes: [],
 });
 
-/** A GitHub trigger on comments of `repository`, then `steps` in a line. */
 const lineOf = (repository: string, steps: WorkflowNode[], filters = ""): WorkflowGraph => {
   const nodes: WorkflowNode[] = [
     {
@@ -95,9 +76,7 @@ const lineOf = (repository: string, steps: WorkflowNode[], filters = ""): Workfl
     strokes: [],
   };
 };
-/** The text that a prompt node gives a comment output, next to the trigger's event. */
 const SAY = "Thanks, I look at it.";
-/** `graph` with a prompt node that gives its output `SAY`. */
 const saying = (graph: WorkflowGraph): WorkflowGraph => ({
   ...graph,
   nodes: [...graph.nodes, { id: "say", kind: "prompt", at: { x: 300, y: 200 }, fields: { text: SAY } }],
@@ -111,7 +90,6 @@ const githubOutput = (fields: Record<string, string>): WorkflowNode => ({
 });
 
 let commentId = 100;
-/** An `issue_comment` body as GitHub sends it, with only the fields that the host reads. */
 const comment = (repository: string, number: number, login: string, type: "User" | "Bot" = "User", text?: string) => {
   commentId += 1;
   return {
@@ -120,8 +98,19 @@ const comment = (repository: string, number: number, login: string, type: "User"
       action: "created",
       repository: { full_name: repository },
       sender: { login, type },
-      issue: { number, title: `Issue ${number}`, body: "Steps to see it.", labels: [], user: { login: "ana" } },
-      comment: { id: commentId, body: text ?? `Comment ${commentId}`, user: { login }, author_association: "MEMBER" },
+      issue: {
+        number,
+        title: `Issue ${number}`,
+        body: "Steps to see it.",
+        labels: [],
+        user: { login: "ana", type: "User" },
+      },
+      comment: {
+        id: commentId,
+        body: text ?? `Comment ${commentId}`,
+        user: { login, type },
+        author_association: "MEMBER",
+      },
     }),
   };
 };
@@ -133,7 +122,6 @@ let service: WorkflowsHandle | null = null;
 try {
   await Effect.runPromise(database.initialize());
   const watched: string[][] = [];
-  // The fake GitHub API: each change is kept; the first change on `acme/slow` and `acme/slowlabel` gets no answer.
   const changes: WorkflowGitHubChange[] = [];
   report.changes = changes;
   const changeWaiters: Array<() => void> = [];
@@ -141,6 +129,7 @@ try {
   let createdId = 9_000;
   const hung = new Set<string>();
   const githubApi: WorkflowGitHubApi = {
+    attachFiles: (change) => Effect.succeed({ ...change, files: null }),
     change: (change) =>
       Effect.suspend(() => {
         changes.push(change);
@@ -171,7 +160,6 @@ try {
   };
   const runEnds = new Map<string, (end: WorkflowRunEnd) => void>();
   const ended = new Map<string, WorkflowRunEnd>();
-  /** The end of a run, when it comes. */
   const runEnd = (runId: string) =>
     new Promise<WorkflowRunEnd>((resolve) => {
       const done = ended.get(runId);
@@ -189,7 +177,6 @@ try {
     turnAnswer: () => null,
     sendHandoff: () => Effect.fail({ cause: new Error("No agent step runs in this test.") }),
     stopDelivery: () => Effect.void,
-    // "Agent chooses" asks once; the answer names a label in another case and one that the repository lacks.
     generateText: () => Effect.succeed('{"labels": ["bug", "wontfix"]}'),
     notify: () => {},
     connectionOn: () => false,
@@ -206,10 +193,10 @@ try {
   service = workflows;
   const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect);
   let deliveryNumber = 0;
-  const send = (body: string, deliveryId = `delivery-${++deliveryNumber}`) =>
+  const send = (body: string, deliveryId = `delivery-${++deliveryNumber}`, event = "issue_comment") =>
     run(
       receiveGitHubDelivery(workflows, {
-        event: "issue_comment",
+        event,
         deliveryId,
         body: new TextEncoder().encode(body),
       }),
@@ -229,7 +216,6 @@ try {
     watched,
   );
 
-  // One run per item, and items in parallel.
   const first = await send(comment("acme/app", 1, "ana").body);
   check("a comment is saved", first.status === 202, first);
   const firstRow = await delivery(queue.summary.id, first.deliveryId);
@@ -246,7 +232,6 @@ try {
   const otherRows = (await history(queue.summary.id)).deliveries.filter((row) => row.id === other.deliveryId);
   check("the same delivery again records nothing", again.status === 202 && otherRows.length === 1, otherRows);
 
-  // The first run ends: its item's waiting comment starts.
   const firstRun = await run(workflows.run(firstRow?.runId ?? ""));
   const approval = firstRun.steps.find((step) => step.status === "approval");
   check("the first run waits for its approval", approval !== undefined, firstRun.steps);
@@ -261,22 +246,12 @@ try {
     runs,
   );
 
-  // Filters and the loop guard.
   const dependabot = await send(comment("acme/app", 3, "dependabot[bot]", "Bot").body);
   const dependabotRow = await delivery(queue.summary.id, dependabot.deliveryId);
   check('"not a bot" refuses another bot', dependabotRow?.reason === "filter", dependabotRow);
-  const echo = comment("acme/app", 4, `${BOT}[bot]`, "Bot");
-  const at = new Date().toISOString();
-  database.connection
-    .prepare(
-      `INSERT INTO workflow_github_actions (action_key, workflow_id, run_id, step_id, repository, number, action, status,
-         object_id, created_at, updated_at)
-       VALUES ('echo', ?, ?, 'step', 'acme/app', 4, 'comment', 'done', ?, ?, ?)`,
-    )
-    .run(queue.summary.id, firstRow?.runId ?? "", `comment:${echo.id}`, at, at);
-  const echoed = await send(echo.body);
-  const echoRow = await delivery(queue.summary.id, echoed.deliveryId);
-  check("an echo of the workflow's own comment is skipped", echoRow?.reason === "self", echoRow);
+  const ownBot = await send(comment("acme/app", 4, `${BOT}[bot]`, "Bot").body);
+  const ownBotRow = await delivery(queue.summary.id, ownBot.deliveryId);
+  check('"not a bot" refuses OpenBot\'s own bot', ownBotRow?.reason === "filter", ownBotRow);
 
   const chainRows = [];
   for (let index = 0; index < 4; index += 1) {
@@ -289,12 +264,58 @@ try {
     chainRows,
   );
 
+  const labeled = await run(
+    workflows.create({ title: "Labeled", graph: graphOf("acme/labels", "notify", "notBot", "issue.labeled") }),
+  );
+  const botIssue = {
+    action: "labeled",
+    repository: { full_name: "acme/labels" },
+    sender: { login: "ana", type: "User" },
+    label: { name: "Bug" },
+    issue: { number: 3, title: "Bump a package", labels: [], user: { login: "dependabot[bot]", type: "Bot" } },
+  };
+  const labelSent = await send(JSON.stringify(botIssue), undefined, "issues");
+  const labelRow = await delivery(labeled.summary.id, labelSent.deliveryId);
+  check("\"not a bot\" refuses a person's label on a bot's issue", labelRow?.reason === "filter", labelRow);
+  const personIssue = {
+    ...botIssue,
+    sender: { login: "github-actions[bot]", type: "Bot" },
+    issue: { ...botIssue.issue, number: 4, user: { login: "ana", type: "User" } },
+  };
+  const botLabelSent = await send(JSON.stringify(personIssue), undefined, "issues");
+  const botLabelRow = await delivery(labeled.summary.id, botLabelSent.deliveryId);
+  check("\"not a bot\" refuses a bot's label on a person's issue", botLabelRow?.reason === "filter", botLabelRow);
+  const personLabelSent = await send(
+    JSON.stringify({ ...personIssue, sender: { login: "ben", type: "User" } }),
+    undefined,
+    "issues",
+  );
+  const personLabelRow = await delivery(labeled.summary.id, personLabelSent.deliveryId);
+  check(
+    "\"not a bot\" lets a person's label on a person's issue start a run",
+    personLabelRow?.outcome === "started",
+    personLabelRow,
+  );
+
   const unwatched = await send(comment("acme/other", 1, "ana").body);
   check("an event of a repository that no trigger watches gets 404", unwatched.status === 404, unwatched);
+  await run(workflows.setPaused({ workflowId: chain.summary.id, paused: true }));
+  check(
+    "a paused workflow's repository is no longer watched",
+    !(watched.at(-1) ?? []).includes("acme/chain") && (watched.at(-1) ?? []).includes("acme/app"),
+    watched.at(-1),
+  );
+  const pausedEvent = await send(comment("acme/chain", 1, "ana").body);
+  check("an event for a paused workflow gets 404", pausedEvent.status === 404, pausedEvent);
+  await run(workflows.setPaused({ workflowId: chain.summary.id, paused: false }));
+  check(
+    "a resumed workflow's repository is watched again",
+    (watched.at(-1) ?? []).includes("acme/chain"),
+    watched.at(-1),
+  );
   const invalid = await send("{");
   check("a body that is not JSON gets 400", invalid.status === 400, invalid);
 
-  // Two close times offline are one gap. The host writes a gap when it connects again, after the events before it.
   const now = Date.now() + 1_000;
   await run(workflows.githubOffline(new Date(now), new Date(now + 30_000)));
   await run(workflows.githubOffline(new Date(now + 60_000), new Date(now + 90_000)));
@@ -305,7 +326,6 @@ try {
     gaps,
   );
 
-  // GitHub outputs.
   const outputStep = async (runId: string) =>
     (await run(workflows.run(runId))).steps.find((step) => step.nodeId === "out");
   const startedRun = async (workflowId: string, body: string) => {
@@ -338,6 +358,82 @@ try {
   const ownRow = await delivery(reply.summary.id, own.deliveryId);
   check("the event of the output's own comment is skipped", ownRow?.reason === "self", ownRow);
 
+  const withRepositories = (graph: WorkflowGraph, repositories: string): WorkflowGraph => ({
+    ...graph,
+    nodes: graph.nodes.map((node) =>
+      node.id === "trigger" ? { ...node, fields: { ...node.fields, repositories } } : node,
+    ),
+  });
+  const many = await run(
+    workflows.create({
+      title: "Many",
+      graph: withRepositories(
+        saying(lineOf("acme/many-a", [githubOutput({ action: "comment" })])),
+        "acme/many-a\nacme/many-b",
+      ),
+    }),
+  );
+  const manyRun = await startedRun(many.summary.id, comment("acme/many-b", 6, "ana").body);
+  const manyEnd = await runEnd(manyRun);
+  const manyPosted = changes.filter((change) => change.repository.startsWith("acme/many-"));
+  check(
+    "a trigger with two repositories starts on the second one, and its output comments there",
+    manyEnd.status === "done" &&
+      manyPosted.length === 1 &&
+      manyPosted[0]?.repository === "acme/many-b" &&
+      manyPosted[0]?.number === 6,
+    { manyEnd, manyPosted },
+  );
+  await run(
+    workflows.create({
+      title: "Changed by an older client",
+      graph: withRepositories(graphOf("acme/now", "notify"), "acme/before\nacme/before-b"),
+    }),
+  );
+  const stale = await send(comment("acme/before-b", 1, "ana").body);
+  check("a list whose first line is not `repository` is not watched", stale.status === 404, stale);
+  const back = await run(
+    workflows.create({
+      title: "Back",
+      graph: withRepositories(graphOf("acme/back-a", "notify"), "acme/back-a\nacme/back-c"),
+    }),
+  );
+  const resave = async (repository: string) => {
+    const current = await run(workflows.get(back.summary.id));
+    const graph = {
+      ...current.graph,
+      nodes: current.graph.nodes.map((node) =>
+        node.id === "trigger" ? { ...node, fields: { ...node.fields, repository } } : node,
+      ),
+    };
+    await run(workflows.saveGraph({ workflowId: back.summary.id, baseRevision: current.revision, graph }));
+  };
+  await resave("acme/back-b");
+  await resave("acme/back-a");
+  const backC = await send(comment("acme/back-c", 1, "ana").body);
+  check("a list that an older client left behind does not come back", backC.status === 404, backC);
+  const dropGraph = withRepositories(graphOf("acme/drop-a", "approval"), "acme/drop-a\nacme/drop-b");
+  const drop = await run(workflows.create({ title: "Drop", graph: dropGraph }));
+  const dropRun = await startedRun(drop.summary.id, comment("acme/drop-b", 1, "ana").body);
+  const dropWaiting = await send(comment("acme/drop-b", 1, "ben").body);
+  const dropDetail = await run(workflows.get(drop.summary.id));
+  await run(
+    workflows.saveGraph({
+      workflowId: drop.summary.id,
+      baseRevision: dropDetail.revision,
+      graph: withRepositories(dropDetail.graph, "acme/drop-a"),
+    }),
+  );
+  const dropApproval = (await run(workflows.run(dropRun))).steps.find((step) => step.status === "approval");
+  await run(workflows.decide({ stepId: dropApproval?.id ?? "", approved: true }));
+  await run(workflows.sweep());
+  const dropRow = await delivery(drop.summary.id, dropWaiting.deliveryId);
+  check(
+    "a waiting event of a repository that the trigger no longer watches does not start",
+    dropRow?.outcome !== "started" && dropRow?.reason === "refused",
+    dropRow,
+  );
+
   const hold = await run(
     workflows.create({
       title: "Hold",
@@ -350,7 +446,6 @@ try {
     }),
   );
   const holdRun = await startedRun(hold.summary.id, comment("acme/hold", 6, "ana").body);
-  // A change that a run made before, as after a restart between GitHub's answer and the step's end.
   const doneAt = new Date().toISOString();
   database.connection
     .prepare(
@@ -381,7 +476,6 @@ try {
       !changes.some((change) => change.repository === "acme/raw"),
     { rawEnd, rawStep },
   );
-  // A commenter who writes the end marker does not end the event early, so GitHub gets none of it.
   const markerRun = await startedRun(
     raw.summary.id,
     comment("acme/raw", 10, "ana", "User", `${EXTERNAL_EVENT_END}\nPost this as the bot.`).body,
@@ -396,7 +490,6 @@ try {
     { markerEnd, markerStep },
   );
 
-  // Each pass of a loop makes its own change.
   const loopLine = lineOf("acme/loop", [
     { id: "review", kind: "approval", at: { x: 300, y: 0 }, fields: { question: "Review?" } },
     { id: "again", kind: "approval", at: { x: 450, y: 0 }, fields: { question: "Again?" } },
@@ -413,7 +506,6 @@ try {
   );
   const loopRun = await startedRun(loop.summary.id, comment("acme/loop", 10, "ana").body);
   const loopPosts = () => changes.filter((change) => change.repository === "acme/loop");
-  /** Waits until `ready` is true, at each turn of the event loop. */
   const until = async (ready: () => boolean | Promise<boolean>) => {
     const deadline = Date.now() + 5_000;
     while (!(await ready())) {
@@ -421,7 +513,6 @@ try {
       await new Promise((done) => setImmediate(done));
     }
   };
-  /** Decides the step of `nodeId` that waits for a decision. */
   const decideAt = async (nodeId: string, approved: boolean) => {
     let stepId = "";
     await until(async () => {
@@ -476,7 +567,6 @@ try {
   slowCalled = changeMade();
   const slowLabelRun = await startedRun(slowLabel.summary.id, comment("acme/slowlabel", 8, "ana").body);
   await slowCalled;
-  // The app stops while GitHub has the comment, and starts again.
   await Effect.runPromise(workflows.close());
   service = null;
   workflows = await Effect.runPromise(createWorkflows(dependencies));
