@@ -8,18 +8,18 @@ export const PORTAL_TINTS = ["0", "4", "8", "12"] as const;
 
 export type PortalTint = (typeof PORTAL_TINTS)[number];
 
-export const DEFAULT_PORTAL_PRESET: PortalPreset = "night";
+const DEFAULT_PORTAL_PRESET: PortalPreset = "night";
 
-export const DEFAULT_PORTAL_TINT: PortalTint = "0";
+const DEFAULT_PORTAL_TINT: PortalTint = "0";
 
 const PRESET_KEY = "openbot.portalPreset";
 const TINT_KEY = "openbot.schemeTint";
 
-export function isPortalPreset(value: unknown): value is PortalPreset {
+function isPortalPreset(value: unknown): value is PortalPreset {
   return typeof value === "string" && PORTAL_PRESETS.some((preset) => preset === value);
 }
 
-export function isPortalTint(value: unknown): value is PortalTint {
+function isPortalTint(value: unknown): value is PortalTint {
   return typeof value === "string" && PORTAL_TINTS.some((tint) => tint === value);
 }
 
@@ -67,7 +67,7 @@ export function setPortalTint(tint: PortalTint): void {
   } catch {}
 }
 
-export function bootPortalLook(): void {
+function bootPortalLook(): void {
   const preset = readStored(PRESET_KEY, DEFAULT_PORTAL_PRESET, isPortalPreset);
   const tint = readStored(TINT_KEY, DEFAULT_PORTAL_TINT, isPortalTint);
   setPortalPresetSignal(preset);
