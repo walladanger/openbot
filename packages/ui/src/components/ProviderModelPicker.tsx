@@ -186,6 +186,7 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
   const providerButtons = new Map<RailKey, HTMLButtonElement>();
   let root: HTMLDivElement | undefined;
   let popover: HTMLElement | undefined;
+  let resizeOffset = 0;
 
   const visibleProviders = createMemo(() =>
     PROVIDERS.filter((provider) => provider === CUSTOM_RAIL || !providerTurnedOff(props.agentStatus, provider)),
@@ -997,6 +998,23 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
               }}
             </For>
           </Tabs.Root>
+          <Show when={!field()}>
+            <div
+              aria-hidden="true"
+              class="provider-model-bottom-edge"
+              onPointerDown={(event) => {
+                if (!popover || !event.isPrimary || event.button !== 0) return;
+                event.preventDefault();
+                resizeOffset = popover.getBoundingClientRect().bottom - event.clientY;
+                event.currentTarget.setPointerCapture(event.pointerId);
+              }}
+              onPointerMove={(event) => {
+                if (!popover || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                const height = event.clientY + resizeOffset - popover.getBoundingClientRect().top;
+                popover.style.height = `${Math.max(0, height)}px`;
+              }}
+            />
+          </Show>
         </Popover.Content>
       </Popover.Root>
     </div>
