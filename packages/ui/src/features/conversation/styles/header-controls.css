@@ -350,6 +350,25 @@
   min-height: inherit;
 }
 
+/* The trigger anchors the right edge. Put the native resize grip on the left. */
+.provider-model-resizable {
+  --picker-height-limit: min(calc(100dvh - 100px), var(--kb-popper-content-available-height, 100dvh));
+  width: 560px;
+  min-width: min(320px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  height: 900px;
+  min-height: min(300px, var(--picker-height-limit));
+  max-height: var(--picker-height-limit);
+  direction: rtl;
+  resize: both;
+}
+
+.provider-model-resizable .provider-model-layout {
+  direction: ltr;
+  height: 100%;
+  max-height: none;
+}
+
 .provider-model-rail {
   display: flex;
   width: 52px;
@@ -360,6 +379,11 @@
   border-right: 1px solid var(--openbot-border);
   background: var(--provider-model-rail-bg);
   padding: 9px 7px;
+}
+
+.provider-model-resizable .provider-model-rail {
+  overflow-y: auto;
+  padding-bottom: 18px;
 }
 
 .provider-model-rail-tabs {

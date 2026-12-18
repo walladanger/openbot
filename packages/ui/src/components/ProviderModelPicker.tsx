@@ -529,7 +529,7 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
 
         <Popover.Content
           ref={(element) => (popover = element)}
-          class="provider-model-popover"
+          class={["provider-model-popover", { "provider-model-resizable": !field() }]}
           aria-hidden={open() ? undefined : "true"}
           onKeyDown={(event) => {
             if (event.key !== "Escape") return;
