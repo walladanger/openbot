@@ -1,7 +1,3 @@
-// The custom agent of `custom-acp-agent-e2e.ts`. `FAKE_TITLE` names it in each answer, `FAKE_MODELS`
-// gives it two models, `FAKE_TOKEN` stands for a secret in its env, `FAKE_CRASH` makes it stop at
-// its first input with the secret on stderr, and `FAKE_SIGN_IN` makes it refuse `session/new` as an
-// agent that needs sign-in does.
 import { type LogValue, logEntry, serveFakeAcpAgent } from "../acp-agent";
 
 const title = process.env.FAKE_TITLE;
@@ -15,6 +11,34 @@ if (process.env.FAKE_CRASH) {
     process.exit(3);
   });
 }
+
+const EFFORT_MODELS: Readonly<Record<string, readonly string[]>> = {
+  plain: ["low", "medium"],
+  deep: ["low", "medium", "high"],
+  max: ["high", "max"],
+};
+const effortOptions = (model: string) => {
+  const efforts = EFFORT_MODELS[model] ?? [];
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: model,
+      options: Object.keys(EFFORT_MODELS).map((value) => ({ value, name: value })),
+    },
+    {
+      id: "thinking",
+      name: "Thinking",
+      category: "thought_level",
+      type: "select",
+      currentValue: efforts[0],
+      options: efforts.map((value) => ({ value, name: value })),
+    },
+  ];
+};
+const sessionModels = new Map<string, string>();
 
 let sessions = 0;
 serveFakeAcpAgent(
@@ -34,12 +58,23 @@ serveFakeAcpAgent(
               availableModels: [
                 { modelId: "fast", name: "Fast" },
                 { modelId: "deep", name: "Deep" },
+                { modelId: '["deep","v2"]', name: "Deep v2" },
               ],
               currentModelId: "fast",
             },
           }
         : {};
-      peer.reply(request, { sessionId: `s-${sessions}`, ...models });
+      const response = {
+        sessionId: `s-${sessions}`,
+        ...models,
+        ...(process.env.FAKE_EFFORTS ? { configOptions: effortOptions("plain") } : {}),
+      };
+      setTimeout(() => peer.reply(request, response), Number(process.env.FAKE_SESSION_DELAY_MS ?? 0));
+    },
+    "session/set_config_option": (request, peer) => {
+      const { sessionId = "", configId, value = "" } = request.params;
+      if (configId === "model") sessionModels.set(sessionId, value);
+      peer.reply(request, { configOptions: effortOptions(sessionModels.get(sessionId) ?? "plain") });
     },
     "session/prompt": (request, peer) => {
       const text = (request.params.prompt ?? [])
@@ -52,6 +87,13 @@ serveFakeAcpAgent(
   },
   {
     onRequest: (request) =>
-      log({ event: "request", method: request.method, sessionId: request.params.sessionId ?? null }),
+      log({
+        event: "request",
+        method: request.method,
+        sessionId: request.params.sessionId ?? null,
+        modelId: request.params.modelId ?? null,
+        configId: request.params.configId ?? null,
+        value: request.params.value ?? null,
+      }),
   },
 );

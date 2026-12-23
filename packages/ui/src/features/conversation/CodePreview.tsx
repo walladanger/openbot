@@ -1,14 +1,21 @@
-import { type ChatPreviewKind, chatHtmlPreviewDocument } from "@openbot/contracts/chat-preview";
+import { chatChartFenceType, chatChartHeading, parseChatChart } from "@openbot/contracts/chat-chart";
+import {
+  CHAT_HTML_PREVIEW_TEXT_PROPERTIES,
+  chatHtmlPreviewDocument,
+  mermaidMayLoadRemoteContent,
+} from "@openbot/contracts/chat-preview";
+import { CHAT_VISUAL_MAX_HEIGHT } from "@openbot/contracts/chat-visual";
 import { Button, Dialog, Maximize2, SlidingTabs } from "@openbot/ui";
 import { prefersReducedMotion } from "@openbot/ui/utils";
-import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { Dynamic, type JSX } from "@solidjs/web";
+import { createEffect, createMemo, createSignal, Errored, Match, onSettled, Show, Switch } from "solid-js";
+import { ScrollEdges } from "../../components/ScrollEdges";
 import { documentColorScheme } from "../../document-color-scheme";
 import { useText } from "../../text";
-import { CodeBlock } from "./CodeBlock";
+import { CodeBlock, type MessageCodeBlock } from "./CodeBlock";
 import { CloseIcon } from "./ConversationIcons";
+import { type CodePreviewKind, useChatChartView } from "./chat-chart-view";
 import { createSmoothHeightResize } from "./createSmoothHeightResize";
-import type { MessageCodeBlock } from "./DataTable";
 import { DiagramCanvas } from "./DiagramCanvas";
 import { BACKDROP_IN, BACKDROP_OUT, IMAGE_FADE_IN, ZOOM_IN, ZOOM_OUT, ZOOM_OUT_DURATION } from "./lightbox-motion";
 import { type MermaidDiagram, mermaidDiagram } from "./mermaid-diagram";
@@ -17,19 +24,27 @@ import { safeBrowserUrl } from "./RichMessageText";
 type DiagramState = { status: "drawing" } | MermaidDiagram;
 type PreviewView = "preview" | "code";
 
-/**
- * A fenced ```html or ```mermaid block: the rendered page or diagram in the code block's frame,
- * with a switch to its code and a larger view. While the block streams, it shows the code, because
- * half a page or diagram is not worth drawing. A diagram that Mermaid cannot draw stays code, with
- * the reason above it.
- */
 export function CodePreview(props: {
   block: MessageCodeBlock;
-  kind: ChatPreviewKind;
+  document?: boolean | undefined;
+  kind: CodePreviewKind;
   streaming?: boolean;
   onOpenLink: (url: string) => void;
+  remoteContent?: boolean | undefined;
 }) {
   const { t } = useText();
+  const chartView = useChatChartView();
+  const chart = createMemo(() =>
+    props.kind === "chart" && !props.streaming ? parseChatChart(props.block.code, props.block.language) : null,
+  );
+  const chartUndrawn = () => props.kind === "chart" && !props.streaming && chart() === null;
+  const chartFailed = () => chartUndrawn() && chatChartFenceType(props.block.language) === undefined;
+  const [remoteAllowed, setRemoteAllowed] = createSignal(false);
+  const remoteBlocked = () =>
+    props.kind === "mermaid" &&
+    props.remoteContent !== true &&
+    !remoteAllowed() &&
+    mermaidMayLoadRemoteContent(props.block.code);
   const [view, setView] = createSignal<PreviewView>("preview");
   const [expanded, setExpanded] = createSignal(false);
   const [diagram, setDiagram] = createSignal<DiagramState>({ status: "drawing" });
@@ -43,7 +58,7 @@ export function CodePreview(props: {
   createEffect(
     () => {
       diagramAttempt();
-      return props.kind === "mermaid" && !props.streaming
+      return props.kind === "mermaid" && !props.streaming && !remoteBlocked()
         ? { source: props.block.code, scheme: documentColorScheme() }
         : null;
     },
@@ -59,7 +74,6 @@ export function CodePreview(props: {
   onSettled(() => () => {
     diagramRun += 1;
   });
-  // The block eases to the height of the view that the switch selects.
   createSmoothHeightResize({ container: () => resize, content: () => views });
 
   const diagramFailure = () => {
@@ -74,12 +88,45 @@ export function CodePreview(props: {
     const failure = diagramFailure();
     return failure?.status === "invalid" ? failure.message : "";
   };
-  const previewable = () => !props.streaming && !diagramFailure();
-  const title = () => (props.kind === "html" ? t("chat.preview.htmlTitle") : t("chat.preview.mermaidTitle"));
+  const previewable = () => !props.streaming && !diagramFailure() && !chartUndrawn();
+  const chartHeading = createMemo(() => {
+    const spec = chart();
+    return spec ? chatChartHeading(spec, t("chat.preview.chartTitle")) : "";
+  });
+  const title = () => {
+    if (props.kind === "html") return t("chat.preview.htmlTitle");
+    if (props.kind === "chart") return chartHeading() || t("chat.preview.chartTitle");
+    return t("chat.preview.mermaidTitle");
+  };
   const content = (fill: boolean) => (
     <Switch>
+      <Match when={props.kind === "chart" && chartView}>
+        {(view) => (
+          <Show when={chart()}>
+            {(spec) => (
+              <Errored
+                fallback={
+                  <p class="message-preview-status" role="status">
+                    {t("chat.preview.chartInvalid")}
+                  </p>
+                }
+              >
+                <Dynamic component={view()} spec={spec()} title={title()} />
+              </Errored>
+            )}
+          </Show>
+        )}
+      </Match>
       <Match when={props.kind === "html"}>
         <HtmlPreviewFrame html={props.block.code} title={title()} fill={fill} onOpenLink={props.onOpenLink} />
+      </Match>
+      <Match when={remoteBlocked()}>
+        <div class="message-preview-remote">
+          <p class="message-preview-status">{t("chat.remoteContent.diagramNotDrawn")}</p>
+          <Button variant="outline" size="sm" type="button" onClick={() => setRemoteAllowed(true)}>
+            {t("chat.remoteContent.loadDiagram")}
+          </Button>
+        </div>
       </Match>
       <Match when={diagram().status === "drawing"}>
         <p class="message-preview-status" role="status">
@@ -101,9 +148,29 @@ export function CodePreview(props: {
     <div class="message-preview-resize" ref={(element) => (resize = element)}>
       <SlidingTabs.ContentSlot class="message-preview-views" ref={(element) => (views = element)}>
         <SlidingTabs.Content value="preview" class="message-preview-view">
-          <div class="message-preview-body" data-preview-kind={props.kind}>
-            {content(false)}
-          </div>
+          <Switch
+            fallback={
+              <div class="message-preview-body" data-preview-kind={props.kind}>
+                {content(false)}
+              </div>
+            }
+          >
+            <Match when={props.kind === "mermaid"}>
+              <ScrollEdges
+                axis="y"
+                label={title()}
+                class="message-preview-scroll"
+                viewClass="message-preview-body message-preview-diagram-view"
+              >
+                {content(false)}
+              </ScrollEdges>
+            </Match>
+            <Match when={props.kind === "html"}>
+              <ScrollEdges axis="y" label={title()} class="message-preview-scroll" viewClass="message-preview-body">
+                {content(false)}
+              </ScrollEdges>
+            </Match>
+          </Switch>
         </SlidingTabs.Content>
         <SlidingTabs.Content value="code" class="message-preview-view">
           {code}
@@ -119,9 +186,13 @@ export function CodePreview(props: {
           when={diagramFailure()?.status === "unavailable"}
           fallback={
             <>
-              <span>{t("chat.preview.diagramInvalid")}</span>
+              <span>{props.kind === "chart" ? t("chat.preview.chartInvalid") : t("chat.preview.diagramInvalid")}</span>
               <Show when={invalidDiagramMessage()}>
-                {(message) => <pre class="message-preview-failure-detail">{message()}</pre>}
+                {(message) => (
+                  <pre class="message-preview-failure-detail" dir="ltr">
+                    {message()}
+                  </pre>
+                )}
               </Show>
             </>
           }
@@ -140,12 +211,16 @@ export function CodePreview(props: {
     <SlidingTabs.Root
       ref={card}
       class="message-preview"
+      data-preview-kind={props.kind}
       value={view()}
       onChange={(value: string) => setView(value === "code" ? "code" : "preview")}
     >
       <CodeBlock
         block={props.block}
+        document={props.document}
         streaming={props.streaming}
+        canWrap={!previewable() || view() === "code"}
+        previewTitle={view() === "preview" ? chartHeading() : undefined}
         actions={
           <Show when={previewable()}>
             <SlidingTabs.List class="message-preview-switch" aria-label={t("chat.preview.switchLabel")}>
@@ -170,7 +245,7 @@ export function CodePreview(props: {
             </Button>
           </Show>
         }
-        body={previewable() ? previewViews : diagramFailure() ? failedDiagram : undefined}
+        body={previewable() ? previewViews : diagramFailure() || chartFailed() ? failedDiagram : undefined}
       />
       <Show when={expanded() && previewable()}>
         <PreviewDialog
@@ -196,14 +271,9 @@ function diagramUrl(state: DiagramState): string | undefined {
 const CONTENT_FADE_IN: KeyframeAnimationOptions = { ...IMAGE_FADE_IN, delay: 90, fill: "backwards" };
 const CONTENT_FADE_OUT: KeyframeAnimationOptions = { duration: 120, easing: "linear", fill: "forwards" };
 
-/**
- * The larger view. It grows out of the block that opened it and goes back into it when it
- * closes, as the image viewer does with a thumbnail. With reduced motion, or when the block has
- * left the list, it only fades.
- */
 function PreviewDialog(props: {
   title: string;
-  kind: ChatPreviewKind;
+  kind: CodePreviewKind;
   origin: () => HTMLElement | undefined;
   onClosed: () => void;
   children: JSX.Element;
@@ -214,8 +284,13 @@ function PreviewDialog(props: {
   let body: HTMLDivElement | undefined;
   let frame: number | undefined;
   let closing = false;
+  const animations: Animation[] = [];
 
-  /** The transform that puts the dialog on the block, or undefined when it only fades. */
+  const cancelAnimations = () => {
+    for (const animation of animations) animation.cancel();
+    animations.length = 0;
+  };
+
   const originTransform = (): string | undefined => {
     const origin = props.origin();
     if (!surface || !origin?.isConnected || prefersReducedMotion()) return undefined;
@@ -229,53 +304,66 @@ function PreviewDialog(props: {
 
   const open = () => {
     frame = undefined;
-    // The portal can attach after this component settles; the dialog stays hidden until then.
+    if (closing) return;
     if (!surface?.isConnected || !backdrop) {
       frame = requestAnimationFrame(open);
       return;
     }
     const from = originTransform();
     surface.dataset.shown = "";
-    backdrop.animate([{ opacity: 0 }, { opacity: 1 }], BACKDROP_IN);
+    animations.push(backdrop.animate([{ opacity: 0 }, { opacity: 1 }], BACKDROP_IN));
     if (from) {
-      surface.animate([{ transform: from }, { transform: "none" }], ZOOM_IN);
-      body?.animate([{ opacity: 0 }, { opacity: 1 }], CONTENT_FADE_IN);
+      animations.push(surface.animate([{ transform: from }, { transform: "none" }], ZOOM_IN));
+      if (body) animations.push(body.animate([{ opacity: 0 }, { opacity: 1 }], CONTENT_FADE_IN));
     } else {
-      surface.animate([{ opacity: 0 }, { opacity: 1 }], IMAGE_FADE_IN);
+      animations.push(surface.animate([{ opacity: 0 }, { opacity: 1 }], IMAGE_FADE_IN));
     }
   };
 
   const close = () => {
     if (closing) return;
     closing = true;
-    if (!surface || !backdrop) {
+    if (!surface?.isConnected || !backdrop || animations.length === 0) {
       props.onClosed();
       return;
     }
+    const { transform, opacity } = getComputedStyle(surface);
+    const backdropOpacity = getComputedStyle(backdrop).opacity;
+    const bodyOpacity = body && getComputedStyle(body).opacity;
+    cancelAnimations();
     const to = originTransform();
-    const animations = [backdrop.animate([{ opacity: 1 }, { opacity: 0 }], BACKDROP_OUT)];
+    animations.push(backdrop.animate([{ opacity: backdropOpacity }, { opacity: 0 }], BACKDROP_OUT));
     if (to) {
       animations.push(
-        surface.animate([{ transform: "none" }, { transform: to }], ZOOM_OUT),
-        // The dialog fades at the end, so the block under it takes its place.
-        surface.animate([{ opacity: 1 }, { opacity: 1, offset: 0.6 }, { opacity: 0 }], {
+        surface.animate([{ transform }, { transform: to }], ZOOM_OUT),
+        surface.animate([{ opacity }, { opacity, offset: 0.6 }, { opacity: 0 }], {
           duration: ZOOM_OUT_DURATION,
           fill: "forwards",
         }),
       );
-      if (body) animations.push(body.animate([{ opacity: 1 }, { opacity: 0 }], CONTENT_FADE_OUT));
     } else {
-      animations.push(surface.animate([{ opacity: 1 }, { opacity: 0 }], CONTENT_FADE_OUT));
+      animations.push(
+        surface.animate(
+          [
+            { transform, opacity },
+            { transform, opacity: 0 },
+          ],
+          CONTENT_FADE_OUT,
+        ),
+      );
     }
-    void Promise.all(animations.map((animation) => animation.finished))
-      .catch(() => undefined)
-      .then(props.onClosed);
+    if (body && bodyOpacity)
+      animations.push(body.animate([{ opacity: bodyOpacity }, { opacity: 0 }], CONTENT_FADE_OUT));
+    void Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
+      if (surface?.isConnected) props.onClosed();
+    });
   };
 
   onSettled(() => {
     open();
     return () => {
       if (frame !== undefined) cancelAnimationFrame(frame);
+      cancelAnimations();
     };
   });
 
@@ -308,17 +396,38 @@ function PreviewDialog(props: {
   );
 }
 
-/**
- * Agent HTML in a sandboxed frame. Without `allow-scripts` nothing in the page runs, and the page
- * policy blocks every request, so the page can only draw itself. `allow-same-origin` is safe
- * without scripts, and it lets the app read the page height and open its links in the browser.
- */
 function HtmlPreviewFrame(props: { html: string; title: string; fill: boolean; onOpenLink: (url: string) => void }) {
   const [height, setHeight] = createSignal<number>();
+  const [viewportSized, setViewportSized] = createSignal(false);
   let frame: HTMLIFrameElement | undefined;
+  let pageBeforeFrameGrew: number | undefined;
+  let observedPage: HTMLElement | undefined;
+  let resize: ResizeObserver | undefined;
   const measure = () => {
     const root = frame?.contentDocument?.documentElement;
-    if (root) setHeight(Math.ceil(root.getBoundingClientRect().height));
+    const view = frame?.contentWindow;
+    if (!root || !view) return;
+    const scrollbar = Math.max(0, view.innerHeight - root.clientHeight);
+    const page = root.getBoundingClientRect().height;
+    if (pageBeforeFrameGrew !== undefined && page > pageBeforeFrameGrew + 0.5) setViewportSized(true);
+    const next = Math.min(Math.ceil(page + scrollbar), CHAT_VISUAL_MAX_HEIGHT);
+    const current = height();
+    pageBeforeFrameGrew = next > (current ?? view.innerHeight) ? page : undefined;
+    if (current !== undefined && next < current && current - next <= 1) return;
+    setHeight(next);
+  };
+  const applyChatText = () => {
+    const root = frame?.contentDocument?.documentElement;
+    if (!frame || !root) return;
+    const text = getComputedStyle(frame);
+    const lineHeight = Number.parseFloat(text.lineHeight) / Number.parseFloat(text.fontSize);
+    root.style.setProperty(CHAT_HTML_PREVIEW_TEXT_PROPERTIES.fontFamily, text.fontFamily);
+    root.style.setProperty(CHAT_HTML_PREVIEW_TEXT_PROPERTIES.fontSize, text.fontSize);
+    root.style.setProperty(
+      CHAT_HTML_PREVIEW_TEXT_PROPERTIES.lineHeight,
+      Number.isFinite(lineHeight) ? String(lineHeight) : "normal",
+    );
+    measure();
   };
   const openLink = (event: MouseEvent) => {
     const page = frame?.contentDocument;
@@ -335,11 +444,28 @@ function HtmlPreviewFrame(props: { html: string; title: string; fill: boolean; o
     const url = safeBrowserUrl(href);
     if (url) props.onOpenLink(url);
   };
+  const observePage = () => {
+    const root = frame?.contentDocument?.documentElement;
+    if (!resize || !root || root === observedPage) return;
+    if (observedPage) resize.unobserve(observedPage);
+    observedPage = root;
+    resize.observe(root);
+  };
   onSettled(() => {
-    // The page reflows when the message gets narrower or wider.
-    const observer = new ResizeObserver(measure);
-    if (frame) observer.observe(frame);
-    return () => observer.disconnect();
+    const pageResize = new ResizeObserver(measure);
+    const textStyle = new MutationObserver(applyChatText);
+    resize = pageResize;
+    if (frame) {
+      pageResize.observe(frame);
+      textStyle.observe(frame.ownerDocument.documentElement, { attributes: true });
+    }
+    observePage();
+    return () => {
+      resize = undefined;
+      observedPage = undefined;
+      pageResize.disconnect();
+      textStyle.disconnect();
+    };
   });
   return (
     <iframe
@@ -348,10 +474,14 @@ function HtmlPreviewFrame(props: { html: string; title: string; fill: boolean; o
       title={props.title}
       sandbox="allow-same-origin"
       referrerpolicy="no-referrer"
-      srcdoc={chatHtmlPreviewDocument(props.html)}
+      srcdoc={chatHtmlPreviewDocument(props.html, { chatText: true })}
       style={props.fill || height() === undefined ? undefined : `--message-preview-height: ${height()}px`}
+      data-viewport-sized={!props.fill && viewportSized() ? "" : undefined}
       onLoad={() => {
-        measure();
+        pageBeforeFrameGrew = undefined;
+        setViewportSized(false);
+        observePage();
+        applyChatText();
         frame?.contentDocument?.addEventListener("click", openLink);
       }}
     />

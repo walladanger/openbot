@@ -13,6 +13,7 @@ import {
   isOneOf,
   isString,
 } from "@openbot/contracts/runtime-values";
+import { piOpenBotToolName } from "./pi-mcp-names";
 
 export type RequestId = string | number;
 
@@ -65,22 +66,29 @@ export interface AppServerRequest {
   method: string;
   id: RequestId;
   params: unknown;
-  /**
-   * In process only, never on the wire. Aborts when the provider stops waiting for the answer, such
-   * as an MCP client whose tool call timed out. An answer after that reaches nobody.
-   */
   signal?: AbortSignal;
+  detachAfterMs?: number;
+  subagent?: true;
+  answerBeforeMs?: number;
 }
 
-/** The account type of Claude's own sign-in when it runs on the saved key, with no claude.ai account. */
+export const PROVIDER_STOPPED_WAITING = "provider-stopped-waiting";
+
 export const CLAUDE_API_KEY_ACCOUNT_TYPE = "claude-api-key";
 
-/**
- * Whether Codex can run on a login of this type: a ChatGPT plan, or an OpenAI API key that Codex
- * keeps in its own home (`codex login --with-api-key`). Turns on a key use API credits.
- */
+export const CLAUDE_CLI_API_KEY_ACCOUNT_TYPE = "claude-cli-api-key";
+
+export const CREDENTIAL_REFUSAL_KINDS = ["sign-in", "saved-key", "variable"] as const;
+
+export interface CredentialRefusal {
+  readonly kind: (typeof CREDENTIAL_REFUSAL_KINDS)[number];
+  readonly reason: string;
+}
+
+export const CODEX_MODEL_PROVIDER_ACCOUNT_TYPE = "codex-model-provider";
+
 export function isCodexLoginType(type: string | undefined): boolean {
-  return type === "chatgpt" || type === "apiKey";
+  return type === "chatgpt" || type === "apiKey" || type === CODEX_MODEL_PROVIDER_ACCOUNT_TYPE;
 }
 
 export interface AccountReadResult {
@@ -88,6 +96,7 @@ export interface AccountReadResult {
     type: string;
     email?: string | null | undefined;
     planType?: string | null | undefined;
+    organization?: string | null | undefined;
   };
   requiresOpenaiAuth: boolean;
 }
@@ -98,13 +107,6 @@ export interface AccountLoginStartResult {
   authUrl: string;
 }
 
-/**
- * The device-code form of the same login.
- *
- * The user types the code on a phone or another browser, so the reply carries a code and the page
- * to type it on instead of a URL this computer is expected to open. The code authorises nothing on
- * its own and is meant to be read out; the token it is later traded for never appears here.
- */
 export interface AccountDeviceCodeLoginStartResult {
   type: "chatgptDeviceCode";
   loginId: string;
@@ -124,15 +126,27 @@ export interface AccountRateLimitWindowResult {
   resetsAt?: number | null | undefined;
 }
 
+export function bindingWindow<T extends { usedPercent: number; resetsAt?: number | null | undefined }>(
+  weekly: T,
+  monthly: T,
+): T {
+  if (weekly.usedPercent >= 100 && monthly.usedPercent >= 100) {
+    return (monthly.resetsAt ?? Number.POSITIVE_INFINITY) >= (weekly.resetsAt ?? Number.POSITIVE_INFINITY)
+      ? monthly
+      : weekly;
+  }
+  return monthly.usedPercent > weekly.usedPercent ? monthly : weekly;
+}
+
 export interface AccountRateLimitResult {
   limitId?: string | null | undefined;
   limitName?: string | null | undefined;
   normalModelSlug?: string | null | undefined;
   primary?: AccountRateLimitWindowResult | null | undefined;
   secondary?: AccountRateLimitWindowResult | null | undefined;
+  credits?: { available: boolean } | null | undefined;
 }
 
-/** One named quota of the plan and the model names it covers. Antigravity only. */
 export interface AccountRateLimitGroupResult {
   name: string;
   models: string[];
@@ -142,15 +156,13 @@ export interface AccountRateLimitGroupResult {
 
 export interface AccountRateLimitsReadResult {
   rateLimits?: AccountRateLimitResult | null | undefined;
-  /** Antigravity only: every quota group of the plan. `rateLimits` is one of them. */
   groups?: AccountRateLimitGroupResult[] | undefined;
-  /** OpenCode only: the weekly or monthly window that `rateLimits.secondary` does not hold. */
   tertiary?: AccountRateLimitWindowResult | undefined;
-  /** Cursor only: the provider whose plan quota this reading also counts, such as Grok on a merged plan. */
   sharedQuotaWith?: AgentProviderId | undefined;
   rateLimitsByLimitId?: Record<string, AccountRateLimitResult | undefined> | null | undefined;
-  /** Codex only: the usage reset credits of the account. Null when Codex could not count them. */
   rateLimitResetCredits?: { availableCount: number } | null | undefined;
+  signedInEmail?: string | undefined;
+  modelWindowUnknown?: true | undefined;
 }
 
 export interface ThreadItem {
@@ -190,6 +202,8 @@ export type ResponseDecoder<T> = (value: unknown) => T;
 
 export interface ModelListResponse {
   nextCursor?: string;
+  steersTurns?: boolean;
+  hearsAudio?: boolean;
   data: Array<{
     model?: string;
     displayName?: string;
@@ -197,23 +211,31 @@ export interface ModelListResponse {
     supportedReasoningEfforts?: Array<{ reasoningEffort?: string }>;
     reasoningEffortConfigurable?: boolean;
     hidden?: boolean;
-    /** Codex: the service tiers of the model, such as `{ id: "priority", name: "Fast" }`. */
+    upgrade?: string;
     serviceTiers?: Array<{ id: string; name?: string }>;
-    /** Codex: the older, deprecated form of `serviceTiers`, such as `["fast"]`. */
     additionalSpeedTiers?: string[];
+    steersTurns?: boolean;
+    hearsAudio?: boolean;
   }>;
 }
 
 export function decodeModelListResponse(value: unknown): ModelListResponse {
   const data = getArray(value, "data");
   const nextCursor = getString(value, "nextCursor");
+  const steersTurns = isRecord(value) && value.steersTurns === true;
+  const hearsAudio = isRecord(value) && value.hearsAudio === true;
   return {
     ...(nextCursor ? { nextCursor } : {}),
+    ...(steersTurns ? { steersTurns } : {}),
+    ...(hearsAudio ? { hearsAudio } : {}),
     data: data.filter(isRecord).map((item) => ({
       ...(isString(item.model) ? { model: item.model } : {}),
       ...(isString(item.displayName) ? { displayName: item.displayName } : {}),
       ...(isString(item.defaultReasoningEffort) ? { defaultReasoningEffort: item.defaultReasoningEffort } : {}),
       ...(isBoolean(item.hidden) ? { hidden: item.hidden } : {}),
+      ...(isString(item.upgrade) ? { upgrade: item.upgrade } : {}),
+      ...(item.steersTurns === true ? { steersTurns: true } : {}),
+      ...(item.hearsAudio === true ? { hearsAudio: true } : {}),
       ...(isBoolean(item.reasoningEffortConfigurable)
         ? { reasoningEffortConfigurable: item.reasoningEffortConfigurable }
         : {}),
@@ -259,14 +281,22 @@ export function decodeAccountReadResult(value: unknown): AccountReadResult {
   const accountRecord = decodeRecord(account, "account");
   const email = optionalString(accountRecord, "email");
   const planType = optionalString(accountRecord, "planType");
+  const organization = optionalString(accountRecord, "organization") ?? optionalString(accountRecord, "workspaceName");
   return {
     account: {
       type: requiredString(accountRecord, "type"),
       ...(email === undefined ? {} : { email }),
       ...(planType === undefined ? {} : { planType }),
+      ...(organization === undefined ? {} : { organization }),
     },
     requiresOpenaiAuth: requiresOpenaiAuth === undefined ? false : recordBoolean(record, "requiresOpenaiAuth"),
   };
+}
+
+export function decodeCodexAccountReadResult(value: unknown): AccountReadResult {
+  const result = decodeAccountReadResult(value);
+  if (result.account || decodeRecord(value, "account response").requiresOpenaiAuth !== false) return result;
+  return { account: { type: CODEX_MODEL_PROVIDER_ACCOUNT_TYPE, email: null }, requiresOpenaiAuth: false };
 }
 
 export function decodeAccountLoginStartResult(value: unknown): AccountLoginStartResult {
@@ -281,8 +311,6 @@ export function decodeAccountLoginStartResult(value: unknown): AccountLoginStart
 export function decodeAccountDeviceCodeLoginStartResult(value: unknown): AccountDeviceCodeLoginStartResult {
   const record = decodeRecord(value, "account device login response");
   if (requiredString(record, "type") !== "chatgptDeviceCode") throw new Error("Unexpected Codex login type.");
-  // Held to the same rule as the browser login's URL: this is the address OpenBot shows the user
-  // and offers to open, so a downgrade to plain HTTP is refused before it reaches the screen.
   const url = new URL(requiredString(record, "verificationUrl"));
   if (url.protocol !== "https:") throw new Error("Codex returned an unsafe login URL.");
   return {
@@ -311,6 +339,7 @@ export function decodeAccountRateLimitsReadResult(value: unknown): AccountRateLi
   const rateLimitsByLimitId = decodeRateLimitsById(record.rateLimitsByLimitId);
   const rateLimitResetCredits = decodeRateLimitResetCredits(record.rateLimitResetCredits);
   const groups = decodeRateLimitGroups(record.groups);
+  const signedInEmail = optionalString(record, "signedInEmail");
   const { sharedQuotaWith } = record;
   if (sharedQuotaWith !== undefined && !isAgentProvider(sharedQuotaWith))
     throw new Error("Invalid rate limit shared quota provider.");
@@ -321,6 +350,8 @@ export function decodeAccountRateLimitsReadResult(value: unknown): AccountRateLi
     ...(groups === undefined ? {} : { groups }),
     ...(sharedQuotaWith === undefined ? {} : { sharedQuotaWith }),
     ...(rateLimitResetCredits === undefined ? {} : { rateLimitResetCredits }),
+    ...(signedInEmail ? { signedInEmail } : {}),
+    ...(record.modelWindowUnknown === true ? { modelWindowUnknown: true } : {}),
   };
 }
 
@@ -330,7 +361,6 @@ export function decodeRateLimitResetCreditConsumeResult(value: unknown): Provide
   return outcome;
 }
 
-/** A sparse `account/rateLimits/updated` push: only the windows it holds changed. */
 export function decodeAccountRateLimitsUpdated(value: unknown): AccountRateLimitResult {
   const rateLimit = decodeRateLimit(decodeRecord(value, "rate limits update").rateLimits);
   if (!rateLimit) throw new Error("Invalid rate limits update.");
@@ -340,6 +370,12 @@ export function decodeAccountRateLimitsUpdated(value: unknown): AccountRateLimit
 export function decodeThreadResponse(value: unknown): ThreadResponse {
   const record = decodeRecord(value, "thread response");
   return { thread: decodeThreadRecord(record.thread) };
+}
+
+export function decodeRequestedTurnId(params: unknown): string | null {
+  if (!isRecord(params)) return null;
+  if (isString(params.clientTurnId)) return params.clientTurnId;
+  return isString(params.clientUserMessageId) ? params.clientUserMessageId : null;
 }
 
 export function decodeTurnResponse(value: unknown): TurnResponse {
@@ -397,7 +433,6 @@ export function decodeThreadItem(value: unknown): ThreadItem {
   return item;
 }
 
-/** Prefer the readable summary when a provider also includes raw reasoning content. */
 export function reasoningText(item: unknown): string {
   const summary = getArray(item, "summary").filter(isString);
   const content = getArray(item, "content").filter(isString);
@@ -424,13 +459,23 @@ function decodeRateLimit(value: unknown): AccountRateLimitResult | null | undefi
   const normalModelSlug = optionalString(record, "normalModelSlug");
   const primary = decodeRateLimitWindow(record.primary);
   const secondary = decodeRateLimitWindow(record.secondary);
+  const credits = decodeRateLimitCredits(record.credits);
   return {
     ...(limitId === undefined ? {} : { limitId }),
     ...(limitName === undefined ? {} : { limitName }),
     ...(normalModelSlug === undefined ? {} : { normalModelSlug }),
     ...(primary === undefined ? {} : { primary }),
     ...(secondary === undefined ? {} : { secondary }),
+    ...(credits === undefined ? {} : { credits }),
   };
+}
+
+function decodeRateLimitCredits(value: unknown): AccountRateLimitResult["credits"] {
+  if (value === undefined) return value;
+  if (isDynamicRecord(value) && typeof value.available === "boolean") return { available: value.available };
+  if (!isDynamicRecord(value) || typeof value.hasCredits !== "boolean" || typeof value.unlimited !== "boolean")
+    return null;
+  return { available: value.hasCredits || value.unlimited };
 }
 
 function decodeRateLimitGroups(value: unknown): AccountRateLimitGroupResult[] | undefined {
@@ -463,10 +508,6 @@ function decodeRateLimitWindow(value: unknown): AccountRateLimitWindowResult | n
   };
 }
 
-/**
- * Only the count: the credit rows are display text that OpenBot does not show. A count it cannot
- * read is unknown, so the usage reading that carries it still decodes.
- */
 function decodeRateLimitResetCredits(value: unknown): AccountRateLimitsReadResult["rateLimitResetCredits"] {
   if (value === undefined) return value;
   const availableCount = isDynamicRecord(value) ? value.availableCount : undefined;
@@ -526,11 +567,19 @@ export function getRecord(record: unknown, key: string): DynamicRecord | null {
   return isRecord(record) && isRecord(record[key]) ? record[key] : null;
 }
 
-/** The qualified name that a `tool_call` bridge item asks for. The model writes it, so check it before use. */
 export function bridgedToolName(item: ThreadItem): string | null {
   const tool = getString(item, "tool") ?? getString(item, "name");
-  if (tool !== "tool_call" && tool !== "mcp__openbot__tool_call") return null;
-  return getString(getRecord(item, "arguments"), "name");
+  if (tool !== "tool_call" && tool !== "mcp__openbot__tool_call" && piOpenBotToolName(tool) !== "tool_call")
+    return null;
+  const args = getRecord(item, "arguments");
+  const name = getString(args, "name") ?? getString(args, "tool");
+  return name === null ? null : qualifiedToolName(name);
+}
+
+export function qualifiedToolName(name: string): string {
+  const trimmed = name.trim();
+  const mcp = /^(?:mcp__)?([A-Za-z0-9_-]+?)__([A-Za-z0-9_-]+)$/.exec(trimmed);
+  return mcp ? `${mcp[1]}.${mcp[2]}` : trimmed;
 }
 
 export function getArray(record: unknown, key: string): unknown[] {

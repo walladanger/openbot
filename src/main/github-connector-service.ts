@@ -1,17 +1,16 @@
-// The built-in GitHub connection of this computer: one sign-in to the GitHub App, shared by every
-// agent as the GitHub MCP server and as the credential that `gh` and `git` read.
-
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   GITHUB_CONNECTOR_MCP_SERVER_ID,
   GITHUB_CONNECTOR_MCP_SERVER_NAME,
   GITHUB_CONNECTOR_MCP_SERVER_URL,
+  type GitHubConnectorAccount,
   type GitHubConnectorRepositories,
   type GitHubConnectorRepository,
   type GitHubConnectorState,
   type GitHubConnectorStatus,
+  MAX_GITHUB_CONNECTOR_ACCOUNTS,
   type McpServerConfig,
   type WorkflowGitHubCatalog,
 } from "@openbot/contracts/ipc";
@@ -21,6 +20,8 @@ import { createOpenBotLogger, redactText, registerSecretValue, toLogValue } from
 import { Deferred, Effect, Exit, type Layer, Result, Scope, Semaphore } from "effect";
 import { z } from "zod";
 import { writeFileAtomically } from "../backend/atomic-json-file";
+import { isMissingFileError } from "../backend/file-errors";
+import type { AgentGitConfigForm } from "../backend/provider-drivers";
 import { GitHubBotTokens } from "./github-bot-tokens";
 import type { GitHubAppConfig } from "./github-connector-config";
 import type { GitHubConnectorRecord, GitHubConnectorStore } from "./github-connector-store";
@@ -30,6 +31,7 @@ import {
   GitHubDeviceFlowError,
   type GitHubFetch,
   type GitHubTokenSet,
+  githubUnreachable,
   pollGitHubDeviceToken,
   refreshGitHubToken,
   requestGitHubDeviceCode,
@@ -39,32 +41,22 @@ import { GitHubMcpProxy } from "./github-mcp-proxy";
 
 const logger = createOpenBotLogger("github-connector");
 
-/** A token with less time left than this is refreshed before it is handed out. */
 const REFRESH_MARGIN_MS = 10 * 60_000;
-/**
- * How often the token's time left is read against the wall clock. A timer set for the expiry would
- * fire late after the computer sleeps, and a refresh that failed on the network is tried again at
- * the next check.
- */
 const REFRESH_CHECK_MS = 60_000;
 const GIT_CREDENTIAL_KEY = "credential.https://github.com.helper";
-/** Git then sends the repository path to the helper, which picks the bot token of that repository. */
 const GIT_USE_HTTP_PATH_KEY = "credential.https://github.com.useHttpPath";
-/** The fields of `GET /user` that the status shows. */
 const githubUserSchema = z.object({
   login: z.string().min(1),
   id: z.number(),
   avatar_url: z.string().nullish(),
 });
-/** GitHub's largest page. */
 const GITHUB_PAGE_SIZE = 100;
-/** The list stops here. The status still counts every repository. */
 const MAX_LISTED_REPOSITORIES = 500;
+const PUBLIC_REPOSITORIES_CACHE_MS = 60_000;
 const githubInstallationsSchema = z.object({
   installations: z.array(z.object({ id: z.number(), events: z.array(z.string()).optional() })),
 });
 
-/** A repository of an installation, and whether that installation sends every event that triggers need. */
 interface InstallationRepository extends GitHubConnectorRepository {
   events: boolean;
 }
@@ -72,17 +64,14 @@ const githubRepositoriesSchema = z.object({
   total_count: z.number(),
   repositories: z.array(z.object({ full_name: z.string().min(1), private: z.boolean() })),
 });
+const publicRepositoriesSchema = z.object({
+  repositories: z.array(z.object({ installationId: z.number(), fullName: z.string().min(1) })),
+});
 
 export interface GitHubConnectorServiceOptions {
-  /** Null when this build has no GitHub App. The connection is then not offered. */
   app: GitHubAppConfig | null;
   store: GitHubConnectorStore;
-  /**
-   * A folder that OpenBot owns, outside every root an agent can write. It holds the `gh` hosts file
-   * and the token file that the git credential helper reads, while the connection is active.
-   */
   toolDirectory: string;
-  /** The OpenBot API, which gives the installation tokens that make GitHub show the app as the author. */
   apiUrl: string;
   openExternal: (url: string) => Promise<void>;
   fetch?: GitHubFetch;
@@ -91,24 +80,20 @@ export interface GitHubConnectorServiceOptions {
 
 interface PendingSignIn {
   controller: AbortController;
-  /** Null while GitHub has not answered the device code request. */
   device: GitHubDeviceCode | null;
 }
 
-/**
- * Owns the GitHub sign-in of this computer: the device flow, the stored token set, its refresh, and
- * the files that `gh` and `git` read. It never imports the agent service. The agent service reads
- * `mcpServer`, `accessToken` and `agentEnvironment`, and `onAgentAccessChanged` tells it when that
- * answer changes.
- *
- * The user token never leaves the main process except to GitHub, to the OpenBot API as the proof
- * for the installation tokens, and into the files below for `gh` and `git`. Agents reach GitHub's
- * MCP server through `GitHubMcpProxy`, which adds the token for each call. Each token is registered
- * for redaction before it is used.
- *
- * `gh` has one token for each host, so it keeps the user token: GitHub shows its work as "user with
- * OpenBotGit". `git` and the MCP tools use the bot token of each repository where the user can push.
- */
+interface AccountRuntime {
+  readonly botTokens: GitHubBotTokens;
+  refreshing: Deferred.Deferred<GitHubConnectorRecord | null, GitHubOperationError> | null;
+  renewing: Deferred.Deferred<void, GitHubOperationError> | null;
+  refreshFailures: number;
+  lastRefreshFailure: unknown;
+  listedRepositories: string | null;
+}
+
+type PublicRepositories = z.infer<typeof publicRepositoriesSchema>["repositories"];
+
 export class GitHubConnectorService {
   readonly #app: GitHubAppConfig | null;
   readonly #store: GitHubConnectorStore;
@@ -117,36 +102,25 @@ export class GitHubConnectorService {
   readonly #scope = Scope.makeUnsafe();
   readonly #operations = new Set<Deferred.Deferred<void>>();
   readonly #fetch: GitHubFetch;
+  readonly #apiUrl: string;
   readonly #now: () => number;
   readonly #statusListeners = new Set<(status: GitHubConnectorStatus) => void>();
   readonly #accessListeners = new Set<() => void>();
+  readonly #runtimes = new Map<number, AccountRuntime>();
+  readonly #expired = new Set<number>();
   #pending: PendingSignIn | null = null;
-  /** The stored sign-in can no longer refresh. The record stays, so the panel can name the account. */
-  #expired = false;
   #error: string | null = null;
-  #refreshing: Deferred.Deferred<GitHubConnectorRecord | null, GitHubOperationError> | null = null;
   #refreshCheck: ReturnType<typeof setInterval> | null = null;
-  /** Network failures of the refresh in a row. Only the first is logged. */
-  #refreshFailures = 0;
-  /**
-   * Changes each time the stored sign-in is replaced or removed. A refresh that started before the
-   * change does not write its answer back.
-   */
   #generation = 0;
   #disposed = false;
   #disposal: Deferred.Deferred<void, GitHubOperationError> | null = null;
-  /** Store writes and the `gh` and `git` files change in this order, one change at a time. */
   #queue = Semaphore.makeUnsafe(1);
-  /** What agents were last told, so a change that does not alter it replaces no session. */
   #agentAccess = false;
-  readonly #botTokens: GitHubBotTokens;
-  #renewingBotTokens: Deferred.Deferred<void, GitHubOperationError> | null = null;
-  /** The content of the repositories file, or null when it is not there. */
   #repositoriesWritten: string | null = null;
-  /** Null when the loopback server could not start: agents then reach GitHub's server with the user token. */
+  #ownersWritten: string | null = null;
   #mcpProxy: GitHubMcpProxy | null = null;
-  /** Generated at the first start, then kept in the record. */
   #mcpProxySecret = randomBytes(32).toString("base64url");
+  readonly #publicRepositoriesCache = new Map<string, { at: number; repositories: PublicRepositories }>();
 
   constructor(options: GitHubConnectorServiceOptions) {
     this.#app = options.app;
@@ -155,7 +129,7 @@ export class GitHubConnectorService {
     this.#fetch = options.fetch ?? ((url, init) => fetch(url, init));
     this.#platform = GitHubPlatform.layer(this.#fetch, options.openExternal);
     this.#now = options.now ?? Date.now;
-    this.#botTokens = new GitHubBotTokens({ apiUrl: options.apiUrl, fetch: this.#fetch, now: this.#now });
+    this.#apiUrl = options.apiUrl;
     registerSecretValue(this.#mcpProxySecret);
   }
 
@@ -175,37 +149,23 @@ export class GitHubConnectorService {
     });
   }
 
-  /**
-   * Reads the stored sign-in and prepares the `gh` and `git` files. Call once, before an agent starts.
-   * A file that cannot be read is logged and treated as no sign-in: a new sign-in replaces it.
-   */
-
   readonly load = Effect.fn("GitHubConnector.load")(
     function* (this: GitHubConnectorService): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
       const error = yield* this.#store.load();
       if (error) logger.warn("The GitHub connection file could not be read.", { cause: toLogValue(error) });
-      const record = this.#store.read();
-      if (this.#app) yield* this.#startMcpProxyEffect(record);
+      const records = this.#store.read();
+      if (this.#app) yield* this.#startMcpProxyEffect(records[0] ?? null);
       yield* this.#serialize(() =>
         Effect.gen({ self: this }, function* () {
-          if (!record || !this.#app) {
+          if (!records.length || !this.#app) {
             yield* this.#removeToolFiles();
             return;
           }
-          registerTokenSecrets(record);
-          if (!this.#canRefresh(record) && this.#accessTokenExpired(record)) {
-            this.#expired = true;
-            yield* this.#removeToolFiles();
-          } else {
-            // A file that cannot be written must not stop the app. The next refresh writes it again.
-            yield* this.#writeToolFilesEffect(record).pipe(
-              Effect.catch(({ cause: error }) =>
-                Effect.sync(() => {
-                  logger.warn("The GitHub token files could not be written.", { cause: toLogValue(error) });
-                }),
-              ),
-            );
+          for (const record of records) {
+            registerTokenSecrets(record);
+            if (!this.#canRefresh(record) && this.#accessTokenExpired(record)) this.#expired.add(record.userId);
           }
+          yield* this.#syncToolFilesEffect();
         }),
       );
       this.#agentAccess = this.#agentConnected();
@@ -220,16 +180,24 @@ export class GitHubConnectorService {
   ).bind(this);
 
   status(): GitHubConnectorStatus {
-    const record = this.#store.read();
+    const records = this.#app ? this.#store.read() : [];
+    const shown = this.#connectedRecords()[0] ?? records[0] ?? null;
     const device = this.#pending?.device ?? null;
     return {
       available: this.#app !== null,
       state: this.#state(),
-      login: record?.login ?? null,
-      avatarUrl: record?.avatarUrl ?? null,
+      login: shown?.login ?? null,
+      avatarUrl: shown?.avatarUrl ?? null,
       userCode: device?.userCode ?? null,
       verificationUri: device?.verificationUri ?? null,
       error: this.#error,
+      accounts: records.map(
+        (record): GitHubConnectorAccount => ({
+          login: record.login,
+          avatarUrl: record.avatarUrl,
+          state: this.#expired.has(record.userId) ? "expired" : "connected",
+        }),
+      ),
     };
   }
 
@@ -238,17 +206,10 @@ export class GitHubConnectorService {
     return () => this.#statusListeners.delete(listener);
   }
 
-  /** Told when agents gain or lose GitHub. A token refresh alone is not a change. */
   onAgentAccessChanged(listener: () => void): () => void {
     this.#accessListeners.add(listener);
     return () => this.#accessListeners.delete(listener);
   }
-
-  /**
-   * Starts the device flow and opens GitHub's code page. Returns at once with the user code; the
-   * wait for the user runs in the background and reports through `onChanged`. With `opensPage` false
-   * no page opens here: the client of a joined server opens it in its own browser.
-   */
 
   readonly connect = Effect.fn("GitHubConnector.connect")(
     function* (
@@ -294,11 +255,6 @@ export class GitHubConnectorService {
     return this.status();
   }
 
-  /**
-   * Forgets the sign-in. GitHub revokes a token only with the client secret, which OpenBot does not
-   * hold, so the GitHub page where the user can revoke it opens as well, unless `opensPage` is false.
-   */
-
   readonly disconnect = Effect.fn("GitHubConnector.disconnect")(
     function* (
       this: GitHubConnectorService,
@@ -307,21 +263,52 @@ export class GitHubConnectorService {
       this.#pending?.controller.abort();
       this.#pending = null;
       this.#generation += 1;
-      const hadRecord = this.#store.read() !== null;
+      const hadRecord = this.#store.read().length > 0;
       yield* this.#serialize(() =>
         Effect.gen({ self: this }, function* () {
           yield* this.#store.clear();
-          this.#botTokens.clear();
+          for (const runtime of this.#runtimes.values()) runtime.botTokens.clear();
+          this.#runtimes.clear();
+          this.#expired.clear();
           if (this.#mcpProxy) yield* this.#mcpProxy.retain(new Set());
           yield* this.#removeToolFiles();
         }),
       );
-      this.#expired = false;
       this.#error = null;
       this.#emitStatus();
       this.#syncAgentAccess();
       const { revokeUrl } = this.pages();
       if (hadRecord && revokeUrl && opensPage) yield* Effect.forkIn(this.#owned(this.#open(revokeUrl)), this.#scope);
+      return this.status();
+    },
+    (operation) => this.#owned(operation),
+  ).bind(this);
+
+  readonly disconnectAccount = Effect.fn("GitHubConnector.disconnectAccount")(
+    function* (
+      this: GitHubConnectorService,
+      login: string,
+      opensPage: boolean,
+    ): Effect.fn.Return<GitHubConnectorStatus, GitHubOperationError, GitHubPlatform> {
+      const records = this.#store.read();
+      const target = records.find((record) => sameLogin(record.login, login));
+      if (!target) return this.status();
+      if (records.every((record) => record.userId === target.userId)) return yield* this.disconnect(opensPage);
+      yield* this.#serialize(() =>
+        Effect.gen({ self: this }, function* () {
+          yield* this.#writeRecordsEffect(this.#store.read().filter((record) => record.userId !== target.userId));
+          this.#runtimes.get(target.userId)?.botTokens.clear();
+          this.#runtimes.delete(target.userId);
+          this.#expired.delete(target.userId);
+          yield* this.#syncToolFilesEffect();
+        }),
+      );
+      yield* this.#retainProxyTokens();
+      if (this.#state() !== "expired") this.#error = null;
+      this.#emitStatus();
+      this.#syncAgentAccess();
+      const { revokeUrl } = this.pages();
+      if (revokeUrl && opensPage) yield* Effect.forkIn(this.#owned(this.#open(revokeUrl)), this.#scope);
       return this.status();
     },
     (operation) => this.#owned(operation),
@@ -335,21 +322,22 @@ export class GitHubConnectorService {
     (operation) => this.#owned(operation),
   ).bind(this);
 
-  /**
-   * The repositories that agents reach: those of each installation of the app that the user can use.
-   * Empty while the connection is not active.
-   */
-
   readonly repositories = Effect.fn("GitHubConnector.repositories")(
     function* (
       this: GitHubConnectorService,
     ): Effect.fn.Return<GitHubConnectorRepositories, GitHubOperationError, GitHubPlatform> {
-      const token = yield* this.accessToken();
-      if (!token) return { repositories: [], total: 0 };
-      // The panel reads the list again after an install, which can add repositories.
-      this.#botTokens.invalidate();
+      const listed = yield* this.#accountRepositories();
+      if (!listed.length) return { repositories: [], total: 0 };
       yield* this.#checkRefresh();
-      const { repositories, total } = yield* this.#installationRepositories(token);
+      let changed = false;
+      for (const { userId, repositories } of listed) {
+        const runtime = this.#runtimes.get(userId);
+        if (!runtime || !listedRepositoriesChanged(runtime, repositories)) continue;
+        runtime.botTokens.invalidate();
+        changed = true;
+      }
+      if (changed) yield* this.#checkRefresh();
+      const { repositories, total } = mergeRepositories(listed);
       return {
         repositories: repositories.map((repository) => ({
           fullName: repository.fullName,
@@ -361,19 +349,15 @@ export class GitHubConnectorService {
     (operation) => this.#owned(operation),
   ).bind(this);
 
-  /**
-   * The repositories that GitHub triggers and outputs of workflows can use, sorted by name. The App's
-   * bot can change a repository only where it has a bot token, which it has where the user can push.
-   */
-
   readonly workflowCatalog = Effect.fn("GitHubConnector.workflowCatalog")(
     function* (
       this: GitHubConnectorService,
     ): Effect.fn.Return<WorkflowGitHubCatalog, GitHubOperationError, GitHubPlatform> {
-      const token = yield* this.accessToken();
-      if (!token) return { connected: false, repositories: [] };
-      if (this.#botTokens.due()) yield* this.#renewBotTokens().pipe(Effect.catch(() => Effect.void));
-      const { repositories } = yield* this.#installationRepositories(token);
+      if (!this.#agentConnected()) return { connected: false, repositories: [] };
+      yield* this.#renewDueBotTokens();
+      const listed = yield* this.#accountRepositories();
+      if (!listed.length) return { connected: false, repositories: [] };
+      const { repositories } = mergeRepositories(listed);
       return {
         connected: true,
         repositories: repositories.map((repository) => {
@@ -381,7 +365,7 @@ export class GitHubConnectorService {
           return {
             fullName: repository.fullName,
             private: repository.private,
-            canWrite: this.#botTokens.forRepository(owner, name) !== null,
+            canWrite: this.#botTokenFor(owner, name) !== null,
             events: repository.events,
           };
         }),
@@ -390,10 +374,26 @@ export class GitHubConnectorService {
     (operation) => this.#owned(operation),
   ).bind(this);
 
-  /**
-   * GitHub's page where the user picks the repositories the app may reach, and the page where they
-   * revoke the sign-in. A joined server gives them to a client, which opens them in its own browser.
-   */
+  readonly #accountRepositories = Effect.fn("GitHubConnector.accountRepositories")(function* (
+    this: GitHubConnectorService,
+  ): Effect.fn.Return<AccountRepositories[], GitHubOperationError, GitHubPlatform> {
+    const results = yield* Effect.forEach(
+      this.#connectedRecords(),
+      (record) =>
+        Effect.gen({ self: this }, function* () {
+          const token = yield* this.#connectedAccessTokenFor(record.userId);
+          if (!token) return null;
+          const listed = yield* this.#installationRepositories(token);
+          return { userId: record.userId, ...listed };
+        }).pipe(Effect.result),
+      { concurrency: "unbounded" },
+    );
+    const listed = results.flatMap((result) => (Result.isSuccess(result) && result.success ? [result.success] : []));
+    const failure = results.find(Result.isFailure);
+    if (!listed.length && failure) return yield* failure.failure;
+    return listed;
+  });
+
   pages(): { installUrl: string | null; revokeUrl: string | null } {
     const app = this.#app;
     if (!app) return { installUrl: null, revokeUrl: null };
@@ -403,8 +403,6 @@ export class GitHubConnectorService {
     };
   }
 
-  /** GitHub's page where the user picks the repositories the app may reach. */
-
   readonly openInstall = Effect.fn("GitHubConnector.openInstall")(
     function* (this: GitHubConnectorService): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
       const { installUrl } = this.pages();
@@ -413,47 +411,65 @@ export class GitHubConnectorService {
     (operation) => this.#owned(operation),
   ).bind(this);
 
-  /**
-   * The user token, refreshed first when it has less than ten minutes left. Null while the
-   * connection is not active.
-   */
-
   readonly accessToken = Effect.fn("GitHubConnector.accessToken")(
     function* (this: GitHubConnectorService): Effect.fn.Return<string | null, GitHubOperationError, GitHubPlatform> {
-      const record = this.#store.read();
-      if (!record || !this.#agentConnected()) return null;
-      if (!this.#needsRefresh(record)) return record.accessToken;
-      // A sign-in that replaced this one during the refresh gives its own token.
-      const current = (yield* this.#refresh()) ?? this.#store.read();
-      return current && this.#agentConnected() && !this.#accessTokenExpired(current) ? current.accessToken : null;
+      const primary = this.#connectedRecords()[0];
+      return primary ? yield* this.#accessTokenFor(primary.userId) : null;
     },
     (operation) => this.#owned(operation),
   ).bind(this);
 
-  /**
-   * The tokens of a workflow's GitHub call to `owner/name`: the user token, and the app's token where the
-   * user can push. App tokens that are due are renewed first; a failure leaves the ones still valid.
-   * Null while the connection is not active.
-   */
+  readonly accessTokens = Effect.fn("GitHubConnector.accessTokens")(
+    function* (this: GitHubConnectorService): Effect.fn.Return<string[], GitHubOperationError, GitHubPlatform> {
+      const tokens = yield* Effect.forEach(
+        this.#connectedRecords(),
+        (record) => this.#accessTokenFor(record.userId).pipe(Effect.orElseSucceed(() => null)),
+        { concurrency: "unbounded" },
+      );
+      return tokens.filter((token) => token !== null);
+    },
+    (operation) => this.#owned(operation),
+  ).bind(this);
+
+  readonly #accessTokenFor = Effect.fn("GitHubConnector.accessTokenFor")(function* (
+    this: GitHubConnectorService,
+    userId: number,
+  ): Effect.fn.Return<string | null, GitHubOperationError, GitHubPlatform> {
+    const record = this.#record(userId);
+    if (!record || !this.#accountConnected(userId)) return null;
+    if (!this.#needsRefresh(record)) return record.accessToken;
+    const current = (yield* this.#refresh(userId)) ?? this.#record(userId);
+    return current && this.#accountConnected(userId) && !this.#accessTokenExpired(current) ? current.accessToken : null;
+  });
+
+  readonly #connectedAccessTokenFor = Effect.fn("GitHubConnector.connectedAccessToken")(function* (
+    this: GitHubConnectorService,
+    userId: number,
+  ): Effect.fn.Return<string | null, GitHubOperationError, GitHubPlatform> {
+    const token = yield* this.#accessTokenFor(userId);
+    if (token || !this.#accountConnected(userId)) return token;
+    return yield* new GitHubOperationError({
+      cause:
+        this.#runtimes.get(userId)?.lastRefreshFailure ??
+        new GitHubDeviceFlowError("unreachable", sourceText("error.connector.githubOffline")),
+    });
+  });
 
   readonly repositoryTokens = Effect.fn("GitHubConnector.repositoryTokens")(
     function* (
       this: GitHubConnectorService,
       fullName: string,
     ): Effect.fn.Return<{ user: string; bot: string | null } | null, GitHubOperationError, GitHubPlatform> {
-      const user = yield* this.accessToken();
-      if (!user) return null;
-      if (this.#botTokens.due()) yield* this.#renewBotTokens().pipe(Effect.catch(() => Effect.void));
+      yield* this.#renewDueBotTokens();
       const [owner = "", name = ""] = fullName.split("/");
-      return { user, bot: this.#botTokens.forRepository(owner, name) };
+      const account = this.#accountFor(owner, name);
+      if (!account) return null;
+      const user = yield* this.#accessTokenFor(account.userId);
+      if (!user) return null;
+      return { user, bot: this.#runtimes.get(account.userId)?.botTokens.forRepository(owner, name) ?? null };
     },
     (operation) => this.#owned(operation),
   ).bind(this);
-
-  /**
-   * The bearer that agents send to the GitHub MCP server: the loopback server's own secret, or the
-   * user token when that server did not start.
-   */
 
   readonly mcpAuthorization = Effect.fn("GitHubConnector.mcpAuthorization")(
     function* (this: GitHubConnectorService): Effect.fn.Return<string | null, GitHubOperationError, GitHubPlatform> {
@@ -463,7 +479,6 @@ export class GitHubConnectorService {
     (operation) => this.#owned(operation),
   ).bind(this);
 
-  /** The GitHub MCP server that agents are given, or null while the connection is not active. */
   mcpServer(): McpServerConfig | null {
     if (!this.#agentConnected()) return null;
     return {
@@ -481,48 +496,60 @@ export class GitHubConnectorService {
     };
   }
 
-  /**
-   * The environment that makes `gh` and `git` use this connection. It holds paths only, never the
-   * token: a provider process runs for many hours, and a new sign-in or a refresh changes the token,
-   * so the token lives in files that each change rewrites.
-   *
-   * The empty helper value clears the helpers from the user's own git configuration for github.com.
-   * Without it, a system helper such as the macOS keychain would store the short-lived token after
-   * the first push, and give it back after it expired. The entries go after the `GIT_CONFIG_*`
-   * entries in `inherited`, the environment the process starts with, so those entries still apply.
-   *
-   * The helper reads the repository path that `useHttpPath` makes git send, and gives the bot token
-   * from the repositories file when that file names the repository. Otherwise it gives the user token.
-   */
-  agentEnvironment(inherited: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  agentEnvironment(
+    inherited: NodeJS.ProcessEnv = process.env,
+    gitConfig: AgentGitConfigForm = "parameters",
+  ): Record<string, string> {
     if (!this.#agentConnected()) return {};
     const tokenFile = shellQuote(this.#credentialFile().replaceAll("\\", "/"));
     const repositoriesFile = shellQuote(this.#repositoriesFile().replaceAll("\\", "/"));
+    const ownersFile = shellQuote(this.#ownersFile().replaceAll("\\", "/"));
+    const inheritedGitConfig = inherited.GIT_CONFIG_PARAMETERS;
     const first = gitConfigCount(inherited.GIT_CONFIG_COUNT);
+    const ownGhConfig =
+      inherited.GH_CONFIG_DIR === undefined
+        ? "unset GH_CONFIG_DIR"
+        : `GH_CONFIG_DIR=${shellQuote(inherited.GH_CONFIG_DIR)}; export GH_CONFIG_DIR`;
+    const ownGitConfig =
+      gitConfig === "count"
+        ? `GIT_CONFIG_COUNT=${first}; export GIT_CONFIG_COUNT`
+        : ownGitConfigParameters(inheritedGitConfig);
     const helper = [
-      '!f() { test "$1" = get || exit 0; p=',
-      "while IFS='=' read -r k v; do test \"$k\" = path && p=$v; done",
-      // Git sends `owner/name.git`, and the file holds `owner/name`.
+      '!f() { test "$1" = get || exit 0; p=; s=; h=; u=',
+      "while IFS='=' read -r k v; do case $k in (path) p=$v;; (protocol) s=$v;; (host) h=$v;; (username) u=$v;; esac; done",
       `t=; test -n "$p" && t=$(awk -F '\\t' -v r="$p" 'BEGIN { sub(/\\/+$/, "", r); sub(/\\.git$/, "", r) } tolower($1) == tolower(r) { print $2; exit }' ${repositoriesFile} 2>/dev/null)`,
+      `test -n "$t" || { o=$({ printf 'protocol=%s\\nhost=%s\\n' "$s" "$h"; test -z "$p" || printf 'path=%s\\n' "$p"; test -z "$u" || printf 'username=%s\\n' "$u"; echo; } | (${ownGhConfig}; ${ownGitConfig}; GIT_ASKPASS= SSH_ASKPASS= GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never exec git credential fill) 2>/dev/null) || o=`,
+      "c=$(printf '%s\\n' \"$o\" | while IFS= read -r l; do case $l in (username=?*|password=?*) printf '%s\\n' \"$l\";; esac; done)",
+      "case $c in (*password=*) printf '%s\\n' \"$c\"; exit 0;; esac; }",
+      `test -n "$t" || { test -z "$p" || t=$(awk -F '\\t' -v r="\${p%%/*}" 'tolower($1) == tolower(r) { print $2; exit }' ${ownersFile} 2>/dev/null); }`,
       "echo username=x-access-token; printf 'password='",
       `if test -n "$t"; then printf '%s' "$t"; else cat ${tokenFile}; fi; echo; }; f`,
     ].join("; ");
+    const settings: readonly (readonly [string, string])[] = [
+      [GIT_CREDENTIAL_KEY, ""],
+      [GIT_CREDENTIAL_KEY, helper],
+      [GIT_USE_HTTP_PATH_KEY, "true"],
+    ];
+    if (gitConfig === "count")
+      return {
+        GH_CONFIG_DIR: this.#ghConfigDirectory(),
+        GIT_CONFIG_COUNT: String(first + settings.length),
+        ...Object.fromEntries(
+          settings.flatMap(([key, value], offset) => [
+            [`GIT_CONFIG_KEY_${first + offset}`, key],
+            [`GIT_CONFIG_VALUE_${first + offset}`, value],
+          ]),
+        ),
+      };
     return {
       GH_CONFIG_DIR: this.#ghConfigDirectory(),
-      GIT_CONFIG_COUNT: String(first + 3),
-      [`GIT_CONFIG_KEY_${first}`]: GIT_CREDENTIAL_KEY,
-      [`GIT_CONFIG_VALUE_${first}`]: "",
-      [`GIT_CONFIG_KEY_${first + 1}`]: GIT_CREDENTIAL_KEY,
-      [`GIT_CONFIG_VALUE_${first + 1}`]: helper,
-      [`GIT_CONFIG_KEY_${first + 2}`]: GIT_USE_HTTP_PATH_KEY,
-      [`GIT_CONFIG_VALUE_${first + 2}`]: "true",
+      GIT_CONFIG_PARAMETERS: [
+        ...(inheritedGitConfig ? [inheritedGitConfig] : []),
+        ...settings.map(([key, value]) => gitConfigParameter(key, value)),
+      ].join(" "),
     };
   }
 
-  /**
-   * Stops the refresh check and the sign-in, and removes the token files after the change in
-   * progress. The encrypted sign-in stays.
-   */
   readonly dispose = Effect.fn("GitHubConnector.disposeOwned")(function* (this: GitHubConnectorService) {
     if (this.#disposal) return yield* Deferred.await(this.#disposal);
     const done = Deferred.makeUnsafe<void, GitHubOperationError>();
@@ -550,25 +577,77 @@ export class GitHubConnectorService {
     this.#refreshCheck = null;
     this.#statusListeners.clear();
     this.#accessListeners.clear();
-    this.#botTokens.clear();
+    for (const runtime of this.#runtimes.values()) runtime.botTokens.clear();
     const proxy = this.#mcpProxy;
     if (proxy) yield* proxy.stop();
     yield* this.#serialize(() => this.#removeToolFiles());
   });
 
-  /**
-   * Whether agents get GitHub. A sign-in that runs while a stored one is still valid does not take
-   * GitHub away: agents keep the old account until the new one replaces it.
-   */
+  #record(userId: number): GitHubConnectorRecord | null {
+    return this.#store.read().find((record) => record.userId === userId) ?? null;
+  }
+
+  #accountConnected(userId: number): boolean {
+    return this.#app !== null && !this.#expired.has(userId) && this.#record(userId) !== null;
+  }
+
+  #connectedRecords(): GitHubConnectorRecord[] {
+    if (!this.#app) return [];
+    return this.#store.read().filter((record) => !this.#expired.has(record.userId));
+  }
+
   #agentConnected(): boolean {
-    return this.#app !== null && this.#store.read() !== null && !this.#expired;
+    return this.#connectedRecords().length > 0;
+  }
+
+  #runtime(userId: number): AccountRuntime {
+    const existing = this.#runtimes.get(userId);
+    if (existing) return existing;
+    const runtime: AccountRuntime = {
+      botTokens: new GitHubBotTokens({ apiUrl: this.#apiUrl, fetch: this.#fetch, now: this.#now }),
+      refreshing: null,
+      renewing: null,
+      refreshFailures: 0,
+      lastRefreshFailure: null,
+      listedRepositories: null,
+    };
+    this.#runtimes.set(userId, runtime);
+    return runtime;
+  }
+
+  #accountFor(owner: string, name: string): GitHubConnectorRecord | null {
+    const connected = this.#connectedRecords();
+    const botTokens = (record: GitHubConnectorRecord) => this.#runtimes.get(record.userId)?.botTokens;
+    return (
+      connected.find((record) => botTokens(record)?.forRepository(owner, name)) ??
+      connected.find((record) => sameLogin(record.login, owner)) ??
+      connected.find((record) => botTokens(record)?.reachesOwner(owner)) ??
+      connected[0] ??
+      null
+    );
+  }
+
+  #botTokenFor(owner: string, name: string): string | null {
+    for (const record of this.#connectedRecords()) {
+      const token = this.#runtimes.get(record.userId)?.botTokens.forRepository(owner, name);
+      if (token) return token;
+    }
+    return null;
+  }
+
+  #repositoryToken(owner: string, name: string): string | null {
+    const bot = this.#botTokenFor(owner, name);
+    if (bot) return bot;
+    const account = this.#accountFor(owner, name);
+    if (!account || account.userId === this.#connectedRecords()[0]?.userId) return null;
+    return this.#accessTokenExpired(account) ? null : account.accessToken;
   }
 
   #state(): GitHubConnectorState {
     if (!this.#app) return "disconnected";
     if (this.#pending) return "pending";
-    if (!this.#store.read()) return "disconnected";
-    return this.#expired ? "expired" : "connected";
+    if (!this.#store.read().length) return "disconnected";
+    return this.#agentConnected() ? "connected" : "expired";
   }
 
   readonly #finishSignIn = Effect.fn("GitHubConnector.finishSignIn")(function* (
@@ -588,28 +667,34 @@ export class GitHubConnectorService {
       registerTokenSecrets(tokens);
       const user = yield* this.#readUserEffect(tokens.accessToken, pending.controller.signal);
       const record: GitHubConnectorRecord = { ...tokens, ...user, mcpProxy: this.#mcpProxySettings() };
-      // Checked in the queue: a cancel or disconnect that ran while the last change was written wins.
       const committed = yield* this.#serialize(() =>
         Effect.gen({ self: this }, function* () {
-          if (this.#pending !== pending || this.#disposed) return false;
-          yield* this.#store.write(record);
-          this.#generation += 1;
-          this.#pending = null;
-          this.#expired = false;
-          this.#error = null;
-          this.#botTokens.clear();
-          // The sign-in is stored: the MCP server works without the files, so a write failure does not undo it.
-          yield* this.#writeToolFilesEffect(record).pipe(
-            Effect.catch(({ cause: error }) =>
-              Effect.sync(() => {
-                logger.warn("The GitHub token files could not be written.", { cause: toLogValue(error) });
-              }),
-            ),
+          if (this.#pending !== pending || this.#disposed) return "stale";
+          const records = this.#store.read();
+          const known = records.some((existing) => existing.userId === record.userId);
+          if (!known && records.length >= MAX_GITHUB_CONNECTOR_ACCOUNTS) return "full";
+          yield* this.#writeRecordsEffect(
+            known
+              ? records.map((existing) => (existing.userId === record.userId ? record : existing))
+              : [...records, record],
           );
-          return true;
+          this.#pending = null;
+          this.#expired.delete(record.userId);
+          this.#error = null;
+          this.#runtimes.get(record.userId)?.botTokens.clear();
+          this.#runtimes.delete(record.userId);
+          yield* this.#syncToolFilesEffect();
+          return "committed";
         }),
       );
-      if (!committed) return;
+      if (committed === "full")
+        return yield* new GitHubOperationError({
+          cause: new GitHubDeviceFlowError(
+            "unexpected",
+            sourceText("error.connector.githubTooManyAccounts", { limit: MAX_GITHUB_CONNECTOR_ACCOUNTS }),
+          ),
+        });
+      if (committed === "stale") return;
       this.#emitStatus();
       this.#syncAgentAccess();
       yield* this.#checkRefresh();
@@ -646,28 +731,31 @@ export class GitHubConnectorService {
     return { login: user.login, userId: user.id, avatarUrl: user.avatar_url ?? null };
   });
 
-  /** One GitHub API read. A failure is a `GitHubDeviceFlowError` whose message the panel can show. */
-
-  /**
-   * The repositories of each installation of the app that the user can use, sorted by name, at most
-   * `MAX_LISTED_REPOSITORIES`, and how many there are in all.
-   */
   readonly #installationRepositories = Effect.fn("GitHubConnector.installationRepositories")(function* (
     this: GitHubConnectorService,
     token: string,
   ): Effect.fn.Return<{ repositories: InstallationRepository[]; total: number }, GitHubOperationError, GitHubPlatform> {
-    const { installations } = yield* this.#getGitHubEffect(
-      `https://api.github.com/user/installations?per_page=${GITHUB_PAGE_SIZE}`,
-      token,
-      githubInstallationsSchema,
+    const [{ installations }, publicRepositories] = yield* Effect.all(
+      [
+        this.#getGitHubEffect(
+          `https://api.github.com/user/installations?per_page=${GITHUB_PAGE_SIZE}`,
+          token,
+          githubInstallationsSchema,
+        ),
+        this.#publicRepositories(token).pipe(Effect.orElseSucceed(() => [])),
+      ],
+      { concurrency: "unbounded" },
     );
     const repositories: InstallationRepository[] = [];
+    const eventsByInstallation = new Map(
+      installations.map((installation) => {
+        const subscribed = installation.events ?? [];
+        return [installation.id, GITHUB_ROUTE_EVENTS.every((event) => subscribed.includes(event))] as const;
+      }),
+    );
     let total = 0;
     for (const installation of installations) {
-      // An answer without the list of events does not show that the installation sends them.
-      const subscribed = installation.events ?? [];
-      // An installation without one of the events that triggers need cannot start every trigger.
-      const events = GITHUB_ROUTE_EVENTS.every((event) => subscribed.includes(event));
+      const events = eventsByInstallation.get(installation.id) ?? false;
       for (let page = 1; ; page += 1) {
         const answer = yield* this.#getGitHubEffect(
           `https://api.github.com/user/installations/${installation.id}/repositories?per_page=${GITHUB_PAGE_SIZE}&page=${page}`,
@@ -683,12 +771,71 @@ export class GitHubConnectorService {
       }
       if (repositories.length >= MAX_LISTED_REPOSITORIES) break;
     }
-    repositories.sort((left, right) => left.fullName.localeCompare(right.fullName, "en", { sensitivity: "base" }));
+    const listed = new Set(repositories.map((repository) => repository.fullName.toLowerCase()));
+    for (const repository of publicRepositories) {
+      if (repositories.length >= MAX_LISTED_REPOSITORIES) break;
+      const events = eventsByInstallation.get(repository.installationId);
+      if (events === undefined || listed.has(repository.fullName.toLowerCase())) continue;
+      listed.add(repository.fullName.toLowerCase());
+      repositories.push({ fullName: repository.fullName, private: false, events });
+      total += 1;
+    }
+    repositories.sort(byFullName);
     return {
       repositories: repositories.slice(0, MAX_LISTED_REPOSITORIES),
       total: Math.max(total, repositories.length),
     };
   });
+
+  readonly #publicRepositories = Effect.fn("GitHubConnector.publicRepositories")(function* (
+    this: GitHubConnectorService,
+    token: string,
+  ): Effect.fn.Return<PublicRepositories, GitHubOperationError, GitHubPlatform> {
+    const now = this.#now();
+    for (const [cachedToken, entry] of this.#publicRepositoriesCache) {
+      if (now - entry.at >= PUBLIC_REPOSITORIES_CACHE_MS) this.#publicRepositoriesCache.delete(cachedToken);
+    }
+    const cached = this.#publicRepositoriesCache.get(token);
+    if (cached) return cached.repositories;
+    const response = yield* GitHubPlatform.use((platform) =>
+      platform.fetch(new URL("/v1/github/public-repositories", this.#apiUrl).toString(), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
+      }),
+    );
+    if (!response.ok) {
+      void response.body?.cancel();
+      return [];
+    }
+    const answer = publicRepositoriesSchema.safeParse(yield* githubCall(() => response.json().catch(() => null)));
+    if (!answer.success) return [];
+    this.#publicRepositoriesCache.set(token, { at: this.#now(), repositories: answer.data.repositories });
+    return answer.data.repositories;
+  });
+
+  readonly #canRead = Effect.fn("GitHubConnector.canRead")(
+    function* (
+      this: GitHubConnectorService,
+      owner: string,
+      name: string,
+      signal: AbortSignal,
+    ): Effect.fn.Return<boolean | null, GitHubOperationError, GitHubPlatform> {
+      const account = this.#accountFor(owner, name);
+      const token = account ? yield* this.#accessTokenFor(account.userId) : null;
+      if (!token) return null;
+      const response = yield* GitHubPlatform.use((platform) =>
+        platform.fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS)]),
+          headers: githubApiHeaders(token),
+        }),
+      );
+      void response.body?.cancel();
+      if (response.status === 404) return false;
+      return response.ok ? true : null;
+    },
+    (operation) => this.#owned(operation).pipe(Effect.catch(() => Effect.succeed(null))),
+  ).bind(this);
 
   readonly #getGitHubEffect = Effect.fn("GitHubConnector.getGitHub")(function* <T>(
     this: GitHubConnectorService,
@@ -702,29 +849,18 @@ export class GitHubConnectorService {
       return yield* GitHubPlatform.use((platform) =>
         platform.fetch(url, {
           signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-          headers: {
-            Accept: "application/vnd.github+json",
-            Authorization: `Bearer ${accessToken}`,
-            "User-Agent": "OpenBot",
-            "X-GitHub-Api-Version": "2022-11-28",
-          },
+          headers: githubApiHeaders(accessToken),
         }),
       );
     }).pipe(Effect.result);
     if (Result.isFailure(attempt2)) {
       const cause = attempt2.failure.cause;
       if (signal?.aborted) return yield* new GitHubOperationError({ cause: signal.reason });
-      return yield* new GitHubOperationError({
-        cause: new GitHubDeviceFlowError(
-          "unreachable",
-          sourceText("error.connector.githubUnreachable", {
-            detail: cause instanceof Error ? cause.message : String(cause),
-          }),
-        ),
-      });
+      return yield* new GitHubOperationError({ cause: githubUnreachable(cause) });
     }
     const response = attempt2.success;
     const answer = schema.safeParse(yield* githubCall(() => response.json().catch(() => null)));
+    if (response.status === 401) yield* this.#refused(accessToken);
     if (!response.ok || !answer.success) {
       const path = new URL(url).pathname;
       return yield* new GitHubOperationError({
@@ -752,29 +888,38 @@ export class GitHubConnectorService {
     );
   }
 
-  /**
-   * Starts a refresh when the user token has less than ten minutes left, so `gh` and `git` keep a
-   * valid one, and asks for new installation tokens when they are due.
-   */
   readonly #checkRefresh = Effect.fn("GitHubConnector.checkRefresh")(function* (this: GitHubConnectorService) {
-    const record = this.#store.read();
-    if (this.#disposed || !record || !this.#agentConnected()) return;
-    if (this.#needsRefresh(record)) yield* Effect.forkIn(this.#owned(this.#refresh()), this.#scope);
-    if (this.#botTokens.due()) yield* Effect.forkIn(this.#owned(this.#renewBotTokens()), this.#scope);
+    if (this.#disposed) return;
+    for (const record of this.#connectedRecords()) {
+      if (this.#needsRefresh(record)) yield* Effect.forkIn(this.#owned(this.#refresh(record.userId)), this.#scope);
+      if (this.#runtime(record.userId).botTokens.due())
+        yield* Effect.forkIn(this.#owned(this.#renewBotTokens(record.userId)), this.#scope);
+    }
   });
 
-  /** One request at a time. A new set is written to the repositories file for the git helper. */
-  readonly #renewBotTokens = Effect.fn("GitHubConnector.renewBotTokensAdmission")(function* (
+  readonly #renewDueBotTokens = Effect.fn("GitHubConnector.renewDueBotTokens")(function* (
     this: GitHubConnectorService,
   ) {
-    if (this.#renewingBotTokens) return yield* Deferred.await(this.#renewingBotTokens);
+    yield* Effect.forEach(
+      this.#connectedRecords().filter((record) => this.#runtime(record.userId).botTokens.due()),
+      (record) => this.#renewBotTokens(record.userId).pipe(Effect.catch(() => Effect.void)),
+      { concurrency: "unbounded", discard: true },
+    );
+  });
+
+  readonly #renewBotTokens = Effect.fn("GitHubConnector.renewBotTokensAdmission")(function* (
+    this: GitHubConnectorService,
+    userId: number,
+  ) {
+    const runtime = this.#runtime(userId);
+    if (runtime.renewing) return yield* Deferred.await(runtime.renewing);
     const done = Deferred.makeUnsafe<void, GitHubOperationError>();
-    this.#renewingBotTokens = done;
-    return yield* this.#runBotTokenRenewal().pipe(
+    runtime.renewing = done;
+    return yield* this.#runBotTokenRenewal(userId, runtime).pipe(
       Effect.onExit((exit) => Deferred.done(done, exit)),
       Effect.ensuring(
         Effect.sync(() => {
-          if (this.#renewingBotTokens === done) this.#renewingBotTokens = null;
+          if (runtime.renewing === done) runtime.renewing = null;
         }),
       ),
     );
@@ -782,58 +927,92 @@ export class GitHubConnectorService {
 
   readonly #runBotTokenRenewal = Effect.fn("GitHubConnector.runBotTokenRenewal")(function* (
     this: GitHubConnectorService,
+    userId: number,
+    runtime: AccountRuntime,
   ): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
     const generation = this.#generation;
-    const userToken = yield* this.accessToken();
+    const userToken = yield* this.#accessTokenFor(userId);
     if (!userToken) return;
-    yield* this.#botTokens.renew(userToken);
-    // Also after a failure: a token that expired while the API was not reachable leaves the file.
+    if (yield* runtime.botTokens.renew(userToken)) yield* this.#refused(userToken);
     const current = yield* this.#serialize(() =>
       Effect.gen({ self: this }, function* () {
-        if (this.#disposed || this.#generation !== generation || !this.#agentConnected()) return false;
-        yield* this.#writeRepositoriesFileEffect();
+        if (
+          this.#disposed ||
+          this.#generation !== generation ||
+          this.#runtimes.get(userId) !== runtime ||
+          !this.#accountConnected(userId)
+        )
+          return false;
+        yield* this.#writeRoutingFilesEffect();
         return true;
       }),
     );
-    if (!current) return;
-    if (this.#mcpProxy)
-      yield* this.#mcpProxy.retain(new Set([userToken, ...this.#botTokens.entries().map(([, token]) => token)]));
+    if (current) yield* this.#retainProxyTokens();
   });
 
-  /** One refresh at a time: a hand-off and the check can ask together, and GitHub rotates the refresh token. */
-  readonly #refresh = Effect.fn("GitHubConnector.refreshAdmission")(function* (this: GitHubConnectorService) {
-    if (this.#refreshing) return yield* Deferred.await(this.#refreshing);
+  readonly #retainProxyTokens = Effect.fn("GitHubConnector.retainProxyTokens")(function* (
+    this: GitHubConnectorService,
+  ) {
+    if (!this.#mcpProxy) return;
+    const connected = this.#connectedRecords();
+    yield* this.#mcpProxy.retain(
+      new Set([
+        ...connected.map((record) => record.accessToken),
+        ...connected.flatMap(
+          (record) =>
+            this.#runtimes
+              .get(record.userId)
+              ?.botTokens.entries()
+              .map(([, token]) => token) ?? [],
+        ),
+      ]),
+    );
+  });
+
+  readonly #refused = Effect.fn("GitHubConnector.refused")(function* (this: GitHubConnectorService, token: string) {
+    const record = this.#store.read().find((candidate) => candidate.accessToken === token);
+    if (this.#disposed || !record || !this.#accountConnected(record.userId)) return;
+    yield* Effect.forkIn(this.#owned(this.#refresh(record.userId)), this.#scope);
+  });
+
+  readonly #refresh = Effect.fn("GitHubConnector.refreshAdmission")(function* (
+    this: GitHubConnectorService,
+    userId: number,
+  ) {
+    const runtime = this.#runtime(userId);
+    if (runtime.refreshing) return yield* Deferred.await(runtime.refreshing);
     const done = Deferred.makeUnsafe<GitHubConnectorRecord | null, GitHubOperationError>();
-    this.#refreshing = done;
-    return yield* this.#runRefresh().pipe(
+    runtime.refreshing = done;
+    return yield* this.#runRefresh(userId, runtime).pipe(
+      Effect.uninterruptible,
       Effect.onExit((exit) => Deferred.done(done, exit)),
       Effect.ensuring(
         Effect.sync(() => {
-          if (this.#refreshing === done) this.#refreshing = null;
+          if (runtime.refreshing === done) runtime.refreshing = null;
         }),
       ),
     );
   });
 
-  /**
-   * Resolves with the record to use: the new one, the old one after a network failure, or null when
-   * the sign-in expired or changed during the refresh. It does not reject.
-   */
-
   readonly #runRefresh = Effect.fn("GitHubConnector.runRefresh")(function* (
     this: GitHubConnectorService,
+    userId: number,
+    runtime: AccountRuntime,
   ): Effect.fn.Return<GitHubConnectorRecord | null, GitHubOperationError, GitHubPlatform> {
     const generation = this.#generation;
-    const record = this.#store.read();
+    const record = this.#record(userId);
     const app = this.#app;
-    if (!record || !app || this.#expired) return null;
-    // A disconnect, a new sign-in or a shutdown that ran during the refresh wins.
-    const current = () => !this.#disposed && this.#generation === generation && this.#store.read() === record;
+    if (!record || !app || this.#expired.has(userId)) return null;
+    const holdsUsedTokens = () => {
+      const latest = this.#record(userId);
+      return latest?.accessToken === record.accessToken && latest.refreshToken === record.refreshToken;
+    };
+    const current = () => !this.#disposed && this.#generation === generation && holdsUsedTokens();
     return yield* Effect.gen({ self: this }, function* () {
       if (!record.refreshToken || !this.#canRefresh(record)) {
         yield* this.#serialize(() =>
           Effect.gen({ self: this }, function* () {
-            if (current()) yield* this.#expireEffect();
+            if (current()) yield* this.#expireEffect(userId);
           }),
         );
         return null;
@@ -854,15 +1033,14 @@ export class GitHubConnectorService {
         yield* this.#serialize(() =>
           Effect.gen({ self: this }, function* () {
             if (!current()) return;
-            // Saved without the refresh token, so the next start shows the sign-in as expired too.
             const now = this.#now();
-            yield* this.#store.write({
+            yield* this.#replaceRecordEffect({
               ...record,
               accessTokenExpiresAt: Math.min(record.accessTokenExpiresAt ?? now, now),
               refreshToken: null,
               refreshTokenExpiresAt: null,
             });
-            yield* this.#expireEffect();
+            yield* this.#expireEffect(userId);
           }),
         );
         return null;
@@ -877,19 +1055,23 @@ export class GitHubConnectorService {
       };
       const committed = yield* this.#serialize(() =>
         Effect.gen({ self: this }, function* () {
-          if (!current()) return false;
-          yield* this.#store.write(next);
-          yield* this.#writeToolFilesEffect(next);
-          return true;
+          if (this.#disposed && holdsUsedTokens()) yield* this.#replaceRecordEffect(next);
+          if (!current()) return null;
+          const saved = yield* this.#replaceRecordEffect(next);
+          yield* this.#writeToolFilesEffect();
+          return saved;
         }),
       );
-      this.#refreshFailures = 0;
-      return committed ? next : null;
+      runtime.refreshFailures = 0;
+      runtime.lastRefreshFailure = null;
+      if (committed) yield* this.#retainProxyTokens();
+      return committed;
     }).pipe(
       Effect.catch(({ cause: error }) =>
         Effect.sync(() => {
-          this.#refreshFailures += 1;
-          if (this.#refreshFailures === 1) {
+          runtime.refreshFailures += 1;
+          runtime.lastRefreshFailure = error;
+          if (runtime.refreshFailures === 1) {
             logger.warn("The GitHub token could not be refreshed. OpenBot tries again each minute.", {
               cause: toLogValue(error),
             });
@@ -900,16 +1082,15 @@ export class GitHubConnectorService {
     );
   });
 
-  /** Runs in the queue. */
-
   readonly #expireEffect = Effect.fn("GitHubConnector.expire")(function* (
     this: GitHubConnectorService,
+    userId: number,
   ): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
-    this.#expired = true;
-    this.#error = sourceText("error.connector.githubExpired");
-    this.#botTokens.clear();
-    if (this.#mcpProxy) yield* this.#mcpProxy.retain(new Set());
-    yield* this.#removeToolFiles();
+    this.#expired.add(userId);
+    this.#runtimes.get(userId)?.botTokens.clear();
+    if (!this.#agentConnected()) this.#error = sourceText("error.connector.githubExpired");
+    yield* this.#syncToolFilesEffect();
+    yield* this.#retainProxyTokens();
     this.#emitStatus();
     this.#syncAgentAccess();
   });
@@ -917,6 +1098,29 @@ export class GitHubConnectorService {
   #serialize<T>(change: () => Effect.Effect<T, GitHubOperationError, GitHubPlatform>) {
     return this.#queue.withPermit(Effect.suspend(change)).pipe(Effect.uninterruptible);
   }
+
+  readonly #writeRecordsEffect = Effect.fn("GitHubConnector.writeRecords")(function* (
+    this: GitHubConnectorService,
+    records: readonly GitHubConnectorRecord[],
+  ): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
+    const [first, ...others] = records;
+    const settings = this.#mcpProxySettings();
+    const withProxy =
+      first && settings && (first.mcpProxy?.port !== settings.port || first.mcpProxy.secret !== settings.secret)
+        ? [{ ...first, mcpProxy: settings }, ...others]
+        : records;
+    yield* this.#store.write(withProxy);
+  });
+
+  readonly #replaceRecordEffect = Effect.fn("GitHubConnector.replaceRecord")(function* (
+    this: GitHubConnectorService,
+    next: GitHubConnectorRecord,
+  ): Effect.fn.Return<GitHubConnectorRecord | null, GitHubOperationError, GitHubPlatform> {
+    const records = this.#store.read();
+    if (!records.some((record) => record.userId === next.userId)) return null;
+    yield* this.#writeRecordsEffect(records.map((record) => (record.userId === next.userId ? next : record)));
+    return this.#record(next.userId);
+  });
 
   #ghConfigDirectory(): string {
     return join(this.#toolDirectory, "gh");
@@ -926,29 +1130,42 @@ export class GitHubConnectorService {
     return join(this.#toolDirectory, "token");
   }
 
-  /** One line for each repository with a bot token: `owner/name`, a tab, the token. */
   #repositoriesFile(): string {
     return join(this.#toolDirectory, "repositories");
   }
 
-  /** Writes only a change: a renewal runs each 15 minutes while the API is not reachable. */
+  #ownersFile(): string {
+    return join(this.#toolDirectory, "owners");
+  }
 
-  readonly #writeRepositoriesFileEffect = Effect.fn("GitHubConnector.writeRepositoriesFile")(function* (
+  readonly #writeRoutingFilesEffect = Effect.fn("GitHubConnector.writeRoutingFiles")(function* (
     this: GitHubConnectorService,
   ): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
-    const content = this.#botTokens
-      .entries()
-      .map(([repository, token]) => `${repository}\t${token}\n`)
-      .join("");
-    if (content === this.#repositoriesWritten) return;
-    yield* writeFileAtomically(this.#repositoriesFile(), content).pipe(toGitHubOperationError);
-    this.#repositoriesWritten = content;
+    const connected = this.#connectedRecords();
+    const repositories = new Map<string, string>();
+    const owners = new Map<string, string>();
+    for (const record of connected) owners.set(record.login.toLowerCase(), record.accessToken);
+    for (const record of connected) {
+      const botTokens = this.#runtimes.get(record.userId)?.botTokens;
+      if (!botTokens) continue;
+      for (const [repository, token] of botTokens.entries()) {
+        if (!repositories.has(repository)) repositories.set(repository, token);
+      }
+      for (const owner of botTokens.owners()) {
+        if (!owners.has(owner)) owners.set(owner, record.accessToken);
+      }
+    }
+    const repositoriesContent = [...repositories].map(([repository, token]) => `${repository}\t${token}\n`).join("");
+    if (repositoriesContent !== this.#repositoriesWritten) {
+      yield* writeFileAtomically(this.#repositoriesFile(), repositoriesContent).pipe(toGitHubOperationError);
+      this.#repositoriesWritten = repositoriesContent;
+    }
+    const ownersContent = [...owners].map(([owner, token]) => `${owner}\t${token}\n`).join("");
+    if (ownersContent !== this.#ownersWritten) {
+      yield* writeFileAtomically(this.#ownersFile(), ownersContent).pipe(toGitHubOperationError);
+      this.#ownersWritten = ownersContent;
+    }
   });
-
-  /**
-   * Starts the loopback GitHub MCP server on the port it had, so that a resumed session finds it. A
-   * server that cannot start is logged: agents then reach GitHub's server with the user token.
-   */
 
   readonly #startMcpProxyEffect = Effect.fn("GitHubConnector.startMcpProxy")(function* (
     this: GitHubConnectorService,
@@ -960,9 +1177,12 @@ export class GitHubConnectorService {
     }
     const proxy = new GitHubMcpProxy({
       upstreamUrl: GITHUB_CONNECTOR_MCP_SERVER_URL,
+      fetch: this.#fetch,
       secret: () => this.#mcpProxySecret,
       userToken: () => this.accessToken(),
-      botToken: (owner, name) => this.#botTokens.forRepository(owner, name),
+      repositoryToken: (owner, name) => this.#repositoryToken(owner, name),
+      canRead: (owner, name, signal) => this.#canRead(owner, name, signal),
+      refused: (token) => this.#refused(token),
     });
     const attempt5 = yield* Effect.gen({ self: this }, function* () {
       return yield* proxy.start(record?.mcpProxy?.port ?? null);
@@ -976,11 +1196,11 @@ export class GitHubConnectorService {
     this.#mcpProxy = proxy;
     if (!record || record.mcpProxy?.port === port) return;
     if (record.mcpProxy) {
-      // Resumed sessions send the old secret to the old port, where another program now listens.
       this.#mcpProxySecret = randomBytes(32).toString("base64url");
       registerSecretValue(this.#mcpProxySecret);
     }
-    yield* this.#store.write({ ...record, mcpProxy: this.#mcpProxySettings() }).pipe(
+    const [, ...others] = this.#store.read();
+    yield* this.#store.write([{ ...record, mcpProxy: this.#mcpProxySettings() }, ...others]).pipe(
       Effect.catch((error) =>
         Effect.sync(() => {
           logger.warn("The GitHub MCP server port could not be saved.", { cause: toLogValue(error.cause) });
@@ -995,37 +1215,56 @@ export class GitHubConnectorService {
     return port ? { port, secret: this.#mcpProxySecret } : null;
   }
 
-  /**
-   * Both `hosts.yml` layouts: `users` for `gh` 2.40 and later, the flat keys for older releases. A
-   * `GH_TOKEN` in the user's own environment still wins, as `gh` documents.
-   */
+  readonly #syncToolFilesEffect = Effect.fn("GitHubConnector.syncToolFiles")(function* (
+    this: GitHubConnectorService,
+  ): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
+    if (!this.#agentConnected()) return yield* this.#removeToolFiles();
+    yield* this.#writeToolFilesEffect().pipe(
+      Effect.catch(({ cause: error }) =>
+        Effect.sync(() => {
+          logger.warn("The GitHub token files could not be written.", { cause: toLogValue(error) });
+        }),
+      ),
+    );
+  });
+
   readonly #writeToolFilesEffect = Effect.fn("GitHubConnector.writeToolFiles")(function* (
     this: GitHubConnectorService,
-    record: GitHubConnectorRecord,
   ): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
+    const connected = this.#connectedRecords();
+    const [primary] = connected;
+    if (!primary) return;
     yield* githubCall(() => mkdir(this.#ghConfigDirectory(), { recursive: true, mode: 0o700 }));
-    // `mkdir` leaves a directory that is already there as it is. The files are 0600 either way.
     yield* githubCall(() => chmod(this.#toolDirectory, 0o700));
     yield* githubCall(() => chmod(this.#ghConfigDirectory(), 0o700));
     const hosts = [
       "github.com:",
       "    users:",
-      `        ${record.login}:`,
-      `            oauth_token: ${record.accessToken}`,
+      ...connected.flatMap((record) => [`        ${record.login}:`, `            oauth_token: ${record.accessToken}`]),
       "    git_protocol: https",
-      `    oauth_token: ${record.accessToken}`,
-      `    user: ${record.login}`,
+      `    oauth_token: ${primary.accessToken}`,
+      `    user: ${primary.login}`,
       "",
     ].join("\n");
+    const ghConfigFile = join(this.#ghConfigDirectory(), "config.yml");
+    const ghConfigMissing = yield* githubCall(() => lstat(ghConfigFile)).pipe(
+      Effect.as(false),
+      Effect.catchIf(
+        ({ cause }) => isMissingFileError(cause),
+        () => Effect.succeed(true),
+      ),
+    );
+    if (ghConfigMissing) yield* writeFileAtomically(ghConfigFile, 'version: "1"\n').pipe(toGitHubOperationError);
     yield* writeFileAtomically(join(this.#ghConfigDirectory(), "hosts.yml"), hosts).pipe(toGitHubOperationError);
-    yield* writeFileAtomically(this.#credentialFile(), record.accessToken).pipe(toGitHubOperationError);
-    yield* this.#writeRepositoriesFileEffect();
+    yield* writeFileAtomically(this.#credentialFile(), primary.accessToken).pipe(toGitHubOperationError);
+    yield* this.#writeRoutingFilesEffect();
   });
 
   readonly #removeToolFiles = Effect.fn("GitHubConnector.removeToolFiles")(function* (
     this: GitHubConnectorService,
   ): Effect.fn.Return<void, GitHubOperationError, GitHubPlatform> {
     this.#repositoriesWritten = null;
+    this.#ownersWritten = null;
     yield* githubCall(() =>
       rm(this.#toolDirectory, { recursive: true, force: true }).catch((error: unknown) => {
         logger.warn("The GitHub token files could not be removed.", { cause: toLogValue(error) });
@@ -1059,17 +1298,86 @@ export class GitHubConnectorService {
   }
 }
 
+interface AccountRepositories {
+  userId: number;
+  repositories: InstallationRepository[];
+  total: number;
+}
+
+function listedRepositoriesChanged(
+  runtime: AccountRuntime,
+  repositories: readonly GitHubConnectorRepository[],
+): boolean {
+  const listed = repositories
+    .map((repository) => repository.fullName.toLowerCase())
+    .sort()
+    .join("\n");
+  const changed = runtime.listedRepositories !== listed;
+  runtime.listedRepositories = listed;
+  return changed;
+}
+
+function mergeRepositories(listed: readonly AccountRepositories[]): {
+  repositories: InstallationRepository[];
+  total: number;
+} {
+  const merged = new Map<string, InstallationRepository>();
+  let duplicates = 0;
+  for (const { repositories } of listed) {
+    for (const repository of repositories) {
+      const key = repository.fullName.toLowerCase();
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, repository);
+        continue;
+      }
+      duplicates += 1;
+      if (repository.events && !existing.events) merged.set(key, { ...existing, events: true });
+    }
+  }
+  const repositories = [...merged.values()].sort(byFullName).slice(0, MAX_LISTED_REPOSITORIES);
+  const total = listed.reduce((sum, account) => sum + account.total, 0) - duplicates;
+  return { repositories, total: Math.max(total, repositories.length) };
+}
+
+function byFullName(left: GitHubConnectorRepository, right: GitHubConnectorRepository): number {
+  return left.fullName.localeCompare(right.fullName, "en", { sensitivity: "base" });
+}
+
+function sameLogin(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
+}
+
 function registerTokenSecrets(tokens: Pick<GitHubTokenSet, "accessToken" | "refreshToken">): void {
   registerSecretValue(tokens.accessToken);
   if (tokens.refreshToken) registerSecretValue(tokens.refreshToken);
 }
 
-/** The count of `GIT_CONFIG_*` entries already set. Git refuses a count that is not a number. */
+function ownGitConfigParameters(inherited: string | undefined): string {
+  return [
+    `m=$(printf '\\047%s\\047' ${GIT_USE_HTTP_PATH_KEY}=true)`,
+    `case $GIT_CONFIG_PARAMETERS in (*"$m"*) a=\${GIT_CONFIG_PARAMETERS##*"$m"};; (*) a=;; esac`,
+    `a=${shellQuote(inherited ?? "")}$a; GIT_CONFIG_PARAMETERS=\${a# }; export GIT_CONFIG_PARAMETERS`,
+  ].join("; ");
+}
+
 function gitConfigCount(value: string | undefined): number {
   return value && /^\d+$/u.test(value) ? Number(value) : 0;
 }
 
-/** One POSIX shell word. Git runs a `!` helper with `sh`, on Windows too. */
+function gitConfigParameter(key: string, value: string): string {
+  return shellQuote(`${key}=${value}`);
+}
+
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+function githubApiHeaders(accessToken: string): Record<string, string> {
+  return {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${accessToken}`,
+    "User-Agent": "OpenBot",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
 }

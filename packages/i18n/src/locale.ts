@@ -1,11 +1,14 @@
 import type { AppLanguage } from "@openbot/contracts/app-language";
+import type { HourCycle } from "@openbot/contracts/ipc";
 
-/** The languages a catalog exists for. `"system"` resolves to one of these; it is never one itself. */
 export const TRANSLATED_LOCALES = [
   "en",
+  "ar",
   "de",
   "es",
   "fr",
+  "he",
+  "id",
   "it",
   "ja",
   "ko",
@@ -13,8 +16,10 @@ export const TRANSLATED_LOCALES = [
   "pl",
   "pt",
   "ru",
+  "th",
   "tr",
   "zh",
+  "zh-Hant",
 ] as const;
 
 export type TranslatedLocale = (typeof TRANSLATED_LOCALES)[number];
@@ -23,34 +28,76 @@ function isTranslatedLocale(value: string): value is TranslatedLocale {
   return TRANSLATED_LOCALES.some((locale) => locale === value);
 }
 
-/**
- * The locale to draw in, given the saved preference and the computer's own language.
- *
- * A system locale is matched on its language subtag, so `ja-JP` and `ja` both read Japanese, and
- * anything without a catalog falls back to English rather than to a half-translated screen.
- */
+const TRADITIONAL_CHINESE_REGIONS: ReadonlySet<string> = new Set(["tw", "hk", "mo"]);
+
+function chineseScript(subtags: readonly string[]): TranslatedLocale {
+  if (subtags.includes("hans")) return "zh";
+  if (subtags.includes("hant") || subtags.some((subtag) => TRADITIONAL_CHINESE_REGIONS.has(subtag))) return "zh-Hant";
+  return "zh";
+}
+
+export function localeSubtags(tag: string): readonly string[] {
+  const subtags = tag.toLowerCase().split(/[-_]/u);
+  if (subtags[0] === "in") subtags[0] = "id";
+  return subtags;
+}
+
+function systemTranslatedLocale(systemLocale: string): TranslatedLocale {
+  const subtags = localeSubtags(systemLocale);
+  const language = subtags[0] ?? "";
+  if (language === "zh") return chineseScript(subtags);
+  if (language === "yue") return subtags.includes("hans") ? "zh" : "zh-Hant";
+  return isTranslatedLocale(language) ? language : "en";
+}
+
 export function resolveLocale(language: AppLanguage, systemLocale: string): TranslatedLocale {
   if (language !== "system") {
     return isTranslatedLocale(language) ? language : "en";
   }
-  const subtag = systemLocale.split("-")[0]?.toLowerCase() ?? "";
-  return isTranslatedLocale(subtag) ? subtag : "en";
+  return systemTranslatedLocale(systemLocale);
 }
 
-/**
- * The locale for numbers and dates, given the same two values.
- *
- * The system preference keeps the computer's own locale, also when the text falls back to English:
- * a computer set to Polish keeps its day-month dates. A chosen language keeps the computer's region
- * only when it is the computer's language, so French on `fr-CA` formats as `fr-CA`.
- */
-export function formatLocale(language: AppLanguage, systemLocale: string): string {
-  const locale = resolveLocale(language, systemLocale);
-  const subtag = systemLocale.split("-")[0]?.toLowerCase() ?? "";
-  if (language !== "system" && subtag !== locale) return locale;
+export function formatLocale(language: AppLanguage, systemLocale: string, hourCycle?: HourCycle): string {
+  return withHourCycle(dateLocale(language, systemLocale), hourCycle);
+}
+
+export function withHourCycle(tag: string, hourCycle: HourCycle | undefined): string {
+  if (!hourCycle) return tag;
   try {
-    return Intl.getCanonicalLocales(systemLocale)[0] ?? locale;
+    return new Intl.Locale(tag, { hourCycle }).toString();
+  } catch {
+    return tag;
+  }
+}
+
+function languageFamily(tag: string): string {
+  const language = localeSubtags(tag)[0] ?? "";
+  return language === "yue" ? "zh" : language;
+}
+
+function withScriptOf(systemTag: string, locale: TranslatedLocale): string {
+  const { hourCycle } = new Intl.DateTimeFormat(systemTag, { hour: "numeric" }).resolvedOptions();
+  const { script } = new Intl.Locale(locale).maximize();
+  return new Intl.Locale(systemTag, { ...(script ? { script } : {}), ...(hourCycle ? { hourCycle } : {}) }).toString();
+}
+
+function dateLocale(language: AppLanguage, systemLocale: string): string {
+  const locale = resolveLocale(language, systemLocale);
+  if (language !== "system" && languageFamily(systemLocale) !== languageFamily(locale)) return locale;
+  const systemTranslated = systemTranslatedLocale(systemLocale);
+  try {
+    const systemTag = Intl.getCanonicalLocales(systemLocale)[0];
+    if (!systemTag) return locale;
+    return systemTranslated === locale ? systemTag : withScriptOf(systemTag, locale);
   } catch {
     return locale;
   }
+}
+
+const RIGHT_TO_LEFT_LOCALES: ReadonlySet<TranslatedLocale> = new Set(["ar", "he"]);
+
+export type LayoutDirection = "ltr" | "rtl";
+
+export function localeDirection(locale: TranslatedLocale): LayoutDirection {
+  return RIGHT_TO_LEFT_LOCALES.has(locale) ? "rtl" : "ltr";
 }

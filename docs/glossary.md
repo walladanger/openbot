@@ -20,8 +20,8 @@ table, IPC channel or product string, or when a term in the code disagrees with 
 - **bot**: do not use for new product code. Keep released names: Team API v1-v3
   `bot`/`botId`/`bots-changed` (`current-agent-keys.ts` translates), `bots.json`, `mailbox.json`,
   `legacy-import:bots:v1`, and readable `~/OpenBot/Bots` path prefixes. Accept `bot-<uuid>` IDs from
-  databases that did not run migration v13. `"first-bot"` is an avatar seed; `BloubBot` and the
-  lucide `Bot` icon are library names.
+  databases that did not run migration v13. `"first-bot"` is an avatar seed. Keep the existing
+  `BloubBot` component and `Bot` icon names.
 - **channel**: the shared multi-agent chat (`ChannelStore`, `ChannelSummary`, `projection_channels`,
   `channel-chats-v1`). **group** is not a product term: it means a sidebar section
   (`SidebarPinnedGroup`, `create_section`), an IPC endpoint group (`IpcEndpointGroup`,
@@ -37,6 +37,12 @@ table, IPC channel or product string, or when a term in the code disagrees with 
   new conversation and asks its teammates. A **messaging thread** is one external conversation (a Slack thread) that one agent
   answers in its own execution thread (`projection_messaging_threads`, `MessagingLink`). A Slack
   channel is a `platformChannelId`, never a **channel**.
+- **OpenBot credits**: prepaid points that an account buys with Stripe Checkout for its own balance
+  or for a server, and that an owner moves between the two (`@openbot/contracts/credits`,
+  `CreditsState`, `CreditServerWallet`, `credits.*` IPC, `v1/me/credits`, D1 `credit_purchases` and
+  `credit_ledger`, Stripe lookup keys `openbot_credits_<n>`). They are not the Stripe customer
+  credit of invite links (`billing-referral.ts`), the usage credits of `usage-credits-v1`, or the media credits of a provider
+  (`mediaCredits`).
 - **server**: a joined team server (`ServerSummary`, `servers:*`), the local Team API host
   (`HostStatus`, `host:*`, `src/main/team-api-server.ts`), the account API (`apps/auth-api`,
   `auth:*`), or an MCP server (`createSdkMcpServer`).
@@ -77,5 +83,6 @@ table, IPC channel or product string, or when a term in the code disagrees with 
 - **shared table**: a table an agent created in the one file every agent shares
   (`~/OpenBot/Shared/Data/agent-data.db`, `SharedTable`, `AgentTables`). `openbot.db` is the
   application's database and holds none of these. **owner**: the agent whose id
-  `openbot_metadata` records for a table, and the only agent that can drop or alter it; every other
-  agent can still read and write its rows, and the user can delete any table in agent settings.
+  `openbot_metadata` records for a table, and the only agent that can drop or alter it while that agent exists;
+  every other agent can still read and write its rows, and the user can delete any table in agent
+  settings.

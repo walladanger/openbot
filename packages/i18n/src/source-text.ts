@@ -1,63 +1,69 @@
+import type { UiAction, UiConfirmBlock, UiConfirmField } from "@openbot/contracts/ui-blocks";
 import type { TranslatedLocale } from "./locale";
 import { createTranslate, type Translate } from "./message";
 import { source as en } from "./messages/en/source";
 import { sourceTranslation } from "./source-catalogs";
+import { type SourceMessages, sourceText } from "./source-english";
 import { createSourceLocalizer } from "./source-matcher";
 
 export type { TranslatedLocale } from "./locale";
+export { type SourceMessages, sourceText } from "./source-english";
 
-/**
- * Text the main process, a host or the team client sends as English, and a screen translates.
- *
- * An error crosses IPC as its message only, and the Team API sends `{ error: message }` to clients
- * of every released version. So the sender keeps writing English, byte for byte what it wrote
- * before, and the screen that shows the text maps it back to its key and renders the reader's
- * language. A remote client then reads its own language, not the host's.
- *
- * `bun run i18n:check` fails when two templates can match the same text, so the first match is the
- * only match.
- */
-export type SourceMessages = typeof en;
-
-/** The English text for a source key. Write it where the code threw a literal before. */
-export const sourceText: Translate<SourceMessages> = createTranslate({
-  source: en,
-  locale: "en",
-  sourceLocale: "en",
-});
+const POOL_SIGN_IN_KEYS: ReadonlySet<string> = new Set<keyof SourceMessages>([
+  "error.provider.poolSignedOut",
+  "error.provider.poolSignedOutNamed",
+]);
 
 const localizer = createSourceLocalizer({ source: en, translation: sourceTranslation });
 
-/**
- * `text` in `locale`, when it is the English of a source key. Anything else - text from an older
- * host, a provider, or a tool - is returned as it is.
- */
 export function localizeSourceText(text: string, locale: TranslatedLocale): string {
-  return localizer.localize(text, locale);
+  return withLocalResetTime(localizer.localize(text, locale), text, locale);
 }
 
-/** Every source key whose English can render `text`. `bun run i18n:check` expects one per template. */
+const UTC_MINUTE = /\b(\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC\b/gu;
+const RESET_TIME: Intl.DateTimeFormatOptions = {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  timeZoneName: "short",
+};
+
+function withLocalResetTime(localized: string, text: string, locale: TranslatedLocale): string {
+  if (!localized.includes(" UTC") || !isPoolSignInText(text)) return localized;
+  return localized.replace(UTC_MINUTE, (_match, day: string, minute: string) =>
+    new Date(`${day}T${minute}:00Z`).toLocaleString(locale, RESET_TIME),
+  );
+}
+
+export function sourceTextValues(text: string, key: keyof SourceMessages): Readonly<Record<string, string>> | null {
+  return localizer.values(text, key);
+}
+
 export function matchingSourceKeys(text: string): readonly string[] {
   return localizer.matchingKeys(text);
 }
 
-/** A plural template is an object of forms, and it always has a placeholder. */
 const templates: Readonly<Record<string, string | Readonly<Record<string, string>>>> = en;
 
-/**
- * True when `text` is the whole English of a source key with no placeholder. Such text holds nothing
- * from a provider, a tool or a path, so a host can send it to every client.
- */
 export function isFixedSourceText(text: string): boolean {
   return matchingSourceKeys(text).some((key) => templates[key] === text);
 }
 
+export function isPoolSignInText(text: string): boolean {
+  return matchingSourceKeys(text).some((key) => POOL_SIGN_IN_KEYS.has(key));
+}
+
+export function* fixedErrorTexts(locale: TranslatedLocale) {
+  const messages = sourceTranslation(locale);
+  if (!messages) return;
+  for (const [key, text] of Object.entries(messages)) {
+    if (key.startsWith("error.") && typeof text === "string" && !text.includes("{")) yield text;
+  }
+}
+
 const sourceTranslators = new Map<TranslatedLocale, Translate<SourceMessages>>();
 
-/**
- * A typed translator over the source keys, for code that picks a key itself, such as an error kind.
- * A language that is not loaded reads English, as in `translateFor`.
- */
 export function sourceTranslateFor(locale: TranslatedLocale): Translate<SourceMessages> {
   const cached = sourceTranslators.get(locale);
   if (cached) return cached;
@@ -66,4 +72,65 @@ export function sourceTranslateFor(locale: TranslatedLocale): Translate<SourceMe
   const translate = createTranslate({ source: en, translation, locale, sourceLocale: "en" });
   sourceTranslators.set(locale, translate);
   return translate;
+}
+
+export function sourceTranslateOnce(locale: TranslatedLocale): Translate<SourceMessages> {
+  return (
+    sourceTranslators.get(locale) ??
+    createTranslate({ source: en, translation: sourceTranslation(locale), locale, sourceLocale: "en" })
+  );
+}
+
+const GMAIL_SEND_TITLE_KEY = "status.agent.gmailSend.title";
+
+const GMAIL_SEND_FIELD_KEYS = [
+  "status.agent.gmailSend.from",
+  "status.agent.gmailSend.to",
+  "status.agent.gmailSend.cc",
+  "status.agent.gmailSend.bcc",
+  "status.agent.gmailSend.subject",
+  "status.agent.gmailSend.attachments",
+] as const satisfies readonly (keyof SourceMessages)[];
+
+type GmailSendLabelKey =
+  | (typeof GMAIL_SEND_FIELD_KEYS)[number]
+  | "status.agent.gmailSend.send"
+  | "status.agent.gmailSend.cancel";
+
+const GMAIL_SEND_ACTION_KEYS: ReadonlyMap<string, GmailSendLabelKey> = new Map([
+  ["send", "status.agent.gmailSend.send"],
+  ["cancel", "status.agent.gmailSend.cancel"],
+]);
+
+function gmailSendFieldKey(field: UiConfirmField): GmailSendLabelKey | undefined {
+  if ("select" in field) return undefined;
+  return GMAIL_SEND_FIELD_KEYS.find((key) => sourceText(key) === field.label);
+}
+
+function gmailSendActionKey(action: UiAction): GmailSendLabelKey | undefined {
+  const key = GMAIL_SEND_ACTION_KEYS.get(action.id);
+  return key && sourceText(key) === action.label ? key : undefined;
+}
+
+function isGmailSendCard(spec: UiConfirmBlock): boolean {
+  return (
+    spec.title === sourceText(GMAIL_SEND_TITLE_KEY) &&
+    spec.actions.length === GMAIL_SEND_ACTION_KEYS.size &&
+    spec.actions.every((action) => gmailSendActionKey(action) !== undefined) &&
+    (spec.fields ?? []).every((field) => gmailSendFieldKey(field) !== undefined)
+  );
+}
+
+export function localizeGmailSendCard(spec: UiConfirmBlock, locale: TranslatedLocale): UiConfirmBlock {
+  if (locale === "en" || !isGmailSendCard(spec)) return spec;
+  const translate = sourceTranslateFor(locale);
+  const label = (text: string, key: GmailSendLabelKey | undefined) => (key ? translate(key) : text);
+  return {
+    ...spec,
+    title: translate(GMAIL_SEND_TITLE_KEY),
+    ...(spec.fields
+      ? { fields: spec.fields.map((field) => ({ ...field, label: label(field.label, gmailSendFieldKey(field)) })) }
+      : {}),
+    actions: spec.actions.map((action) => ({ ...action, label: label(action.label, gmailSendActionKey(action)) })),
+  };
 }

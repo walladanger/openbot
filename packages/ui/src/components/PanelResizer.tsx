@@ -6,7 +6,7 @@ import { createPointerDrag } from "./createPointerDrag";
 interface PanelResizerProps {
   label: string;
   controls: string;
-  direction: "left" | "right";
+  direction: "left" | "right" | "bottom";
   value: number;
   defaultValue: number;
   min: number;
@@ -77,7 +77,6 @@ export function PanelResizer(props: PanelResizerProps) {
     const resizeTarget = props.onParentResize ? handle?.parentElement?.parentElement : handle?.parentElement;
     if (resizeTarget) {
       parentResizeObserver = new ResizeObserver(enforceBounds);
-      // Observe outer size only: inner padding changes must not reset a drag.
       parentResizeObserver.observe(resizeTarget, { box: "border-box" });
     }
     return () => {
@@ -87,19 +86,40 @@ export function PanelResizer(props: PanelResizerProps) {
     };
   });
 
+  const vertical = props.direction === "bottom";
+  const panelSide = (): "left" | "right" | "bottom" => {
+    if (props.direction === "bottom") return "bottom";
+    if (!handle || getComputedStyle(handle).direction !== "rtl") return props.direction;
+    return props.direction === "left" ? "right" : "left";
+  };
+
   let dragStartValue = 0;
-  const fromDelta = (delta: number) => dragStartValue + (props.direction === "left" ? delta : -delta);
+  let dragSide: "left" | "right" | "bottom" = "left";
+  const fromDelta = (delta: number) => dragStartValue + (dragSide === "left" ? delta : -delta);
+  const keepsPreferredValue = (value: number, shown: number) =>
+    props.onParentResize !== undefined && resolve(value).value === shown;
+  const moveTo = (value: number) => {
+    if (!keepsPreferredValue(value, props.value)) resize(value);
+  };
   const drag = createPointerDrag({
-    axis: "x",
+    axis: vertical ? "y" : "x",
     rootClass: "panel-resizing",
     onStart: () => {
       dragStartValue = displayedValue();
+      dragSide = panelSide();
     },
-    onMove: (delta) => resize(fromDelta(delta)),
-    onEnd: (delta) => commit(fromDelta(delta)),
+    onMove: (delta) => moveTo(fromDelta(delta)),
+    onEnd: (delta) => {
+      const value = fromDelta(delta);
+      if (keepsPreferredValue(value, dragStartValue)) moveTo(value);
+      else commit(value);
+    },
   });
 
   const handleKeyDown = (event: KeyboardEvent) => {
+    const side = panelSide();
+    const growKey = side === "bottom" ? "ArrowUp" : side === "left" ? "ArrowRight" : "ArrowLeft";
+    const shrinkKey = side === "bottom" ? "ArrowDown" : side === "left" ? "ArrowLeft" : "ArrowRight";
     let next: number | undefined;
     if (event.key === "Home") {
       event.preventDefault();
@@ -110,14 +130,14 @@ export function PanelResizer(props: PanelResizerProps) {
       });
       return;
     } else if (event.key === "End") next = maximum();
-    else if (event.key === "ArrowRight" && props.snap?.compact) next = props.min;
-    else if (event.key === "ArrowLeft" && props.snap && props.value <= props.min) {
+    else if (event.key === growKey && props.snap?.compact) next = props.min;
+    else if (event.key === shrinkKey && props.snap && props.value <= props.min) {
       event.preventDefault();
       event.stopPropagation();
       withoutTransition(() => props.snap?.onCompactChange(true));
       return;
-    } else if (event.key === "ArrowLeft") next = props.value + (props.direction === "right" ? 12 : -12);
-    else if (event.key === "ArrowRight") next = props.value + (props.direction === "left" ? 12 : -12);
+    } else if (event.key === growKey) next = props.value + 12;
+    else if (event.key === shrinkKey) next = props.value - 12;
     if (next === undefined) return;
     event.preventDefault();
     event.stopPropagation();
@@ -127,11 +147,11 @@ export function PanelResizer(props: PanelResizerProps) {
   return (
     <hr
       ref={(element) => (handle = element)}
-      class={`panel-resizer no-drag ${drag.isDragging() ? "panel-resizer-active" : ""} ${props.class ?? ""}`}
+      class={`panel-resizer no-drag ${vertical ? "panel-resizer-vertical" : ""} ${drag.isDragging() ? "panel-resizer-active" : ""} ${props.class ?? ""}`}
       tabindex={0}
       aria-label={props.label}
       aria-controls={props.controls}
-      aria-orientation="vertical"
+      aria-orientation={vertical ? "horizontal" : "vertical"}
       aria-valuemin={props.snap?.compactValue ?? props.min}
       aria-valuemax={maximum()}
       aria-valuenow={displayedValue()}

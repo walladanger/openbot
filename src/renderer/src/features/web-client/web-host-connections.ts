@@ -1,32 +1,47 @@
 import {
   type AgentEvent,
   type AgentNotificationLevelsSnapshot,
+  type ChannelSummary,
   type ClientAgentSummary,
   isClientAgentSummary,
+  type NotificationRules,
+  type RemoveNotificationExceptionInput,
   type ServerNotificationLevel,
   type SetAgentNotificationLevelInput,
+  type SetNotificationDefaultsInput,
+  type SetNotificationExceptionInput,
   type TeamRealtimeEvent,
 } from "@openbot/contracts/ipc";
 import { guardedListDecoder } from "@openbot/contracts/ipc-decoding";
 import { TEAM_API_ROUTES } from "@openbot/contracts/team-api-routes";
 import { AGENT_NOTIFICATION_LEVELS_CAPABILITY } from "@openbot/contracts/team-protocol/agent-notification-levels-v1";
-import { teamProtocolUpdateDirection } from "@openbot/contracts/team-protocol/v1";
-import { TEAM_PROTOCOL_V3 } from "@openbot/contracts/team-protocol/v3";
-import { decodeTeamProtocolSupportV9 } from "@openbot/contracts/team-protocol/v9";
+import { supportsTeamCapability } from "@openbot/contracts/team-protocol/current";
+import { FOLLOW_UPS_CAPABILITY } from "@openbot/contracts/team-protocol/follow-ups-v1";
+import { NOTIFICATION_RULES_CAPABILITY } from "@openbot/contracts/team-protocol/notification-rules-v1";
+import { ASSISTANCE_CAPABILITY } from "@openbot/contracts/team-protocol/proactive-assistance-v1";
+import { SERVER_SAFE_MODE_CAPABILITY } from "@openbot/contracts/team-protocol/server-safe-mode-v1";
+import { SYNC_CAPABILITY } from "@openbot/contracts/team-protocol/sync-v1";
 import { runTeamEffect } from "@openbot/team-client";
 import { agentEventCanNotify } from "@openbot/team-client/agent-notifications";
+import { type AgentsSync, createAgentsSync } from "@openbot/team-client/client-sync";
 import type { RemoteTeamHost } from "@openbot/team-client/remote-directory";
 import type { createRemoteTeamPeer, RemoteTeamPeerActions } from "@openbot/team-client/remote-peer";
 import { createRemoteConnectionRecovery } from "@openbot/team-client/remote-recovery";
 import {
   listAgentNotificationLevels,
+  readNotificationRules,
+  removeNotificationException,
   setAgentNotificationLevel,
+  setNotificationDefaults,
+  setNotificationException,
   setOwnServerNotificationLevel,
 } from "@openbot/team-client/team-admin-requests";
-import type { TeamApiRequest } from "@openbot/team-client/team-api-requests";
+import { type TeamApiRequest, teamChannelsApi } from "@openbot/team-client/team-api-requests";
 import { currentText } from "@openbot/ui/text";
 import { referenceFrom } from "@openbot/user-errors";
 import { Effect } from "effect";
+import { agentPictureDataUrl, agentPicturePath, keepSavedAgentPictures, readAgentPicture } from "./web-agent-pictures";
+import { readWebHostCompatibility } from "./web-host-compatibility";
 import {
   type acquireWebHostLock,
   decodeWebHostTabMessage,
@@ -34,21 +49,25 @@ import {
   type WebHostTabMessage,
 } from "./web-host-lock";
 
-/** After another tab asks for a host, this tab does not ask for its lock again for this long. */
 const RELEASED_HOST_REST_MS = 30_000;
+const AGENTS_SYNC_WAIT_MS = 5_000;
 
 type Peer = ReturnType<typeof createRemoteTeamPeer>;
 type PeerActions = Parameters<typeof createRemoteTeamPeer>[0];
+export type WebHostCompatibility = Awaited<ReturnType<typeof readWebHostCompatibility>>;
 
-/** A live status connection that the opened host takes over, with the host's tab lock. */
 interface WebHostHandover {
   peer: Peer;
-  /** Set `current` to the opened host's actions: the status connection no longer hears the peer. */
   actions: PeerActions;
   releaseLock: () => void;
+  compatibility: WebHostCompatibility;
+  agentsSync: AgentsSync | null;
 }
 
-/** A host request that failed. `reference` names the status or the transport failure. */
+export interface WebHostDemotion extends WebHostHandover {
+  host: RemoteTeamHost;
+}
+
 export class WebHostRequestError extends Error {
   constructor(
     message: string,
@@ -65,20 +84,17 @@ interface HostEntry {
   peer: Peer | null;
   actions: PeerActions | null;
   recovery: ReturnType<typeof createRemoteConnectionRecovery> | null;
-  /** The connect command in progress. Its bootstrap can still end the session after `dispose`. */
   connecting: Promise<unknown> | null;
-  /** Session ends in progress. The peer starts some without waiting, for example after a protocol error. */
   endingSessions: Set<Promise<void>>;
   incompatible: boolean;
-  /** The capabilities of the host, or null until it has answered on this connection. */
   capabilities: readonly string[] | null;
-  /** The host's agents, for the name and the notification switch of an event's agent. */
+  compatibility: WebHostCompatibility | null;
   agents: ClientAgentSummary[];
-  /** Counts `agents-changed` events, so a list read that started before one is dropped. */
   agentsRevision: number;
+  agentsSync: AgentsSync | null;
+  agentsStop: (() => void) | null;
 }
 
-/** The events of a host that this tab has not opened that a notification can show or withdraw. */
 export type WebHostNotice = Extract<
   AgentEvent,
   {
@@ -89,80 +105,85 @@ export type WebHostNotice = Extract<
       | "turn-completed"
       | "error"
       | "agent-input-resolved"
-      | "browser-takeover-resolved";
+      | "browser-takeover-resolved"
+      | "runtime-snapshot"
+      | "follow-ups-changed"
+      | "agent-access-changed"
+      | "usage-limit-reached";
   }
 >;
 
-/** Whether a host event can show a notification, or resolves the request of one. */
-export function isWebHostNotice(event: AgentEvent | TeamRealtimeEvent): event is WebHostNotice {
+function isWebHostNotice(event: AgentEvent | TeamRealtimeEvent): event is WebHostNotice {
   return (
-    agentEventCanNotify(event) || event.type === "agent-input-resolved" || event.type === "browser-takeover-resolved"
+    agentEventCanNotify(event) ||
+    event.type === "agent-input-resolved" ||
+    event.type === "browser-takeover-resolved" ||
+    event.type === "runtime-snapshot" ||
+    event.type === "follow-ups-changed" ||
+    event.type === "agent-access-changed" ||
+    event.type === "usage-limit-reached"
   );
 }
 
+export function webHostNotice(event: AgentEvent | TeamRealtimeEvent): WebHostNotice | null {
+  if (event.type === "thread-turn-completed") return event.routine ? event.turn : null;
+  return isWebHostNotice(event) ? event : null;
+}
+
 export interface WebHostConnections {
-  /** The hosts of the account. Every host that this tab has not opened gets a status connection. */
   setHosts(hosts: readonly RemoteTeamHost[]): void;
-  /** The host this tab opens, or null. Resolves when its status connection has ended. */
   select(hostId: string | null): Promise<void>;
-  /**
-   * Takes the online status connection of a host that this tab opens, with its lock, so the open needs
-   * no new session or path. Returns null when the host has no online status connection. Call before `select`.
-   */
+  demote(demoted: WebHostDemotion): boolean;
   handOver(hostId: string): WebHostHandover | null;
-  /** Whether this tab holds the lock of the opened host. Only then does it speak for that host. */
   holdSelected(hostId: string, held: boolean): void;
-  /** The state of the opened host, for the other tabs. */
   reportSelected(hostId: string, state: WebHostState): void;
   refresh(): void;
-  /**
-   * The user's own level for each agent of a host that this tab has not opened. A host without
-   * `agent-notification-levels-v1` has none. Rejects while the host has no connection.
-   */
+  hostPresence(hostId: string, online: boolean): void;
+  hostPresenceCleared(hostId: string): void;
   agentNotificationLevels(hostId: string): Promise<AgentNotificationLevelsSnapshot>;
-  /**
-   * The agents and the user's own levels of a host that this tab has not opened, for the notification
-   * settings. `levels` is null on a host without `agent-notification-levels-v1`.
-   */
+  followUpRequest(hostId: string, assistance?: boolean): TeamApiRequest | undefined;
   notificationSettings(hostId: string): Promise<WebHostNotificationSettings>;
-  /** Sets the user's own level for one agent of a host that this tab has not opened. */
+  agentPicture(hostId: string, agentId: string, source: string): Promise<string>;
   setAgentNotificationLevel(
     hostId: string,
     input: SetAgentNotificationLevelInput,
   ): Promise<AgentNotificationLevelsSnapshot>;
-  /** Sets the user's own level of a host that this tab has not opened, for all of their devices. */
   setOwnServerNotificationLevel(
     hostId: string,
     level: ServerNotificationLevel | null,
   ): Promise<AgentNotificationLevelsSnapshot>;
+  notificationRules(hostId: string): Promise<NotificationRules | null>;
+  notificationRulesSettings(hostId: string): Promise<WebHostNotificationRules>;
+  setNotificationDefaults(hostId: string, input: SetNotificationDefaultsInput): Promise<NotificationRules>;
+  setNotificationException(hostId: string, input: SetNotificationExceptionInput): Promise<NotificationRules>;
+  removeNotificationException(hostId: string, input: RemoveNotificationExceptionInput): Promise<NotificationRules>;
   dispose(): Promise<void>;
 }
 
-/** What the notification settings show for one host. `levels` is null when the host keeps none. */
 export interface WebHostNotificationSettings {
   agents: ClientAgentSummary[];
   levels: AgentNotificationLevelsSnapshot | null;
 }
 
-/**
- * One status connection for each host that this tab has not opened, as the mobile app keeps one for
- * each server. A connection holds the host's tab lock, so one browser has at most one peer for each
- * host; the tabs share one logical session for it. Other tabs learn the state from the channel.
- */
+export interface WebHostNotificationRules {
+  agents: ClientAgentSummary[];
+  channels: ChannelSummary[];
+  rules: NotificationRules | null;
+}
+
 export function createWebHostConnections(options: {
   accountId: string;
   channel: BroadcastChannel;
   actions: Pick<RemoteTeamPeerActions, "getBootstrap" | "endSession">;
   createPeer: typeof createRemoteTeamPeer;
-  /** The opened host's peer options apart from `waitForHost`, so a status connection can become it. */
-  peerOptions?: Pick<NonNullable<Parameters<typeof createRemoteTeamPeer>[1]>, "hostProtocols">;
+  peerOptions?: Pick<
+    NonNullable<Parameters<typeof createRemoteTeamPeer>[1]>,
+    "hostProtocols" | "clientProtocol" | "clientKind" | "wireSavings" | "conditionalReads" | "syncOnlyReload"
+  >;
   acquireHostLock: typeof acquireWebHostLock;
-  /** Throws when the host identity differs from the pinned one. */
   pinHostKey(host: RemoteTeamHost): void;
   onState(hostId: string, state: WebHostState): void;
-  /** The host revoked the session. The membership may have ended. */
   onSessionRevoked(): void;
-  /** An event of a host this tab has not opened, with the host's agents, for a notification. */
   onNotice?(hostId: string, event: WebHostNotice, agents: ClientAgentSummary[]): void;
 }): WebHostConnections {
   const { channel } = options;
@@ -177,9 +198,7 @@ export function createWebHostConnections(options: {
   function post(message: WebHostTabMessage): void {
     try {
       channel.postMessage(message);
-    } catch {
-      // A closed channel only costs the other tabs a state.
-    }
+    } catch {}
   }
   function setState(hostId: string, state: WebHostState, local = true): void {
     if (states.get(hostId) === state) return;
@@ -191,8 +210,8 @@ export function createWebHostConnections(options: {
     return Boolean(entries.get(hostId)?.releaseLock) || (selected?.hostId === hostId && selected.held);
   }
 
-  function start(host: RemoteTeamHost): void {
-    const entry: HostEntry = {
+  function newEntry(host: RemoteTeamHost): HostEntry {
+    return {
       host,
       stop: new AbortController(),
       releaseLock: null,
@@ -203,9 +222,16 @@ export function createWebHostConnections(options: {
       endingSessions: new Set(),
       incompatible: false,
       capabilities: null,
+      compatibility: null,
       agents: [],
       agentsRevision: 0,
+      agentsSync: null,
+      agentsStop: null,
     };
+  }
+
+  function start(host: RemoteTeamHost): void {
+    const entry = newEntry(host);
     entries.set(host.hostId, entry);
     options.acquireHostLock(options.accountId, host.hostId, { wait: entry.stop.signal }).then(
       (release) => {
@@ -220,9 +246,77 @@ export function createWebHostConnections(options: {
     );
   }
 
-  function connect(entry: HostEntry): void {
+  function adopt(demoted: WebHostDemotion): boolean {
+    const { host } = demoted;
+    const listed = hosts.find((item) => item.hostId === host.hostId);
+    if (
+      disposed ||
+      !listed ||
+      listed.hidden === true ||
+      listed.devicePublicKey !== host.devicePublicKey ||
+      selected?.hostId === host.hostId ||
+      entries.has(host.hostId) ||
+      (restingUntil.get(host.hostId) ?? 0) > Date.now()
+    )
+      return false;
+    const entry = newEntry(listed);
+    entry.releaseLock = demoted.releaseLock;
+    entry.compatibility = demoted.compatibility;
+    entries.set(host.hostId, entry);
+    demoted.peer.setWaitForHost(true);
+    if (demoted.agentsSync) watchAgents(entry, demoted.agentsSync);
+    connect(entry, demoted);
+    return true;
+  }
+
+  function orderedAgents(previous: readonly ClientAgentSummary[], values: readonly ClientAgentSummary[]) {
+    const rank = new Map(previous.map((agent, index) => [agent.id, index] as const));
+    const place = (agent: ClientAgentSummary) => rank.get(agent.id) ?? rank.size;
+    return [...values].sort((left, right) => place(left) - place(right));
+  }
+
+  function dropAgentsSync(entry: HostEntry): void {
+    entry.agentsStop?.();
+    entry.agentsSync?.client.dispose();
+    entry.agentsStop = null;
+    entry.agentsSync = null;
+  }
+
+  function watchAgents(entry: HostEntry, agentsSync: AgentsSync): void {
+    entry.agentsSync = agentsSync;
+    const { agents } = agentsSync;
+    const changed = () => {
+      if (entries.get(entry.host.hostId) !== entry || entry.agentsSync !== agentsSync) return;
+      const status = agents.status();
+      if (status === "unavailable") {
+        dropAgentsSync(entry);
+        void readAgents(entry);
+        return;
+      }
+      if (status !== "synced") return;
+      entry.agents = orderedAgents(entry.agents, agents.values());
+      entry.agentsRevision += 1;
+    };
+    entry.agentsStop = agents.subscribe(changed);
+    changed();
+  }
+
+  function refreshAgents(entry: HostEntry, peer: Peer): void {
+    if (!options.onNotice) return;
+    if (!entry.capabilities?.includes(SYNC_CAPABILITY)) {
+      void readAgents(entry);
+      return;
+    }
+    if (entry.agentsSync) entry.agentsSync.client.resubscribe();
+    else
+      watchAgents(
+        entry,
+        createAgentsSync((message) => peer.sendSync(message)),
+      );
+  }
+
+  function connect(entry: HostEntry, reuse?: { peer: Peer; actions: PeerActions }): void {
     const { host } = entry;
-    // The peer's code goes with its text, so the recovery keeps both.
     const failed = (message: string | null | undefined, reference: string | undefined) =>
       new WebHostRequestError(message ?? currentText().t("webClient.error.connectionUnavailable"), reference ?? null);
     const actions: PeerActions = {
@@ -239,26 +333,34 @@ export function createWebHostConnections(options: {
         },
         async onConnectionUpdate(update) {
           if (entries.get(host.hostId) !== entry) return;
-          // A resync can follow lost events, an `agents-changed` among them.
-          if (update.state === "online" && update.resync && !entry.incompatible && options.onNotice)
-            void readAgents(entry);
+          if (update.state === "online" && update.resync && !entry.incompatible && entry.capabilities)
+            refreshAgents(entry, peer);
+          if (update.hostOffline) setState(host.hostId, "offline");
           if (update.state !== "offline") return;
+          entry.agentsSync?.client.pause();
           if (update.code === "session_revoked") options.onSessionRevoked();
           if (update.code === "protocol_error") entry.recovery?.suspend(failed(update.message, update.reference));
           else entry.recovery?.offline(failed(update.message, update.reference));
         },
-        // A status connection shows no workspace. It reads only the events that a notification needs.
         async onTeamEvent(_hostId, event) {
           if (entries.get(host.hostId) !== entry) return;
           if (event.type === "agents-changed") {
             entry.agents = event.agents;
             entry.agentsRevision += 1;
-          } else if (isWebHostNotice(event)) options.onNotice?.(host.hostId, event, entry.agents);
+          } else {
+            const notice = webHostNotice(event);
+            if (notice) options.onNotice?.(host.hostId, notice, entry.agents);
+          }
+        },
+        async onSyncEvent(_hostId, event) {
+          if (entries.get(host.hostId) === entry) entry.agentsSync?.client.receive(event);
         },
       },
     };
-    const peer = options.createPeer(actions, options.peerOptions);
-    entry.actions = actions;
+    if (reuse) reuse.actions.current = actions.current;
+    const peerActions = reuse?.actions ?? actions;
+    const peer = reuse?.peer ?? options.createPeer(peerActions, { ...options.peerOptions, waitForHost: true });
+    entry.actions = peerActions;
     entry.peer = peer;
     const recovery = createRemoteConnectionRecovery(
       async () => {
@@ -279,26 +381,34 @@ export function createWebHostConnections(options: {
         entry.connecting = connecting;
         const connected = await connecting;
         if (!connected.ok) throw failed(connected.error, connected.reference);
-        const response = await peer.execute({
-          id: crypto.randomUUID(),
-          type: "request",
-          method: "GET",
-          path: TEAM_API_ROUTES.compatibility,
-          body: {},
-        });
-        if (!response.ok || (response.status ?? 500) >= 400)
-          throw failed(
-            response.error,
-            response.status === undefined ? response.reference : (referenceFrom("http", response.status) ?? undefined),
-          );
-        const support = decodeTeamProtocolSupportV9(response.body);
-        // The same rule as opening the host, so the rail and the open agree.
-        if (teamProtocolUpdateDirection({ minimum: TEAM_PROTOCOL_V3, maximum: TEAM_PROTOCOL_V3 }, support.protocol)) {
+        const known = connected.kept === true ? entry.compatibility : null;
+        const compatibility =
+          known ??
+          (await readWebHostCompatibility(async () => {
+            const response = await peer.execute({
+              id: crypto.randomUUID(),
+              type: "request",
+              method: "GET",
+              path: TEAM_API_ROUTES.compatibility,
+              body: {},
+            });
+            if (!response.ok || (response.status ?? 500) >= 400)
+              throw failed(
+                response.error,
+                response.status === undefined
+                  ? response.reference
+                  : (referenceFrom("http", response.status) ?? undefined),
+              );
+            return response.body;
+          }));
+        entry.compatibility = compatibility;
+        const { support, negotiated } = compatibility;
+        if (negotiated.update || support.capabilities.includes(SERVER_SAFE_MODE_CAPABILITY)) {
           entry.incompatible = true;
           recovery.suspend();
         } else {
           entry.capabilities = support.capabilities;
-          if (options.onNotice) void readAgents(entry);
+          if (!known || !agentsLive(entry)) refreshAgents(entry, peer);
         }
       },
       () => undefined,
@@ -319,11 +429,9 @@ export function createWebHostConnections(options: {
       },
     );
     entry.recovery = recovery;
-    // Unlike mobile, a hidden tab keeps retrying: it holds the lock, so no other tab can take its place.
     recovery.setActive(true);
   }
 
-  /** A Team API request on the status connection of a host. Throws while the host has no connection. */
   function hostRequest(hostId: string): { entry: HostEntry; request: TeamApiRequest } {
     const entry = entries.get(hostId);
     const peer = entry?.peer;
@@ -341,7 +449,13 @@ export function createWebHostConnections(options: {
     return { entry, request };
   }
 
-  /** The status stays online without the list. Notifications then wait for the next `agents-changed`. */
+  function rulesRequest(hostId: string): { entry: HostEntry; request: TeamApiRequest } {
+    const found = hostRequest(hostId);
+    if (!found.entry.capabilities?.includes(NOTIFICATION_RULES_CAPABILITY))
+      throw new Error(currentText().t("error.team.notificationRulesUnsupported"));
+    return found;
+  }
+
   async function readAgents(entry: HostEntry): Promise<void> {
     const revision = entry.agentsRevision;
     try {
@@ -353,12 +467,36 @@ export function createWebHostConnections(options: {
         body: {},
       });
       if (entries.get(entry.host.hostId) !== entry || !response?.ok || (response.status ?? 500) >= 400) return;
-      // An `agents-changed` that arrived during the read is newer than the read.
       if (entry.agentsRevision !== revision) return;
       entry.agents = guardedListDecoder(isClientAgentSummary, "teammates")(response.body);
-    } catch {
-      // As above: the status does not depend on the list.
-    }
+    } catch {}
+  }
+
+  function agentsLive(entry: HostEntry): boolean {
+    const status = entry.agentsSync?.agents.status();
+    return status === "synced" || status === "syncing";
+  }
+
+  function agentsKnown(entry: HostEntry): boolean {
+    return entry.agents.length > 0 || entry.agentsSync?.agents.status() === "synced";
+  }
+
+  async function settleAgents(entry: HostEntry): Promise<void> {
+    const handle = entry.agentsSync?.agents;
+    if (agentsKnown(entry)) return;
+    if (handle?.status() === "syncing")
+      await new Promise<void>((done) => {
+        const finish = () => {
+          clearTimeout(timer);
+          stop();
+          done();
+        };
+        const timer = setTimeout(finish, AGENTS_SYNC_WAIT_MS);
+        const stop = handle.subscribe(() => {
+          if (handle.status() !== "syncing") finish();
+        });
+      });
+    if (!agentsKnown(entry)) await readAgents(entry);
   }
 
   async function stop(hostId: string): Promise<void> {
@@ -367,10 +505,9 @@ export function createWebHostConnections(options: {
     entries.delete(hostId);
     entry.stop.abort();
     entry.recovery?.dispose();
+    dropAgentsSync(entry);
     try {
       await entry.peer?.dispose();
-      // A bootstrap that was still pending ends its session when it returns. The tab that asked for the
-      // host would reuse that session, so the lock waits for it.
       await entry.connecting?.catch(() => undefined);
       await Promise.allSettled([...entry.endingSessions]);
     } finally {
@@ -383,12 +520,17 @@ export function createWebHostConnections(options: {
     const listed = new Map(hosts.map((host) => [host.hostId, host]));
     for (const [hostId, entry] of entries) {
       const host = listed.get(hostId);
-      if (!host || hostId === selected?.hostId || host.devicePublicKey !== entry.host.devicePublicKey)
+      if (
+        !host ||
+        host.hidden === true ||
+        hostId === selected?.hostId ||
+        host.devicePublicKey !== entry.host.devicePublicKey
+      )
         void stop(hostId);
     }
     const now = Date.now();
     for (const host of hosts) {
-      if (host.hostId === selected?.hostId || entries.has(host.hostId)) continue;
+      if (host.hidden === true || host.hostId === selected?.hostId || entries.has(host.hostId)) continue;
       if ((restingUntil.get(host.hostId) ?? 0) > now) continue;
       restingUntil.delete(host.hostId);
       start(host);
@@ -407,7 +549,6 @@ export function createWebHostConnections(options: {
     } else if (message.type === "state") {
       if (!holds(message.hostId)) setState(message.hostId, message.state, false);
     } else if ((message.type === "release" || message.type === "take") && entries.has(message.hostId)) {
-      // Also leave the queue: a queued request here would take the lock before the tab that asked.
       restingUntil.set(message.hostId, Date.now() + RELEASED_HOST_REST_MS);
       const timer = setTimeout(() => {
         restTimers.delete(timer);
@@ -431,26 +572,35 @@ export function createWebHostConnections(options: {
     async select(hostId) {
       const previous = selected?.hostId ?? null;
       selected = hostId === null ? null : { hostId, state: "connecting", held: false };
-      if (hostId !== null) await stop(hostId);
-      if (previous !== hostId) {
-        // Its status connection reports again once it holds the lock.
-        if (previous) {
-          states.delete(previous);
-          options.onState(previous, "unknown");
-        }
-        sync();
+      if (previous !== hostId && previous) {
+        states.delete(previous);
+        options.onState(previous, "unknown");
       }
+      if (hostId !== null) await stop(hostId);
+      if (previous !== hostId) sync();
     },
+    demote: adopt,
     handOver(hostId) {
       const entry = entries.get(hostId);
-      const { peer, actions, releaseLock } = entry ?? {};
-      if (!entry || !peer || !actions || !releaseLock || !entry.capabilities || states.get(hostId) !== "online")
+      const { peer, actions, releaseLock, compatibility } = entry ?? {};
+      if (
+        !entry ||
+        !peer ||
+        !actions ||
+        !releaseLock ||
+        !compatibility ||
+        !entry.capabilities ||
+        states.get(hostId) !== "online"
+      )
         return null;
-      // The peer keeps its session and path. Its own session ends still finish before it reconnects.
       entries.delete(hostId);
       entry.stop.abort();
       entry.recovery?.dispose();
-      return { peer, actions, releaseLock };
+      entry.agentsStop?.();
+      const { agentsSync } = entry;
+      entry.agentsStop = null;
+      entry.agentsSync = null;
+      return { peer, actions, releaseLock, compatibility, agentsSync };
     },
     holdSelected(hostId, held) {
       if (selected?.hostId !== hostId || selected.held === held) return;
@@ -460,25 +610,51 @@ export function createWebHostConnections(options: {
     reportSelected(hostId, state) {
       if (selected?.hostId !== hostId || selected.state === state) return;
       selected.state = state;
-      // A tab whose open failed does not hold the host, so another tab speaks for it.
       if (selected.held) post({ type: "state", hostId, state });
     },
     refresh() {
       for (const entry of entries.values()) entry.recovery?.refresh();
+    },
+    hostPresence(hostId, online) {
+      const recovery = entries.get(hostId)?.recovery;
+      if (!recovery) return;
+      if (online) recovery.hostOnline();
+      else if (recovery.hostOffline()) setState(hostId, "offline");
+    },
+    hostPresenceCleared(hostId) {
+      entries.get(hostId)?.recovery?.hostPresenceCleared();
     },
     async agentNotificationLevels(hostId) {
       const { entry, request } = hostRequest(hostId);
       if (!entry.capabilities?.includes(AGENT_NOTIFICATION_LEVELS_CAPABILITY)) return { server: null, agents: [] };
       return runTeamEffect(listAgentNotificationLevels(request).pipe(Effect.mapError((error) => error.cause)));
     },
+    followUpRequest(hostId, assistance) {
+      const entry = entries.get(hostId);
+      return entry?.peer &&
+        supportsTeamCapability(entry.capabilities ?? [], assistance ? ASSISTANCE_CAPABILITY : FOLLOW_UPS_CAPABILITY)
+        ? hostRequest(hostId).request
+        : undefined;
+    },
     async notificationSettings(hostId) {
       const { entry, request } = hostRequest(hostId);
-      // The status connection reads the list once; a read that failed then is made again here.
-      if (entry.agents.length === 0) await readAgents(entry);
+      await settleAgents(entry);
+      if (entry.agents.length > 0)
+        void keepSavedAgentPictures(
+          options.accountId,
+          hostId,
+          entry.agents.map((agent) => agent.id),
+        );
       const levels = entry.capabilities?.includes(AGENT_NOTIFICATION_LEVELS_CAPABILITY)
         ? await runTeamEffect(listAgentNotificationLevels(request).pipe(Effect.mapError((error) => error.cause)))
         : null;
       return { agents: entry.agents, levels };
+    },
+    async agentPicture(hostId, agentId, source) {
+      const { request } = hostRequest(hostId);
+      return readAgentPicture(options.accountId, hostId, agentId, source, () =>
+        request("GET", agentPicturePath(agentId, source), agentPictureDataUrl),
+      );
     },
     async setAgentNotificationLevel(hostId, input) {
       const { entry, request } = hostRequest(hostId);
@@ -491,6 +667,36 @@ export function createWebHostConnections(options: {
       if (!entry.capabilities?.includes(AGENT_NOTIFICATION_LEVELS_CAPABILITY))
         throw new Error(currentText().t("error.team.agentNotificationLevelsUnsupported"));
       return runTeamEffect(setOwnServerNotificationLevel(request, level).pipe(Effect.mapError((error) => error.cause)));
+    },
+    async notificationRules(hostId) {
+      const { entry, request } = hostRequest(hostId);
+      if (!entry.capabilities?.includes(NOTIFICATION_RULES_CAPABILITY)) return null;
+      return runTeamEffect(readNotificationRules(request).pipe(Effect.mapError((error) => error.cause)));
+    },
+    async notificationRulesSettings(hostId) {
+      const { entry, request } = hostRequest(hostId);
+      if (!entry.capabilities?.includes(NOTIFICATION_RULES_CAPABILITY))
+        return { agents: [], channels: [], rules: null };
+      await settleAgents(entry);
+      const [rules, channels] = await Promise.all([
+        runTeamEffect(readNotificationRules(request).pipe(Effect.mapError((error) => error.cause))),
+        teamChannelsApi(request)
+          .listChannels()
+          .catch((): ChannelSummary[] => []),
+      ]);
+      return { agents: entry.agents, channels, rules };
+    },
+    async setNotificationDefaults(hostId, input) {
+      const { request } = rulesRequest(hostId);
+      return runTeamEffect(setNotificationDefaults(request, input).pipe(Effect.mapError((error) => error.cause)));
+    },
+    async setNotificationException(hostId, input) {
+      const { request } = rulesRequest(hostId);
+      return runTeamEffect(setNotificationException(request, input).pipe(Effect.mapError((error) => error.cause)));
+    },
+    async removeNotificationException(hostId, input) {
+      const { request } = rulesRequest(hostId);
+      return runTeamEffect(removeNotificationException(request, input).pipe(Effect.mapError((error) => error.cause)));
     },
     async dispose() {
       disposed = true;

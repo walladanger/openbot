@@ -25,12 +25,15 @@ const chiefMemories: AgentMemory[] = [
     "manual",
     "2026-10-29T08:10:00.000Z",
   ),
-  memory(
-    "x-workflow",
-    'X workflow: read mentions only through the "Mentions Monitor" deck. Go by time: skip everything before last_pass in replied.log (Warsaw time). Reply only to items addressed to the user; skip quote posts, giveaways and replies to other accounts.',
-    "automatic",
-    "2026-10-28T19:42:00.000Z",
-  ),
+  {
+    ...memory(
+      "x-workflow",
+      'X workflow: read mentions only through the "Mentions Monitor" deck. Go by time: skip everything before last_pass in replied.log (Warsaw time). Reply only to items addressed to the user; skip quote posts, giveaways and replies to other accounts.',
+      "automatic",
+      "2026-10-28T19:42:00.000Z",
+    ),
+    site: "x.com",
+  },
   memory(
     "updates",
     "The user prefers short progress updates with the result first.",
@@ -68,9 +71,15 @@ const fullMemoryList: AgentMemory[] = Array.from({ length: 64 }, (_, index) =>
   ),
 );
 
-function AgentMemoriesStory(props: { memories: AgentMemory[]; width: number; limit?: number }) {
+function AgentMemoriesStory(props: {
+  memories: AgentMemory[];
+  width: number;
+  limit?: number;
+  archivedIds?: readonly string[];
+}) {
   const mock = createMockOpenBot({ memories: { chief: props.memories } });
-  const port = agentMemoriesPort("chief", "Chief", props.limit ?? 200, mock.api.agent);
+  for (const memoryId of props.archivedIds ?? []) void mock.api.agent.archiveMemory({ agentId: "chief", memoryId });
+  const port = agentMemoriesPort("chief", "Chief", props.limit ?? 200, mock.api.agent, props.archivedIds !== undefined);
   onCleanup(() => mock.dispose());
 
   return (
@@ -91,12 +100,10 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The Memories page in the agent pane. A title opens the memory on its own page. */
 export const List: Story = {
   render: () => <AgentMemoriesStory memories={chiefMemories} width={380} />,
 };
 
-/** A wide pane keeps the page in a centered column. */
 export const WidePane: Story = {
   render: () => <AgentMemoriesStory memories={chiefMemories} width={1100} />,
 };
@@ -105,9 +112,19 @@ export const FullList: Story = {
   render: () => <AgentMemoriesStory memories={fullMemoryList} width={380} />,
 };
 
-/** At the cap, the limit note takes the place of the New memory row. */
 export const AtLimit: Story = {
   render: () => <AgentMemoriesStory memories={chiefMemories} width={380} limit={chiefMemories.length} />,
+};
+
+export const ArchiveAtLimit: Story = {
+  render: () => (
+    <AgentMemoriesStory
+      memories={chiefMemories}
+      width={380}
+      limit={chiefMemories.length - 2}
+      archivedIds={chiefMemories.slice(0, 2).map((memory) => memory.id)}
+    />
+  ),
 };
 
 export const EmptyState: Story = {

@@ -7,6 +7,11 @@ export class RemoteWorkflowError extends Schema.TaggedError<RemoteWorkflowError>
   cause: Schema.Defect(),
 }) {}
 
+export interface RemoteFileProgress {
+  size: number;
+  onProgress: (received: number, total: number) => void;
+}
+
 export const { io: remoteCall, sync: remoteDecode, rewrap: toRemoteWorkflowError } = causeHelpers(RemoteWorkflowError);
 
 export class RemoteRequest extends Context.Service<

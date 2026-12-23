@@ -1,28 +1,62 @@
-import { createEffect, createStore, untrack } from "solid-js";
+import { CRM_CAPABILITY } from "@openbot/contracts/team-protocol/crm-v1";
+import { createEffect, createMemo, createSignal, createStore, untrack } from "solid-js";
+import { createHostSwitch } from "../../host-switch";
+import { usePlatform } from "../../platform";
 import { createSimpleContext } from "../../simple-context";
+import { desktopCrmHost } from "../crm/crm-port";
+import { serverHasEmail } from "../email/email-access";
+import { desktopEmailHost } from "../email/email-port";
+import { serverCanAdminister } from "../servers/server-capabilities";
 import { useServers } from "../servers/servers-context";
 
-/**
- * The host pane over the middle of the workspace: the usage report, the routine schedule, the
- * tasks or the workflows. One state holds them, so each path that uncovers the conversation closes any of them.
- */
-type HostPaneView = "usage" | "schedule" | "tasks" | "workflows";
+type HostPaneView = "usage" | "schedule" | "tasks" | "workflows" | "library" | "crm" | "email" | "dashboard";
 
 const context = createSimpleContext({
   name: "UsageProvider",
   init: () => {
+    const platform = usePlatform();
+    const emailWindow = platform.emailWindow;
+    const dashboardWindow = platform.dashboardWindow;
+    const pageWindow = emailWindow ?? dashboardWindow;
+    const windowView = (): HostPaneView => {
+      if (emailWindow) return "email";
+      return dashboardWindow ? "dashboard" : "usage";
+    };
     const [state, setState] = createStore<{
       serverId: string | null;
       agentId?: string | undefined;
       view: HostPaneView;
     }>({
-      serverId: null,
-      view: "usage",
+      serverId: pageWindow?.serverId ?? null,
+      view: windowView(),
     });
-    const { activeServerId } = useServers();
+    const [workflowRequest, setWorkflowRequest] = createSignal<{ serverId: string; workflowId: string }>();
+    const [crmConnectorsRequest, setCrmConnectorsRequest] = createSignal<string>();
+    const { activeServer, activeServerId } = useServers();
+    const crmServerId = createMemo(() => {
+      const server = activeServer();
+      return serverCanAdminister(server, CRM_CAPABILITY) ? server.id : undefined;
+    });
+    const crm = createHostSwitch(
+      createMemo(() => {
+        const serverId = crmServerId();
+        return serverId === undefined ? undefined : desktopCrmHost(serverId);
+      }),
+    );
+    const emailServerId = createMemo(() => {
+      const server = activeServer();
+      return serverHasEmail(server) ? server.id : undefined;
+    });
+    const email = createHostSwitch(
+      createMemo(() => {
+        const serverId = emailServerId();
+        return serverId === undefined ? undefined : desktopEmailHost(serverId);
+      }),
+    );
     let trigger: HTMLElement | null = null;
 
     function open(view: HostPaneView, serverId: string, source: HTMLElement | null, agentId?: string) {
+      if (pageWindow) return;
       trigger = source;
       setState((draft) => {
         draft.serverId = serverId;
@@ -44,23 +78,28 @@ const context = createSimpleContext({
       open("tasks", serverId, source);
     }
 
-    function openWorkflows(serverId: string, source: HTMLElement | null) {
+    function openWorkflows(serverId: string, source: HTMLElement | null, workflowId?: string) {
+      setWorkflowRequest(workflowId === undefined ? undefined : { serverId, workflowId });
       open("workflows", serverId, source);
     }
 
-    /**
-     * An open report follows the host the user switches to.
-     *
-     * This has to live here rather than in the shell that renders the panel.
-     * `ServerScopeBoundary` is keyed on the active server, so everything below it
-     * is disposed and rebuilt by a switch - a shell effect would initialize its
-     * "previous" server to the *new* one on every mount and could never see the
-     * change. This provider sits above that boundary, which is the whole reason
-     * the report survives a switch, and so is the only place that can observe it.
-     *
-     * The trigger goes with the old scope, so `null` replaces it: Back has nothing
-     * to return focus to once the element it was opened from is gone.
-     */
+    function openLibrary(serverId: string, source: HTMLElement | null) {
+      open("library", serverId, source);
+    }
+
+    function openCrm(serverId: string, source: HTMLElement | null, connectors = false) {
+      setCrmConnectorsRequest(connectors ? serverId : undefined);
+      open("crm", serverId, source);
+    }
+
+    function openEmail(serverId: string, source: HTMLElement | null) {
+      open("email", serverId, source);
+    }
+
+    function openDashboard(serverId: string, source: HTMLElement | null) {
+      open("dashboard", serverId, source);
+    }
+
     let previousServer = untrack(activeServerId);
     createEffect(activeServerId, (serverId) => {
       if (serverId !== previousServer && untrack(() => state.serverId))
@@ -73,6 +112,9 @@ const context = createSimpleContext({
     });
 
     function clear() {
+      if (pageWindow) return;
+      setWorkflowRequest(undefined);
+      setCrmConnectorsRequest(undefined);
       setState((draft) => {
         draft.serverId = null;
         delete draft.agentId;
@@ -85,19 +127,22 @@ const context = createSimpleContext({
       openSchedule,
       openTasks,
       openWorkflows,
+      workflowRequest,
+      takeWorkflowRequest: () => setWorkflowRequest(undefined),
+      openLibrary,
+      openCrm,
+      openEmail,
+      openDashboard,
+      crmEnabled: crm.enabled,
+      emailEnabled: email.enabled,
+      crmConnectorsRequest,
+      takeCrmConnectorsRequest: () => setCrmConnectorsRequest(undefined),
       closeUsage() {
         clear();
         queueMicrotask(() => {
           if (trigger?.isConnected) trigger.focus({ preventScroll: true });
         });
       },
-      /**
-       * Back gives focus to the element the report was opened from; this does not.
-       * A command that opens a conversation - a global search result, a Dynamic
-       * Island action - has to uncover it first, and the destination owns focus
-       * from there: the transcript scrolls to the message the user picked, and
-       * pulling focus back to the rail button would undo that.
-       */
       dismissUsage: clear,
     };
   },

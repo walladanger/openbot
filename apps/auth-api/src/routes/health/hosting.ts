@@ -6,14 +6,11 @@ import { runApiResponse } from "../../server/effect-runtime";
 import { apiError } from "../../server/request-auth";
 import { requireWorkerBindings } from "../../server/types";
 
-/**
- * A sandbox ID that does not exist. A 404 for it shows that boat answers and accepts the key,
- * and the read changes nothing.
- */
 const PROBE_SANDBOX_ID = "openbot-status-probe";
+const PROBE_TIMEOUT = "5 seconds";
 
-/** The status page checks every 5 minutes, but the route is public, so boat gets one call a minute at most. */
 const CACHE_SECONDS = 60;
+const UNHEALTHY_CACHE_SECONDS = 15;
 
 const hostingResponse = (healthy: boolean) =>
   Response.json(
@@ -22,7 +19,10 @@ const hostingResponse = (healthy: boolean) =>
       : { error: { code: "hosting_not_ready", message: "Hosted servers are not available." } },
     {
       status: healthy ? 200 : 503,
-      headers: { "Cache-Control": `public, max-age=${CACHE_SECONDS}`, "X-Content-Type-Options": "nosniff" },
+      headers: {
+        "Cache-Control": `public, max-age=${healthy ? CACHE_SECONDS : UNHEALTHY_CACHE_SECONDS}`,
+        "X-Content-Type-Options": "nosniff",
+      },
     },
   );
 
@@ -32,9 +32,7 @@ export const Route = createFileRoute("/health/hosting")({
       GET: ({ request }) =>
         runApiResponse(
           Effect.gen(function* () {
-            // One cache entry for every query string, so a query cannot skip the cache.
             const cacheKey = new Request(new URL("/health/hosting", request.url));
-            // A cache failure only costs one more boat call. It does not change the answer.
             const cache = yield* Effect.tryPromise(() => caches.open("health-hosting")).pipe(
               Effect.orElseSucceed(() => null),
             );
@@ -48,6 +46,10 @@ export const Route = createFileRoute("/health/hosting")({
               ? yield* new BoatClient({ apiKey }).getSandbox(PROBE_SANDBOX_ID).pipe(
                   Effect.as(true),
                   Effect.catchTag("BoatApiError", (error) => Effect.succeed(error.status === 404)),
+                  Effect.timeoutOrElse({
+                    duration: PROBE_TIMEOUT,
+                    orElse: () => Effect.succeed(false),
+                  }),
                 )
               : false;
             const response = hostingResponse(healthy);

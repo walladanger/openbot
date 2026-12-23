@@ -33,7 +33,10 @@ Make one application for production and one for development at
 
 The install asks for the permissions in `DISCORD_BOT_PERMISSIONS`
 (`packages/contracts/src/discord-app.ts`): view channels, send messages, send messages in threads,
-embed links, attach files, read message history and add reactions. Signal asks for the intents in
+manage threads, embed links, attach files, read message history and add reactions. Manage threads
+lets an agent rename, lock, close, pin, tag and delete forum posts (`messaging_change_post`). Discord
+does not add a new permission to an install that exists: a Discord admin gives it to the OpenBot
+role in **Server Settings → Roles**, or installs the app again. Signal asks for the intents in
 `DISCORD_GATEWAY_INTENTS`: guilds, guild messages and direct messages, and adds
 `DISCORD_MESSAGE_CONTENT_INTENT` unless `DISCORD_MESSAGE_CONTENT` is `false`.
 
@@ -68,6 +71,8 @@ for the development application.
 - When a server has a list of roles, OpenBot ignores a mention from a member who has none of them.
 - A direct message to OpenBot gets one fixed answer: a direct message has no server, so Signal cannot
   find the OpenBot server that answers it.
+- An agent's post (`messaging_post`) can have at most 10 embeds, with 6,000 characters of embed text
+  in all. Only a new post has embeds: an edit and the answer in a conversation have text only.
 - Discord limits a bot's file to 10 MB unless the server has a higher boost level. OpenBot sends at
   most 10 MB for each file.
 - Discord asks for verification before a bot can be in more than 100 servers.

@@ -1,5 +1,7 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { Typography } from "heroui-native";
+import { ServerUnavailablePage } from "@/features/servers/components/server-unavailable-page";
+import { useServerUnavailableCause } from "@/features/servers/model/server-unavailable-cause";
 import {
   SettingsContent,
   SettingsNote,
@@ -9,20 +11,30 @@ import {
 import { useMobileWorkspace } from "@/features/workspace/context/mobile-workspace-context";
 import { useText } from "@/shared/lib/text";
 
-/**
- * Server settings › Transfer (`instance-transfer-v1`), for an owner or admin: move this server's
- * agents and server settings to or from an OpenBot transfer file. Each direction has its own page.
- */
+export function TransferUnavailablePage({ serverId }: { serverId: string }) {
+  const { t } = useText();
+  const cause = useServerUnavailableCause(serverId, (checks) => checks.canTransferServer(serverId));
+  return (
+    <ServerUnavailablePage
+      serverId={serverId}
+      cause={cause}
+      message={
+        cause === "permission"
+          ? t("mobile.server.transfer.unavailable")
+          : cause === "update"
+            ? t("mobile.server.transfer.unsupported")
+            : undefined
+      }
+    />
+  );
+}
+
 export function ServerTransferScreen() {
   const { t } = useText();
   const { serverId } = useLocalSearchParams<{ serverId: string }>();
-  const { canTransferServer } = useMobileWorkspace();
-  if (!canTransferServer(serverId))
-    return (
-      <SettingsContent>
-        <SettingsNote>{t("mobile.server.transfer.unavailable")}</SettingsNote>
-      </SettingsContent>
-    );
+  const { servers, canTransferServer } = useMobileWorkspace();
+  if (!canTransferServer(serverId)) return <TransferUnavailablePage serverId={serverId} />;
+  const canCopy = servers.some((server) => server.id !== serverId && canTransferServer(server.id));
   return (
     <SettingsContent>
       <SettingsNote>{t("mobile.server.transfer.lede")}</SettingsNote>
@@ -39,6 +51,14 @@ export function ServerTransferScreen() {
         >
           <Typography.Paragraph>{t("mobile.server.transfer.import")}</Typography.Paragraph>
         </SettingsRow>
+        {canCopy ? (
+          <SettingsRow
+            supportingText={t("mobile.server.transfer.copyNote")}
+            onPress={() => router.push({ pathname: "/server-settings/transfer-copy", params: { serverId } })}
+          >
+            <Typography.Paragraph>{t("mobile.server.transfer.copy")}</Typography.Paragraph>
+          </SettingsRow>
+        ) : null}
       </SettingsSection>
     </SettingsContent>
   );

@@ -6,16 +6,22 @@ import {
   nextBrowserProfileHue,
 } from "@openbot/contracts/ipc";
 import { router, Stack, useLocalSearchParams } from "expo-router";
-import { usePreventRemove } from "expo-router/react-navigation";
 import { Button, Typography } from "heroui-native";
-import Plus from "lucide-react-native/icons/plus";
 import { useMemo, useRef, useState } from "react";
-import { Alert, View } from "react-native";
+import { View } from "react-native";
 import { useCSSVariable } from "uniwind";
 import { HUE_LABELS } from "@/features/agents/components/agent-appearance-picker";
 import { BloubAvatar } from "@/features/agents/components/bloub-avatar";
-import { type BrowserProfileStack, openBrowserProfileAgentsPage } from "@/features/servers/model/browser-profile-pages";
+import { ServerLoadFailedView } from "@/features/servers/components/server-load-failed-view";
+import { ServerUnavailablePage } from "@/features/servers/components/server-unavailable-page";
+import { TrailingValue } from "@/features/servers/components/trailing-value";
+import {
+  type BrowserProfileStack,
+  openBrowserProfileAgentsPage,
+  openBrowserProfileProxyPage,
+} from "@/features/servers/model/browser-profile-pages";
 import { useAgentBrowserProfile, useServerBrowserProfiles } from "@/features/servers/model/use-server-browser-profiles";
+import { useBrowserProxyChoices, useServerBrowserProxies } from "@/features/servers/model/use-server-browser-proxies";
 import { useBrowserProfileUsage } from "@/features/servers/screens/server-browser-profiles-screen";
 import {
   SettingsContent,
@@ -24,21 +30,17 @@ import {
   SettingsSection,
 } from "@/features/settings/components/settings-content";
 import { useMobileWorkspaceSelector } from "@/features/workspace/context/mobile-workspace-context";
+import { SaveError } from "@/shared/components/save-error";
 import { SheetFormField } from "@/shared/components/sheet-form-field";
 import { SheetSaveAction } from "@/shared/components/sheet-save-action";
 import { haptics } from "@/shared/lib/haptics";
+import { showConfirmSheet } from "@/shared/lib/state-feedback";
 import { useText } from "@/shared/lib/text";
+import { useDiscardGuard } from "@/shared/lib/use-discard-guard";
+import { Plus } from "@/shared/ui/icons";
 
-/**
- * Browser profiles > one profile, or a new one without `profileId`. A new profile takes its name and
- * color on this page, and Add makes it and goes back; from an agent's choice (`assignTo`) it also
- * goes to that agent. For a saved profile the name saves with the header action and the color saves
- * at once. Clear data signs the profile out of every site, and Delete moves its agents to the shared
- * profile.
- */
 export function ServerBrowserProfileScreen() {
   const { t, errorMessage } = useText();
-  // `agentId` is set when the agent settings show this page.
   const { serverId, profileId, assignTo, agentId } = useLocalSearchParams<{
     serverId: string;
     profileId?: string;
@@ -49,49 +51,28 @@ export function ServerBrowserProfileScreen() {
   const profiles = useServerBrowserProfiles(serverId);
   const assignment = useAgentBrowserProfile(serverId, assignTo || undefined);
   const usage = useBrowserProfileUsage();
+  const proxies = useServerBrowserProxies(serverId);
+  const proxyChoices = useBrowserProxyChoices(proxies.list);
   const accent = String(useCSSVariable("--openbot-accent"));
-  // The selector returns the stored list, so the page does not render again for a new copy.
   const allAgents = useMobileWorkspaceSelector((workspace) => workspace.agents);
   const agents = useMemo(() => allAgents.filter((agent) => agent.serverId === serverId), [allAgents, serverId]);
-  // Kept after Delete, so the page does not say "gone" while it goes back.
   const [removed, setRemoved] = useState<BrowserProfileSummary | null>(null);
   const profile =
     (profileId ? profiles.profiles?.find((candidate) => candidate.id === profileId) : undefined) ??
     (removed?.id === profileId ? removed : undefined);
   const [draftName, setDraftName] = useState<string | undefined>();
-  /** The color of a new profile. Undefined is the color that the host gives: the one that the fewest profiles use. */
   const [draftHue, setDraftHue] = useState<AvatarHue | undefined>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCause, setErrorCause] = useState<unknown>();
   const locked = useRef(false);
-  /** True after Delete or an assigned new profile: the page leaves without the question about the name. */
   const leaving = useRef(false);
   const name = draftName ?? profile?.name ?? "";
   const trimmed = name.trim();
   const dirty = draftName !== undefined && trimmed !== (profile?.name ?? "");
 
-  const [discarding, setDiscarding] = useState(false);
-  usePreventRemove(!discarding && dirty, ({ repeat }) => {
-    if (leaving.current) {
-      setDiscarding(true);
-      repeat();
-      return;
-    }
-    void haptics.notification("warning");
-    Alert.alert(t("mobile.agent.discard.title"), t("mobile.agent.discard.body"), [
-      { text: t("mobile.agent.discard.keepEditing"), style: "cancel" },
-      {
-        text: t("mobile.agent.discard.discard"),
-        style: "destructive",
-        onPress: () => {
-          setDiscarding(true);
-          repeat();
-        },
-      },
-    ]);
-  });
+  useDiscardGuard(dirty, { leaving: () => leaving.current });
 
-  /** Runs one change at a time. Resolves true when it succeeds. */
   async function perform(operation: () => Promise<void>): Promise<boolean> {
     if (locked.current) return false;
     locked.current = true;
@@ -103,6 +84,7 @@ export function ServerBrowserProfileScreen() {
       return true;
     } catch (cause) {
       void haptics.notification("error");
+      setErrorCause(cause);
       setError(errorMessage(cause, t("mobile.server.browserProfiles.saveFailed")));
       return false;
     } finally {
@@ -111,18 +93,29 @@ export function ServerBrowserProfileScreen() {
     }
   }
 
-  if (!profiles.available || !profiles.profiles || (profileId && !profile))
+  if (!profiles.available)
+    return (
+      <ServerUnavailablePage
+        serverId={serverId}
+        cause={profiles.unavailable}
+        message={profiles.unavailable === "permission" ? t("mobile.server.browserProfiles.unavailable") : undefined}
+      />
+    );
+  if (!profiles.profiles || (profileId && !profile))
     return (
       <SettingsContent>
-        <SettingsNote>
-          {!profiles.available
-            ? t("mobile.server.browserProfiles.unavailable")
-            : profiles.query.isError
-              ? errorMessage(profiles.query.error, t("mobile.server.browserProfiles.loadFailed"))
-              : !profiles.profiles
-                ? t("mobile.server.browserProfiles.loading")
-                : t("mobile.server.browserProfiles.gone")}
-        </SettingsNote>
+        {!profiles.profiles && profiles.query.isError ? (
+          <ServerLoadFailedView
+            title={t("mobile.server.browserProfiles.loadFailed")}
+            error={profiles.query.error}
+            retrying={profiles.query.isFetching}
+            onRetry={() => void profiles.query.refetch()}
+          />
+        ) : (
+          <SettingsNote>
+            {!profiles.profiles ? t("mobile.server.browserProfiles.loading") : t("mobile.server.browserProfiles.gone")}
+          </SettingsNote>
+        )}
       </SettingsContent>
     );
 
@@ -138,9 +131,7 @@ export function ServerBrowserProfileScreen() {
     const hue = draftHue;
     void perform(async () => {
       created = await profiles.create(trimmed);
-      // The create route takes only the name, so a color that the host did not give saves after it.
-      if (hue !== undefined && avatarHueSwatch(hue) !== avatarHueSwatch(created.hue))
-        await profiles.recolor(created.id, hue);
+      if (hue !== undefined && hue !== created.hue) await profiles.recolor(created.id, hue);
       if (assignTo) await assignment.choose({ kind: "profile", profileId: created.id });
     }).then((saved) => {
       if (!created) return;
@@ -150,19 +141,18 @@ export function ServerBrowserProfileScreen() {
         router.back();
         return;
       }
-      // The profile exists, also when its color or the agent did not save: the page now shows it.
       router.setParams({ profileId: created.id, assignTo: undefined });
     });
   }
 
   function recolor(current: BrowserProfileSummary, hue: AvatarHue): void {
-    if (avatarHueSwatch(hue) === avatarHueSwatch(current.hue)) return;
+    if (hue === current.hue) return;
     void haptics.selection();
     void perform(() => profiles.recolor(current.id, hue));
   }
 
   function clear(current: BrowserProfileSummary): void {
-    Alert.alert(
+    showConfirmSheet(
       t("mobile.server.browserProfiles.clearTitle", { name: current.name }),
       t("mobile.server.browserProfiles.clearBody"),
       [
@@ -179,7 +169,7 @@ export function ServerBrowserProfileScreen() {
   function remove(current: BrowserProfileSummary): void {
     const names = agents.filter((agent) => current.agentIds.includes(agent.id)).map((agent) => agent.name);
     const body = t("mobile.server.browserProfiles.deleteBody");
-    Alert.alert(
+    showConfirmSheet(
       t("mobile.server.browserProfiles.deleteTitle", { name: current.name }),
       names.length
         ? `${body}\n\n${t("mobile.server.browserProfiles.deleteAgents", { agents: names.join(", ") })}`
@@ -234,11 +224,7 @@ export function ServerBrowserProfileScreen() {
         label={profile ? undefined : t("mobile.server.browserProfiles.addConfirm")}
         onSave={save}
       />
-      {error ? (
-        <Typography.Paragraph accessibilityRole="alert" type="body-xs" className="-mt-4 px-4 text-danger-text">
-          {error}
-        </Typography.Paragraph>
-      ) : null}
+      <SaveError error={error} cause={errorCause} className="-mt-4 px-4" />
       <SettingsSection
         title={t("mobile.server.browserProfiles.color")}
         footer={!profile && assignTo ? t("mobile.server.browserProfiles.newForAgentHint") : undefined}
@@ -249,8 +235,7 @@ export function ServerBrowserProfileScreen() {
           accessibilityLabel={t("mobile.server.browserProfiles.color")}
         >
           {AVATAR_HUE_CHOICES.map((option) => {
-            // A stored hue 100 or 280 shows as its same-color choice.
-            const checked = avatarHueSwatch(shownHue) === avatarHueSwatch(option.hue);
+            const checked = shownHue === option.hue;
             return (
               <Button
                 key={option.hue}
@@ -275,8 +260,33 @@ export function ServerBrowserProfileScreen() {
           })}
         </View>
       </SettingsSection>
+      {!profile && assignTo ? (
+        <Typography.Paragraph type="body-xs" className="px-4 text-warning-text">
+          {t("mobile.agent.browserProfile.movedNote")}
+        </Typography.Paragraph>
+      ) : null}
       {profile ? (
         <>
+          {proxies.available ? (
+            <SettingsSection footer={t("mobile.server.browserProxies.profileHint")}>
+              <SettingsRow
+                disabled={pending}
+                trailing={
+                  proxies.list ? (
+                    <TrailingValue
+                      value={
+                        proxyChoices.find((choice) => choice.profileIds.includes(profile.id))?.name ??
+                        t("mobile.server.browserProxies.automatic")
+                      }
+                    />
+                  ) : undefined
+                }
+                onPress={() => openBrowserProfileProxyPage(stack, serverId, profile.id)}
+              >
+                <Typography.Paragraph>{t("mobile.server.browserProxies.menu")}</Typography.Paragraph>
+              </SettingsRow>
+            </SettingsSection>
+          ) : null}
           <SettingsSection
             title={t("mobile.server.browserProfiles.agentsTitle")}
             footer={usage(profile.agentIds.length, profile.tabCount)}
@@ -290,6 +300,7 @@ export function ServerBrowserProfileScreen() {
                     agentId={agent.id}
                     serverId={agent.serverId}
                     hue={agent.avatarHue}
+                    color={agent.avatarColor}
                     seed={agent.avatarSeed}
                     size={32}
                     animateIdle={false}
@@ -304,7 +315,7 @@ export function ServerBrowserProfileScreen() {
               disabled={pending}
               leading={
                 <View className="size-8 items-center justify-center">
-                  <Plus size={18} color={accent} strokeWidth={2} />
+                  <Plus size={18} color={accent} />
                 </View>
               }
               onPress={() => openBrowserProfileAgentsPage(stack, serverId, profile.id)}

@@ -1,39 +1,114 @@
-import type { ConversationMessage } from "@openbot/contracts/ipc";
+import type { ConversationMessage, ConversationTurnTrace } from "@openbot/contracts/ipc";
 import type { WebRuntimeFactory } from "../features/web-client/web-client-context";
 import type { WebWorkspaceRuntime } from "../features/web-client/web-runtime";
 import { createMockOpenBot } from "./mock-openbot";
 import { mockWebRuntimeFor } from "./mock-web-runtime";
 
-/**
- * The mock host for `bun run perf:web` (`scripts/web-client-perf-e2e.ts`) and
- * `scripts/web-client-conversation-trim-e2e.ts`. The first agent has a long conversation, and the
- * scripts stream a reply into it and count the host requests that the web client makes. The scripts
- * read the driver from `globalThis.openbotWebBench`.
- */
 interface WebBench {
-  /** Resolves when the host has the long conversation. */
   ready: Promise<string>;
-  /** Host requests per runtime method since the last reset. `conversationOlder` counts older-page reads. */
   calls: Record<string, number>;
-  /** The names of the agent with the long conversation and of another agent, set when `ready` resolves. */
   agentNames: { open: string; other: string };
   resetCalls: () => void;
-  /** Resolves when no host request is running for one macrotask. */
   idle: () => Promise<void>;
-  /**
-   * One turn: start, `tokens` stream chunks in separate tasks, final page, completion. The turn is
-   * in the open conversation, or with `other` in the conversation of another agent.
-   */
   stream: (tokens: number, marker: string, other?: boolean) => Promise<void>;
-  /**
-   * Adds `count` messages, `<prefix> <index>: ...`, to the conversation of another agent on the host
-   * only, with no event, as when they arrive while that conversation is not open.
-   */
   append: (count: number, prefix: string) => void;
 }
 
-const SEEDED_MESSAGES = 160;
+const DEFAULT_SEEDED_MESSAGES = 160;
 const START = Date.parse("2026-10-01T09:00:00.000Z");
+
+function benchOptions(): { messages: number; rich: boolean; steps: boolean } {
+  const query = new URLSearchParams(globalThis.location?.search ?? "");
+  const requested = Number(query.get("benchMessages"));
+  const content = query.get("benchContent");
+  return {
+    messages: Number.isInteger(requested) && requested > 0 ? requested : DEFAULT_SEEDED_MESSAGES,
+    rich: content === "rich" || content === "steps",
+    steps: content === "steps",
+  };
+}
+
+function stepNote(
+  turnId: string,
+  createdAt: string,
+  text: string,
+  status: "streaming" | "completed",
+): ConversationMessage {
+  return {
+    id: `${turnId}-note`,
+    turnId,
+    author: "assistant",
+    source: "assistant",
+    itemType: "commentary",
+    text,
+    createdAt,
+    status,
+  };
+}
+
+function richReplyText(index: number): string {
+  const body = [
+    `## Item ${index - 1}`,
+    "",
+    `I checked the release notes, ${index % 7} open issues and the last build log for item ${index - 1}.`,
+    "",
+    `- **Status:** ready, with ${index} files touched across \`src/main\` and \`packages/ui\`.`,
+    "- **Risk:** low; the tests pass on macOS, Windows and Linux.",
+    "- **Follow-up:** watch the nightly run and the crash reports for one day.",
+    "",
+  ];
+  if (index % 4 === 1) {
+    body.push("```ts");
+    for (let line = 0; line < 18; line++)
+      body.push(
+        `export function step${index}_${line}(input: number): number { return input * ${line + 1} + ${index}; }`,
+      );
+    body.push("```", "");
+  }
+  if (index % 10 === 3) {
+    body.push("| Platform | Build | Tests | Time |", "| --- | --- | --- | ---: |");
+    for (const platform of ["macOS", "Windows", "Linux", "Web"])
+      body.push(`| ${platform} | passed | ${200 + index} passed | ${(index % 9) + 3} min |`);
+    body.push("");
+  }
+  body.push(
+    `The change keeps the old behavior for item ${index - 2}, and the migration preserves every row. I will keep watching the build and tell you when it finishes.`,
+  );
+  return body.join("\n");
+}
+
+function richTrace(turnId: string, endedAt: number): ConversationTurnTrace {
+  const at = (offsetMs: number) => new Date(endedAt - 6_400 + offsetMs).toISOString();
+  return {
+    startedAt: at(0),
+    endedAt: new Date(endedAt).toISOString(),
+    steps: [
+      { id: `${turnId}:thought`, kind: "reasoning", startedAt: at(180), endedAt: at(1_420) },
+      {
+        id: `${turnId}:read`,
+        kind: "tool",
+        text: "Reading the release notes…",
+        startedAt: at(1_500),
+        endedAt: at(2_260),
+      },
+      {
+        id: `${turnId}:command`,
+        kind: "tool",
+        command: "bun run test:changed",
+        startedAt: at(2_340),
+        endedAt: at(3_910),
+      },
+      {
+        id: `${turnId}:edit`,
+        kind: "tool",
+        text: "Making the requested changes…",
+        startedAt: at(4_020),
+        endedAt: at(5_480),
+      },
+    ],
+    tokens: 18_400,
+  };
+}
 
 function seededText(index: number): string {
   if (index % 2 === 0)
@@ -82,18 +157,26 @@ export const createBenchWebRuntime: WebRuntimeFactory = (_accountId, events) => 
     otherAgentId = other.id;
     agentNames.open = agent.name;
     agentNames.other = other.name;
+    const options = benchOptions();
     mock.updateConversationSnapshot(agentId, (snapshot) => {
       const messages: ConversationMessage[] = [];
-      for (let index = 0; index < SEEDED_MESSAGES; index++) {
+      for (let index = 0; index < options.messages; index++) {
         const user = index % 2 === 0;
+        const turnId = `bench-turn-${Math.floor(index / 2)}`;
+        const createdAt = START + index * 60_000;
+        if (options.steps && !user)
+          messages.push(
+            stepNote(turnId, new Date(createdAt - 30_000).toISOString(), `Checking item ${index - 1}.`, "completed"),
+          );
         messages.push({
           id: `bench-${index}`,
-          turnId: `bench-turn-${Math.floor(index / 2)}`,
+          turnId,
           author: user ? "user" : "assistant",
           source: user ? "user" : "assistant",
-          text: seededText(index),
-          createdAt: new Date(START + index * 60_000).toISOString(),
+          text: options.rich && !user ? richReplyText(index) : seededText(index),
+          createdAt: new Date(createdAt).toISOString(),
           status: "completed",
+          ...(options.rich && !user && { trace: richTrace(turnId, createdAt) }),
         });
       }
       snapshot.messages = messages;
@@ -102,8 +185,6 @@ export const createBenchWebRuntime: WebRuntimeFactory = (_accountId, events) => 
     resolveReady(agentId);
   }
 
-  // Count each host request on the paths the script measures, and track the ones that run, so the
-  // script can wait for quiet.
   function counted<Args extends unknown[], Result>(
     name: string,
     call: (...args: Args) => Promise<Result>,
@@ -120,16 +201,15 @@ export const createBenchWebRuntime: WebRuntimeFactory = (_accountId, events) => 
   }
   const runtime: WebWorkspaceRuntime = {
     ...base,
-    // The fixture seeds the conversation before the web client reads it.
     connect: counted("connect", async (...args) => {
       await seed();
       return base.connect(...args);
     }),
     listHosts: counted("listHosts", base.listHosts),
     listAgents: counted("listAgents", base.listAgents),
-    conversation: counted("conversation", (id, before) => {
+    conversation: counted("conversation", (id, before, fromHost) => {
       if (before !== undefined) calls.conversationOlder = (calls.conversationOlder ?? 0) + 1;
-      return base.conversation(id, before);
+      return base.conversation(id, before, fromHost);
     }),
     conversationReads: counted("conversationReads", base.conversationReads),
     markRead: counted("markRead", base.markRead),
@@ -153,8 +233,22 @@ export const createBenchWebRuntime: WebRuntimeFactory = (_accountId, events) => 
     const turnId = `bench-stream-${Date.now()}`;
     const messageId = `${turnId}-reply`;
     const createdAt = new Date().toISOString();
+    const steps = benchOptions().steps;
+    const note = "Checking the build and the open issues.";
     mock.emitAgentEvent({ type: "turn-started", agentId: target, threadId, turnId });
     await idle();
+    if (steps) {
+      mock.emitConversationDelta({
+        agentId: target,
+        threadId,
+        turnId,
+        messageId: `${turnId}-note`,
+        delta: note,
+        createdAt,
+        itemType: "commentary",
+      });
+      await idle();
+    }
     let text = "";
     for (let index = 0; index < tokens; index++) {
       const delta = index === tokens - 1 ? marker : token(index);
@@ -166,6 +260,7 @@ export const createBenchWebRuntime: WebRuntimeFactory = (_accountId, events) => 
       snapshot.activeTurnId = null;
       snapshot.messages = [
         ...snapshot.messages,
+        ...(steps ? [stepNote(turnId, createdAt, note, "completed")] : []),
         { id: messageId, turnId, author: "assistant", source: "assistant", text, createdAt, status: "completed" },
       ];
     });

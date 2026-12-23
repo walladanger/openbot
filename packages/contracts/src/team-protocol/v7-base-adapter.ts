@@ -1,6 +1,7 @@
 import { expandChatTagReferences } from "../chat-tag-references";
 import { type AgentEvent, isAgentEvent } from "../ipc-agent-events";
 import { isTeamRealtimeEvent, type TeamRealtimeEvent } from "../ipc-team-host";
+import { copyJsonValue, parseJsonValue } from "../json-value";
 import { isBoolean, isDynamicRecord, isNumber, isString } from "../runtime-values";
 import { restoreBrowserSecretMetadata } from "./browser-secret-v1";
 import { eventConversationKey, withConversationPlans } from "./conversation-plan-v4";
@@ -12,6 +13,7 @@ import {
   toWireAgentKeysObjectForPath,
 } from "./current-agent-keys";
 import { eventHasPromptQuestions, withEventPromptMultiSelect } from "./prompt-multi-select-v1";
+import { teamRoutePathname } from "./route-pathname";
 import { withConversationSubagents } from "./subagents-v1";
 import { withConversationUiBlocks } from "./ui-blocks-v1";
 import {
@@ -23,6 +25,7 @@ import {
   type TeamProtocolV7BaseJsonObject,
   type TeamProtocolV7BaseJsonValue,
 } from "./v7-base";
+import { withConversationVideoGeneration } from "./video-generation-v1";
 
 export type TeamProtocolV7BaseCurrentEventDecodeResult =
   | { kind: "known"; event: AgentEvent | TeamRealtimeEvent }
@@ -30,22 +33,20 @@ export type TeamProtocolV7BaseCurrentEventDecodeResult =
 
 export function decodeTeamProtocolV7BaseCurrentEvent(value: unknown): TeamProtocolV7BaseCurrentEventDecodeResult {
   if (isDynamicRecord(value) && value.type === "turn-progress") {
-    // `turn-progress` bypasses the frozen codec, so it needs the vocabulary swap applied by hand.
-    const wireValue: TeamProtocolV7BaseJsonValue = JSON.parse(JSON.stringify(value));
+    const wireValue: TeamProtocolV7BaseJsonValue = copyJsonValue(value);
     const current = toCurrentAgentKeys(wireValue);
     return isAgentEvent(current) ? { kind: "known", event: current } : { kind: "invalid", type: value.type };
   }
   const decoded = decodeTeamProtocolV7BaseEvent(value);
   if (decoded.kind !== "known") return decoded;
-  const decodedValue: TeamProtocolV7BaseJsonValue = JSON.parse(JSON.stringify(decoded.event));
+  const decodedValue: TeamProtocolV7BaseJsonValue = copyJsonValue(decoded.event);
   let current: unknown;
   try {
     current = withEventPromptMultiSelect(
       withEventConversationPlans(
         restoreBrowserSecretMetadata(toCurrentAgentKeys(decodedValue), value),
         value,
-        // A host sends a UI block only under ui-blocks-v1, the subagents only under subagents-v1, and
-        // a multi-select flag only under prompt-multi-select-v1, so a present one is always kept.
+        value,
         value,
         value,
       ),
@@ -67,11 +68,11 @@ export function encodeTeamProtocolV7BaseCurrentEvent(
     uiBlocks?: boolean;
     subagents?: boolean;
     promptMultiSelect?: boolean;
+    videoGeneration?: boolean;
   } = {},
 ): string | null {
-  // `turn-progress` bypasses the frozen codec, so it needs the vocabulary swap applied by hand.
-  if (event.type === "turn-progress") return JSON.stringify(toWireAgentKeys(JSON.parse(JSON.stringify(event))));
-  const currentValue: TeamProtocolV7BaseJsonValue = JSON.parse(JSON.stringify(event));
+  if (event.type === "turn-progress") return JSON.stringify(toWireAgentKeys(copyJsonValue(event)));
+  const currentValue: TeamProtocolV7BaseJsonValue = copyJsonValue(event);
   const wireValue = toWireAgentKeys(currentValue);
   const downconvertedValue = options.preserveSemanticTags ? wireValue : downconvertCurrentTags(wireValue);
   const decoded = decodeTeamProtocolV7BaseEvent(downconvertedValue);
@@ -80,29 +81,23 @@ export function encodeTeamProtocolV7BaseCurrentEvent(
   const promptMultiSelect = options.promptMultiSelect === true && eventHasPromptQuestions(event.type);
   if (!encoded || (!options.preserveBrowserSecrets && !eventConversationKey(event.type) && !promptMultiSelect))
     return encoded;
-  // The block and the subagents go as written: the key swap would rename a response value under a
-  // field id such as `agentId`.
   const withPlans = withEventConversationPlans(
-    JSON.parse(encoded),
+    parseJsonValue(encoded),
     wireValue,
     options.uiBlocks ? currentValue : null,
     options.subagents ? currentValue : null,
+    options.videoGeneration ? currentValue : null,
   );
   const output = promptMultiSelect ? withEventPromptMultiSelect(withPlans, currentValue) : withPlans;
   return JSON.stringify(options.preserveBrowserSecrets ? restoreBrowserSecretMetadata(output, wireValue) : output);
 }
 
-/**
- * Puts the plans and the senders of a conversation event beside its frozen projection, the UI blocks
- * of `uiBlockSource` when it is not null, and the subagents of `subagentSource` when it is not null.
- * See `withConversationPlans`, `withConversationSenders`, `withConversationUiBlocks` and
- * `withConversationSubagents`.
- */
 function withEventConversationPlans(
   projected: TeamProtocolV7BaseJsonValue,
   source: unknown,
   uiBlockSource: unknown,
   subagentSource: unknown,
+  videoSource: unknown,
 ): TeamProtocolV7BaseJsonValue {
   if (projected === null || Array.isArray(projected) || typeof projected !== "object") return projected;
   if (!isDynamicRecord(source)) return projected;
@@ -113,9 +108,14 @@ function withEventConversationPlans(
   const withBlocks = isDynamicRecord(uiBlockSource)
     ? withConversationUiBlocks(withPlans, uiBlockSource[key])
     : withPlans;
+  const withSubagents = isDynamicRecord(subagentSource)
+    ? withConversationSubagents(withBlocks, subagentSource[key])
+    : withBlocks;
   return {
     ...projected,
-    [key]: isDynamicRecord(subagentSource) ? withConversationSubagents(withBlocks, subagentSource[key]) : withBlocks,
+    [key]: isDynamicRecord(videoSource)
+      ? withConversationVideoGeneration(withSubagents, videoSource[key])
+      : withSubagents,
   };
 }
 
@@ -125,7 +125,7 @@ export function encodeTeamProtocolV7BaseCurrentHttpRequest(
   value: unknown,
   options: { preserveSemanticTags?: boolean } = {},
 ): string {
-  const currentValue: TeamProtocolV7BaseJsonValue = JSON.parse(JSON.stringify(value));
+  const currentValue: TeamProtocolV7BaseJsonValue = copyJsonValue(value);
   const wireValue = toWireAgentKeysForRequestPath(path, currentValue);
   const downconvertedValue = options.preserveSemanticTags ? wireValue : downconvertCurrentTags(wireValue);
   return JSON.stringify(decodeTeamProtocolV7BaseHttpRequest(method, path, downconvertedValue));
@@ -149,8 +149,7 @@ export function encodeTeamProtocolV7BaseCurrentHttpResponse(
   value: unknown,
   options: { preserveSemanticTags?: boolean } = {},
 ): string {
-  const currentValue: TeamProtocolV7BaseJsonValue = JSON.parse(JSON.stringify(value));
-  // The installed-skills route bypasses the frozen codec, so it needs the vocabulary swap by hand.
+  const currentValue: TeamProtocolV7BaseJsonValue = copyJsonValue(value);
   const wireValue = toWireAgentKeysForRequestPath(path, currentValue);
   if (status < 400 && isInstalledSkillsRoute(method, path)) return JSON.stringify(wireValue);
   const downconvertedValue = options.preserveSemanticTags ? wireValue : downconvertCurrentTags(wireValue);
@@ -175,7 +174,7 @@ export function decodeTeamProtocolV7BaseCurrentHttpResponse(
   value: unknown,
 ): TeamProtocolV7BaseJsonValue {
   if (status < 400 && isInstalledSkillsRoute(method, path)) {
-    const wireValue: TeamProtocolV7BaseJsonValue = JSON.parse(JSON.stringify(value));
+    const wireValue: TeamProtocolV7BaseJsonValue = copyJsonValue(value);
     return toCurrentAgentKeysForResponsePath(path, structuredClone(wireValue));
   }
   return toCurrentAgentKeysForResponsePath(
@@ -185,7 +184,7 @@ export function decodeTeamProtocolV7BaseCurrentHttpResponse(
 }
 
 function isInstalledSkillsRoute(method: string, path: string): boolean {
-  return method === "GET" && /^\/v1\/agents\/[^/]+\/skills$/u.test(new URL(path, "http://openbot.invalid").pathname);
+  return method === "GET" && /^\/v1\/agents\/[^/]+\/skills$/u.test(teamRoutePathname(path));
 }
 
 function toWireAgentKeysForRequestPath(path: string, value: TeamProtocolV7BaseJsonValue): TeamProtocolV7BaseJsonValue {

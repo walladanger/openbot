@@ -1,25 +1,43 @@
+import { isDeepStrictEqual } from "node:util";
 import { sortConversationMessages } from "@openbot/contracts/conversation-order";
-import type {
-  AgentEvent,
-  AgentSummary,
-  ConversationMessage,
-  ConversationSnapshot,
-  QueueHold,
-  QueueSnapshot,
+import {
+  type AgentEvent,
+  type AgentSummary,
+  type ConversationMessage,
+  type ConversationPage,
+  type ConversationSnapshot,
+  modelSwitchReason,
+  type QueueDeliveryStatus,
+  type QueueHold,
+  type QueueSnapshot,
 } from "@openbot/contracts/ipc";
 import { Effect, type Scope } from "effect";
 import { isMailboxMessageCopy } from "../conversation-snapshots";
+import { withoutQueuePositions } from "../database/conversation-writer";
+import { turnStartedAt } from "../delivery-turn-start";
 import type { MailboxStore } from "../mailbox-store";
 import type { OpenBotDatabase } from "../openbot-database";
 import type { ConversationRuntime } from "./conversation-runtime";
 import { conversationContentSignature } from "./delivery-content";
 import type { RoutineScheduler } from "./routine-scheduler";
 
+const OPEN_STATUSES: ReadonlySet<QueueDeliveryStatus> = new Set(["queued", "starting", "running"]);
+
+interface ReconciledThreadKey {
+  readonly threadId: string;
+  readonly revision: number;
+  readonly messageChangeSequence: number | null;
+  readonly mailboxGeneration: number;
+  readonly live: WeakRef<ConversationSnapshot> | undefined;
+  readonly liveRevision: number | undefined;
+  readonly liveMessageCount: number | undefined;
+}
+
 export interface MailboxSyncHooks {
   emit(event: AgentEvent): void;
   emitError(code: string, error: unknown, agentId?: string): void;
-  /** What holds the queue back, when the reason is not this agent's own running turn. */
   queueHold(agentId: string): QueueHold | null;
+  threadRequestsChanged(agentId: string): void;
 }
 
 export interface MailboxSyncOptions {
@@ -31,15 +49,6 @@ export interface MailboxSyncOptions {
   hooks: MailboxSyncHooks;
 }
 
-/**
- * Keeps conversation snapshots merged with mailbox rows, and fans queue
- * state out to the renderer.
- *
- * Owns no durable state — every method reads the mailbox/database and writes
- * the in-memory snapshot. The facade keeps no wrappers: call sites use this
- * directly, and later extractions (drain, turn lifecycle) take it as a dep
- * instead of reaching into the mailbox themselves.
- */
 export class MailboxSync {
   readonly #database: OpenBotDatabase;
   readonly #mailbox: MailboxStore;
@@ -47,6 +56,8 @@ export class MailboxSync {
   readonly #routines: RoutineScheduler;
   readonly #scope: () => Scope.Scope;
   readonly #hooks: MailboxSyncHooks;
+  #threadRequests = new Map<string, string>();
+  readonly #reconciledThreads = new Map<string, ReconciledThreadKey>();
 
   constructor(options: MailboxSyncOptions) {
     this.#database = options.database;
@@ -61,11 +72,19 @@ export class MailboxSync {
     const context = this.#mailbox.getDelivery(deliveryId);
     const message = snapshot.messages.find((candidate) => candidate.id === deliveryId);
     if (!context || !message) return;
-    // A plan continuation keeps the request in its first turn, so that turn's plan and answer stay
-    // between the request and the continuation's answer.
-    const turnId = context.planContinuation?.turnIds[0] ?? context.delivery.turnId;
+    const turnId =
+      context.planContinuation?.turnIds[0] ??
+      context.resumeAfterUsageLimit?.previousTurnIds[0] ??
+      (context.delivery.sender.kind === "user" ? context.restartedTurnId : undefined) ??
+      context.delivery.turnId;
     if (turnId === null) delete message.turnId;
     else message.turnId = turnId;
+    const started = turnStartedAt(context.turnStarts, turnId).turnStartedAt;
+    if (started === undefined) delete message.turnStartedAt;
+    else message.turnStartedAt = started;
+    if (turnId !== null && turnId !== deliveryId)
+      for (const note of snapshot.messages)
+        if (note.turnId === deliveryId && modelSwitchReason(note) !== null) note.turnId = turnId;
     message.delivery = {
       id: context.delivery.id,
       status: context.delivery.status,
@@ -76,11 +95,16 @@ export class MailboxSync {
   syncMailboxMessages(snapshot: ConversationSnapshot, mailboxMessages?: readonly ConversationMessage[]): void {
     if (this.#conversation.isExecutionThread(snapshot.threadId)) return;
     const fromCreatedAt = snapshot.messages[0]?.createdAt;
-    const incomingMailboxMessages =
+    const mailboxCopies =
       mailboxMessages ??
       this.#mailbox.conversationMessages(snapshot.agentId, fromCreatedAt === undefined ? {} : { fromCreatedAt });
+    const deleted = snapshot.threadId
+      ? this.#database.deletedConversationMessageIds(snapshot.threadId)
+      : new Set<string>();
+    const incomingMailboxMessages =
+      deleted.size === 0 ? mailboxCopies : mailboxCopies.filter((message) => !deleted.has(message.id));
     const incomingMessages = new Map(
-      incomingMailboxMessages.flatMap((message) =>
+      mailboxCopies.flatMap((message) =>
         message.exchange?.direction === "incoming" ? [[message.exchange.messageId, message] as const] : [],
       ),
     );
@@ -97,6 +121,8 @@ export class MailboxSync {
         snapshot.messages.push(mailboxMessage);
       }
     }
+    const read = new Set(mailboxCopies.map((message) => message.id));
+    for (const message of snapshot.messages) if (!read.has(message.id)) this.#refreshOpenRequest(message);
     const reactions = this.#mailbox.reactionsFor(snapshot.agentId);
     for (const message of snapshot.messages) {
       message.reactions = reactions.get(message.id) ?? [];
@@ -105,43 +131,108 @@ export class MailboxSync {
     sortConversationMessages(snapshot.messages);
   }
 
+  #refreshOpenRequest(message: ConversationMessage): void {
+    const exchange = message.exchange;
+    if (exchange?.direction !== "outgoing" || !exchange.deliveries.some(({ status }) => OPEN_STATUSES.has(status)))
+      return;
+    message.exchange = {
+      ...exchange,
+      deliveries: exchange.deliveries.map((delivery) => {
+        const current = this.#mailbox.getDelivery(delivery.id)?.delivery;
+        if (!current) return delivery;
+        return {
+          ...delivery,
+          status: this.#mailbox.outgoingRequestStatus(current, exchange.expectsReply !== false),
+          position: current.position,
+          error: current.error,
+        };
+      }),
+    };
+  }
+
+  #emitThreadRequests(): void {
+    const requests = new Map<string, string>();
+    for (const request of this.#mailbox.awaitedThreadRequests()) {
+      const key = `${request.deliveryId}:${request.status};`;
+      requests.set(request.senderAgentId, (requests.get(request.senderAgentId) ?? "") + key);
+    }
+    const before = this.#threadRequests;
+    this.#threadRequests = requests;
+    for (const agentId of new Set([...before.keys(), ...requests.keys()]))
+      if (before.get(agentId) !== requests.get(agentId)) this.#hooks.threadRequestsChanged(agentId);
+  }
+
+  refreshPage(page: Pick<ConversationPage, "agentId" | "threadId" | "activeTurnId" | "revision" | "messages">): void {
+    const stored = new Map(page.messages.map((message) => [message.id, { ...message }]));
+    for (const message of page.messages) this.#refreshOpenRequest(message);
+    const refreshed = page.messages.filter((message) => message.exchange !== stored.get(message.id)?.exchange);
+    const changedMessages =
+      page.threadId && refreshed.length > 0
+        ? this.#database.changedConversationMessages(page.threadId, refreshed, stored)
+        : [];
+    if (page.threadId && changedMessages.length > 0)
+      page.revision = this.#database.persistConversationChanges({
+        agentId: page.agentId,
+        threadId: page.threadId,
+        activeTurnId: page.activeTurnId,
+        changedMessages,
+        eventType: "conversation.mailbox-reconciled",
+        detail: { messageCount: changedMessages.length },
+      });
+    this.#refreshQueuePositions(page.messages);
+  }
+
+  #refreshQueuePositions(messages: readonly ConversationMessage[]): void {
+    const queued = (delivery: { status: string } | undefined) => delivery?.status === "queued";
+    if (!messages.some((message) => queued(message.delivery) || message.exchange?.deliveries.some(queued))) return;
+    const positions = this.#mailbox.queuedPositions();
+    for (const message of messages) {
+      if (message.delivery && queued(message.delivery))
+        message.delivery.position = positions.get(message.delivery.id) ?? message.delivery.position;
+      for (const delivery of message.exchange?.deliveries ?? [])
+        if (queued(delivery)) delivery.position = positions.get(delivery.id) ?? delivery.position;
+    }
+  }
+
   reconcilePersistedMailboxMessages(agent: AgentSummary): void {
     if (!agent.threadId) return;
-    const page = this.#database.readConversationPage(agent.id, agent.threadId, { type: "latest" }, 100);
-    const persisted: ConversationSnapshot = {
-      agentId: page.agentId,
-      threadId: page.threadId,
-      activeTurnId: page.activeTurnId,
-      revision: page.revision,
-      messages: page.messages,
+    const before = this.#reconciledThreadKey(agent.id, agent.threadId);
+    const known = this.#reconciledThreads.get(agent.id);
+    if (before && known && sameReconciledThreadKey(before, known)) return;
+    this.#reconciledThreads.delete(agent.id);
+    const settled = this.#reconcileThread(agent, agent.threadId);
+    const after = settled ? this.#reconciledThreadKey(agent.id, agent.threadId) : null;
+    if (after) this.#reconciledThreads.set(agent.id, after);
+  }
+
+  #reconciledThreadKey(agentId: string, threadId: string): ReconciledThreadKey | null {
+    if (this.#database.connection.isTransaction) return null;
+    const mailboxGeneration = this.#mailbox.savedStateGeneration();
+    if (mailboxGeneration === null) return null;
+    const live = this.#conversation.loadedSnapshot(agentId);
+    return {
+      threadId,
+      revision: this.#database.readConversationRevision(agentId, threadId),
+      messageChangeSequence: this.#database.threadMessageChangeSequence(threadId),
+      mailboxGeneration,
+      live: live ? new WeakRef(live) : undefined,
+      liveRevision: live?.revision,
+      liveMessageCount: live?.messages.length,
     };
-    const previousMessageIds = new Set(persisted.messages.map((message) => message.id));
-    const previousSignature = conversationContentSignature(persisted);
+  }
+
+  #reconcileThread(agent: AgentSummary, threadId: string): boolean {
+    const page = this.#database.readLatestConversation(agent.id, threadId);
+    const persisted: ConversationSnapshot = {
+      ...page,
+      messages: page.messages.map((message) => ({ ...message })),
+    };
     const oldest = persisted.messages[0]?.createdAt;
     this.syncMailboxMessages(
       persisted,
       this.#mailbox.conversationMessages(agent.id, oldest === undefined ? {} : { fromCreatedAt: oldest }),
     );
-    if (conversationContentSignature(persisted) === previousSignature) return;
-    // The signature also changes with key order, which the stored rows keep. Write only the
-    // messages that store differently, so a read with no real change writes nothing (#2224).
-    const changedMessages = this.#database.changedConversationMessages(agent.threadId, persisted.messages);
-    const removedMessageIds = [...previousMessageIds].filter(
-      (messageId) => !persisted.messages.some((message) => message.id === messageId),
-    );
-    if (changedMessages.length > 0 || removedMessageIds.length > 0) {
-      this.#database.persistConversationChanges({
-        agentId: agent.id,
-        threadId: agent.threadId,
-        activeTurnId: persisted.activeTurnId,
-        changedMessages,
-        removedMessageIds,
-        eventType: "conversation.mailbox-reconciled",
-        detail: {
-          messageCount: changedMessages.length,
-        },
-      });
-    }
+    if (!sameStoredContent(persisted.messages, page.messages)) this.#persistMailboxChanges(threadId, page, persisted);
     const live = this.#conversation.snapshot(agent.id);
     if (live) {
       const liveOldest = live.messages[0]?.createdAt;
@@ -150,37 +241,56 @@ export class MailboxSync {
         this.#mailbox.conversationMessages(agent.id, liveOldest === undefined ? {} : { fromCreatedAt: liveOldest }),
       );
     }
+    return !hasOpenOutgoingRequest(persisted.messages) && !(live && hasOpenOutgoingRequest(live.messages));
   }
 
-  /**
-   * The queue the user reads, carrying the reason it waits when something outside this agent holds
-   * it. `AgentService.listQueue` returns this as well, so a reload and a reconnect report the same
-   * wait as the event below.
-   */
+  #persistMailboxChanges(threadId: string, page: ConversationSnapshot, persisted: ConversationSnapshot): void {
+    const stored = new Map(page.messages.map((message) => [message.id, message]));
+    const changedMessages = this.#database.changedConversationMessages(threadId, persisted.messages, stored);
+    const keptMessageIds = new Set(persisted.messages.map((message) => message.id));
+    const removedMessageIds = [...stored.keys()].filter((messageId) => !keptMessageIds.has(messageId));
+    if (changedMessages.length === 0 && removedMessageIds.length === 0) return;
+    this.#database.persistConversationChanges({
+      agentId: page.agentId,
+      threadId,
+      activeTurnId: persisted.activeTurnId,
+      changedMessages,
+      removedMessageIds,
+      eventType: "conversation.mailbox-reconciled",
+      detail: {
+        messageCount: changedMessages.length,
+      },
+    });
+  }
+
   queueSnapshot(agentId: string): QueueSnapshot {
-    const queue = this.#mailbox.listQueue(agentId);
+    return this.withHold(this.#mailbox.listQueue(agentId));
+  }
+
+  withHold(queue: QueueSnapshot): QueueSnapshot {
     if (!queue.deliveries.some((delivery) => delivery.status === "queued")) return queue;
-    const hold = this.#hooks.queueHold(agentId);
+    const hold = this.#hooks.queueHold(queue.agentId);
     return hold ? { ...queue, hold } : queue;
   }
 
   emitQueue(agentId: string): void {
     const queue = this.queueSnapshot(agentId);
-    let routinesChanged = false;
-    for (const delivery of queue.deliveries) {
-      if (this.#routines.reconcileDelivery(delivery)) routinesChanged = true;
-    }
+    const routinesChanged = this.#routines.reconcileDeliveries(agentId, [
+      ...queue.deliveries,
+      ...this.#mailbox.taskRoutineDeliveries(agentId),
+    ]);
     this.#hooks.emit({ type: "queue-changed", snapshot: queue });
     if (routinesChanged) this.#routines.stateChanged(agentId);
+    this.#emitThreadRequests();
     const affectedAgents = new Set([agentId, ...this.#mailbox.senderAgentIdsForRecipient(agentId)]);
     for (const affectedAgentId of affectedAgents) {
       const snapshot = this.#conversation.snapshotToUpdate(affectedAgentId);
       if (!snapshot) continue;
-      const previousSignature = conversationContentSignature(snapshot);
+      const before = syncedFields(snapshot);
       this.syncMailboxMessages(snapshot);
-      if (conversationContentSignature(snapshot) !== previousSignature) this.#conversation.emitConversation(snapshot);
+      if (syncChanged(before, snapshot)) this.#conversation.emitConversation(snapshot);
       else if (!this.#conversation.hasPublishedConversation(affectedAgentId))
-        this.#conversation.publishConversation(snapshot);
+        this.#conversation.publishConversation(snapshot, conversationContentSignature(snapshot));
     }
   }
 
@@ -188,10 +298,6 @@ export class MailboxSync {
     queueMicrotask(() => {
       Effect.runFork(
         Effect.gen({ self: this }, function* () {
-          // A provider response can arrive before the mailbox writes complete. Associate every
-          // still-starting row with the confirmed turn before publishing the retry. This is safe:
-          // the turn id came from the provider, and it prevents a second drain from replaying it.
-          // Check the active marker again so a delayed retry cannot claim a new turn's rows.
           if (turnId && this.#conversation.snapshotWithTurn(agentId, turnId)) {
             const accepted = new Set(deliveryIds);
             for (const deliveryId of accepted) {
@@ -218,4 +324,64 @@ export class MailboxSync {
       );
     });
   }
+}
+
+interface SyncedMessageFields {
+  readonly message: ConversationMessage;
+  readonly exchange: ConversationMessage["exchange"];
+  readonly reactions: ConversationMessage["reactions"];
+  readonly reaction: ConversationMessage["reaction"];
+}
+
+function syncedFields(snapshot: ConversationSnapshot): SyncedMessageFields[] {
+  return snapshot.messages.map((message) => ({
+    message,
+    exchange: message.exchange,
+    reactions: message.reactions,
+    reaction: message.reaction,
+  }));
+}
+
+function syncChanged(before: readonly SyncedMessageFields[], snapshot: ConversationSnapshot): boolean {
+  if (before.length !== snapshot.messages.length) return true;
+  return snapshot.messages.some((message, index) => {
+    const previous = before[index];
+    if (!previous) return true;
+    if (
+      previous.message === message &&
+      previous.exchange === message.exchange &&
+      previous.reaction === message.reaction &&
+      JSON.stringify(previous.reactions) === JSON.stringify(message.reactions)
+    )
+      return false;
+    const { message: previousMessage, ...previousFields } = previous;
+    return JSON.stringify({ ...previousMessage, ...previousFields }) !== JSON.stringify(message);
+  });
+}
+
+function sameReconciledThreadKey(left: ReconciledThreadKey, right: ReconciledThreadKey): boolean {
+  return (
+    left.threadId === right.threadId &&
+    left.revision === right.revision &&
+    left.messageChangeSequence === right.messageChangeSequence &&
+    left.mailboxGeneration === right.mailboxGeneration &&
+    left.live?.deref() === right.live?.deref() &&
+    left.liveRevision === right.liveRevision &&
+    left.liveMessageCount === right.liveMessageCount
+  );
+}
+
+function hasOpenOutgoingRequest(messages: readonly ConversationMessage[]): boolean {
+  return messages.some(
+    (message) =>
+      message.exchange?.direction === "outgoing" &&
+      message.exchange.deliveries.some(({ status }) => OPEN_STATUSES.has(status)),
+  );
+}
+
+function sameStoredContent(synced: readonly ConversationMessage[], stored: readonly ConversationMessage[]): boolean {
+  return isDeepStrictEqual(
+    JSON.parse(JSON.stringify(synced.map(withoutQueuePositions))),
+    stored.map(withoutQueuePositions),
+  );
 }

@@ -4,6 +4,7 @@ import {
   Bubble,
   BubbleContent,
   Button,
+  Lock,
   Message,
   MessageContent,
   MessageFooter,
@@ -25,7 +26,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show
 import { ChatScrollRail, createChatScrollRail, type UnloadedHistory } from "./ChatScrollRail";
 import { calculateChatScrollMargin, chatHistoryBoundaryReached, createChatVirtualizer } from "./createChatVirtualizer";
 import { anchorNewMessages, type NewMessageTally, tallyNewMessages } from "./new-message-tally";
-import { isSendShortcutKey, type SendShortcut, sendShortcutAriaKey, sendShortcutHintKey } from "./send-shortcut";
+import { type SendShortcut, sendShortcutAriaKey, sendShortcutHintKey, submitsOnEnter } from "./send-shortcut";
 
 interface DirectConversationProps {
   member: TeamPresenceMember;
@@ -34,7 +35,6 @@ interface DirectConversationProps {
   loading: boolean;
   loadError: string | null;
   hasOlder?: boolean;
-  /** The messages above the loaded page, for the scroll rail. Absent when the host does not count them. */
   unloadedHistory?: UnloadedHistory | undefined;
   loadingOlder?: boolean;
   olderError?: string | null;
@@ -45,15 +45,12 @@ interface DirectConversationProps {
   onLoadOlder?: () => void;
   onOpenMessage?: (messageId: string) => Promise<void>;
   onTypingChange: (typing: boolean) => void;
-  /**
-   * Which chord sends the message. Enter keeps the current behavior; in the modifier mode
-   * plain Enter adds a line. The renderer resolves the platform and passes it.
-   */
   sendShortcut?: SendShortcut;
 }
 
 export function DirectConversation(props: DirectConversationProps) {
   const { t, format, errorMessage } = useText();
+  const shortcut = () => props.sendShortcut ?? "enter";
   const [text, setText] = createSignal("");
   const [sending, setSending] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -71,7 +68,6 @@ export function DirectConversation(props: DirectConversationProps) {
   let stickToLatest = true;
   let lastThreadId: string | undefined;
   let newMessages: NewMessageTally = { count: 0, anchorId: undefined };
-  /* Every message anchors the count, but the reader's own arrival is not news to them. */
   const timelineRows = createMemo(
     () =>
       props.snapshot?.messages.map((message) => ({
@@ -88,24 +84,25 @@ export function DirectConversation(props: DirectConversationProps) {
     getScrollElement: () => messageList ?? null,
     estimateSize: () => 56,
     getItemKey: (index) => props.snapshot?.messages[index]?.id ?? index,
-    keyVersion: () => {
-      const messages = props.snapshot?.messages;
-      return `${messages?.[0]?.id ?? ""}:${messages?.at(-1)?.id ?? ""}`;
-    },
     scrollMargin: virtualScrollMargin,
     onChange: (instance) => {
       const first = instance.getVirtualItems()[0];
       if (!first) return;
-      // The reader has to be at the top as well: a short thread renders row 0 at the newest message.
       if (chatHistoryBoundaryReached(messageList, first.index) && props.hasOlder && !props.loadingOlder) {
         props.onLoadOlder?.();
       }
     },
   });
   const virtualMessageRows = createMemo(() => messageVirtualizer.getVirtualItems());
+  const historyLine = createMemo<{ member: string; kept: boolean }>((previous) => {
+    const member = props.member.id;
+    const kept = Boolean(props.hasOlder || props.olderError) || (previous?.member === member && previous.kept);
+    return { member, kept };
+  });
   const rail = createChatScrollRail({
     rows: () => props.snapshot?.messages ?? [],
     question: (message) => (message.senderMemberId === props.currentMemberId ? message.text : undefined),
+    reply: (message) => (message.senderMemberId === props.currentMemberId ? undefined : message.text),
     unloaded: () => props.unloadedHistory,
     virtualizer: messageVirtualizer,
     onLoadOlder: () => props.onLoadOlder?.(),
@@ -141,7 +138,6 @@ export function DirectConversation(props: DirectConversationProps) {
         newMessages = anchorNewMessages(rows);
         setNewMessageCount(0);
       } else {
-        // The sticky flag has to be read here: the frame below has already moved the view.
         newMessages = tallyNewMessages(newMessages, rows, stickToLatest);
         setNewMessageCount(newMessages.count);
       }
@@ -287,7 +283,7 @@ export function DirectConversation(props: DirectConversationProps) {
           </div>
         </div>
         <span class="direct-private-label no-drag">
-          <LockIcon /> {t("conversation.direct.private")}
+          <Lock /> {t("conversation.direct.private")}
         </span>
       </header>
 
@@ -346,9 +342,15 @@ export function DirectConversation(props: DirectConversationProps) {
                 </div>
               }
             >
-              <Show when={props.loadingOlder || props.olderError}>
-                <div class="conversation-history-status" role={props.olderError ? "alert" : "status"}>
-                  <Show when={props.olderError} fallback={t("conversation.direct.loadingOlder")}>
+              <Show when={historyLine().kept}>
+                <div
+                  class="conversation-history-status"
+                  role={props.olderError ? "alert" : props.loadingOlder ? "status" : undefined}
+                >
+                  <Show
+                    when={props.olderError}
+                    fallback={props.loadingOlder ? t("conversation.direct.loadingOlder") : undefined}
+                  >
                     <span>{props.olderError}</span>
                     <Button type="button" variant="ghost" size="xs" onClick={() => props.onLoadOlder?.()}>
                       {t("common.retry")}
@@ -372,7 +374,6 @@ export function DirectConversation(props: DirectConversationProps) {
                     if (!message) return null;
                     const own = () => message.senderMemberId === props.currentMemberId;
                     const previous = () => props.snapshot?.messages[virtualRow.index - 1];
-                    // The unread boundary keeps the full entry gap so its divider stays legible.
                     const grouped = () =>
                       previous()?.senderMemberId === message.senderMemberId &&
                       message.id !== props.snapshot?.readState?.firstUnreadMessageId;
@@ -447,14 +448,7 @@ export function DirectConversation(props: DirectConversationProps) {
             disabled={sending()}
             onValueChange={updateText}
             onKeyDown={(event) => {
-              // The browser owns the key that commits an IME composition. Safari sends it
-              // after `compositionend` without `isComposing`; keyCode 229 marks it.
-              if (event.isComposing || event.keyCode === 229) return;
-              const shortcut = props.sendShortcut ?? "enter";
-              // Enter to send keeps the previous chord: every Enter without Shift sends.
-              if (shortcut === "enter") {
-                if (event.key !== "Enter" || event.shiftKey) return;
-              } else if (!isSendShortcutKey(event, shortcut)) return;
+              if (event.isComposing || event.keyCode === 229 || !submitsOnEnter(event, shortcut())) return;
               event.preventDefault();
               void send();
             }}
@@ -463,8 +457,8 @@ export function DirectConversation(props: DirectConversationProps) {
             variant="default"
             type="button"
             aria-label={t("conversation.direct.send")}
-            aria-keyshortcuts={sendShortcutAriaKey(props.sendShortcut ?? "enter")}
-            title={t(sendShortcutHintKey(props.sendShortcut ?? "enter", "send"))}
+            aria-keyshortcuts={sendShortcutAriaKey(shortcut())}
+            title={t(sendShortcutHintKey(shortcut(), "send"))}
             disabled={!text().trim() || sending() || props.connectionReady === false}
             onClick={() => void send()}
           >
@@ -478,13 +472,4 @@ export function DirectConversation(props: DirectConversationProps) {
 
 function messageTime(value: string, format: TextValue["format"]): string {
   return formatChatTimestamp(new Date(value), format);
-}
-
-function LockIcon() {
-  return (
-    <svg aria-hidden="true" viewBox="0 0 16 16">
-      <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" />
-      <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" />
-    </svg>
-  );
 }

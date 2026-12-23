@@ -2,7 +2,7 @@
 
 The OpenBot image is the Linux release, run as a [self-hosted server](self-hosted-server.md) in a
 container. It is a normal Remote host of your account. You use it from the desktop app, the iPhone
-app or `openbot.run/app`. The image is `ghcr.io/nightly-labs/openbot`, for `linux/amd64` and
+app or `openbot.run/app`. The image is `ghcr.io/openbot-hub/openbot`, for `linux/amd64` and
 `linux/arm64`.
 
 ## Run
@@ -10,8 +10,8 @@ app or `openbot.run/app`. The image is `ghcr.io/nightly-labs/openbot`, for `linu
 With Docker Compose:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/compose.yaml
-curl -fsSLO https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/seccomp.json
+curl -fsSLO https://raw.githubusercontent.com/openbot-hub/openbot/main/docker/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/openbot-hub/openbot/main/docker/seccomp.json
 docker compose up -d
 docker compose exec openbot openbot login
 ```
@@ -19,14 +19,25 @@ docker compose exec openbot openbot login
 With `docker run`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/seccomp.json
+curl -fsSLO https://raw.githubusercontent.com/openbot-hub/openbot/main/docker/seccomp.json
 docker run -d --name openbot --restart unless-stopped \
   --security-opt seccomp=seccomp.json --security-opt no-new-privileges:true \
   --shm-size 1g --stop-timeout 60 \
   -v openbot-data:/data \
-  ghcr.io/nightly-labs/openbot:latest
+  ghcr.io/openbot-hub/openbot:latest
 docker exec -it openbot openbot login
 ```
+
+These commands get the files from `main` and run `latest`. To pin a release (see [Tags](#tags)),
+get the files of the same release tag, and use its version in the image. For example, for 0.76.1:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/openbot-hub/openbot/v0.76.1/docker/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/openbot-hub/openbot/v0.76.1/docker/seccomp.json
+```
+
+Then set `image: ghcr.io/openbot-hub/openbot:0.76.1` in `compose.yaml`, or use
+`ghcr.io/openbot-hub/openbot:0.76.1` in `docker run`.
 
 `openbot login` asks for your email and the code that OpenBot sends to it. An operator who sets up
 the container for somebody else can use `openbot login --claim` instead (see
@@ -55,11 +66,12 @@ For Amazon ECS, see [AWS ECS](aws-ecs.md).
 
 The container publishes no port. OpenBot only connects out: to the account server, to the providers,
 and to Signal and TURN for remote use. The Team API listens on `127.0.0.1` in the container.
-The container does not serve a web interface. After `openbot login`, use
-[`openbot.run/app`](https://openbot.run/app) with the same account to select the server. A web
-client at your own origin is not included in this image. The
-[self-hosted account service](self-hosting.md#what-changes) is a separate deployment with its own
-client limits.
+The container does not serve a web interface, except the setup page of
+`OPENBOT_SETUP_PAGE_PORT` (see [Umbrel](umbrel.md#the-setup-page)). Run `openbot login`. Then
+sign in to [`openbot.run/app`](https://openbot.run/app) with that account and select the server.
+The image includes no web client for your own domain. Deploy the
+[self-hosted account service](self-hosting.md#what-changes) separately if you need it.
+See that guide for client restrictions.
 
 ## Network
 
@@ -111,7 +123,13 @@ that user and keep everything there:
 | `/data/.config/OpenBot` | The database `openbot.db`, logs, the downloaded provider runtimes and the browser data. |
 | `/data/OpenBot` | The agent workspaces (`Agents`), `Shared` and `Downloads`. |
 | `/data/.local/share/keyrings`, `/data/.config/openbot-container` | The keyring and its password. The keyring has the key of the encrypted data in `/data`. |
+| `/data/.local/bin` | Programs that you or agents install, for example with `uv` or `pipx`. The image puts this folder on `PATH`. |
 | Other files in `/data` | Provider sign-ins and the files of agent tools, for example `~/.codex` and `~/.claude`. |
+
+An update makes a new container from the new image, so a package that you install outside `/data`,
+for example with `apt-get`, goes away. Install tools as the user `openbot` into `~/.local`. For
+example, `curl -LsSf https://astral.sh/uv/install.sh | sh`, then `~/.local/bin/uv python install`,
+gives agents a Python that stays after updates.
 
 Keep `/data` as one unit. The encrypted data cannot open without the keyring, and the keyring cannot
 open without its password file. Use one volume for one container at a time.
@@ -262,6 +280,14 @@ when it is newer than the container. For an install, it makes the container agai
 with the same data. It writes the state of the request to `update-status`, which the container mounts
 read-only.
 
+After each download and each start, `openbot-instance` removes the OpenBot images that have no tag
+and that no container uses (`docker image prune` with the label `org.opencontainers.image.source` of
+OpenBot). Each release adds about 1.4 GB, so without this the disk of the host fills up. Images of
+other programs, tagged images (`OPENBOT_TAG`) and the images that a container uses stay. A host with
+an older copy of the `docker` folder keeps all old images: copy the new folder to the host, then run
+`docker image prune --filter label=org.opencontainers.image.source=https://github.com/openbot-hub/openbot`
+once.
+
 `setup` installs the units. `create`, `up` and `upgrade` make the folders, add the tmpfs of the
 requests to `/etc/fstab` and enable the path unit of the instance. An instance with `OPENBOT_TAG` in
 its env file keeps that tag and offers no update in the app. An instance made before this release gets them with `setup`, then
@@ -344,13 +370,14 @@ openbot-instance restore main 20261014T040000Z --replace
 openbot-instance up main
 ```
 
-`restore` checks the checksums and verifies the backup in a temporary folder before it stops the
-container. It uses the same checks and temporary space as `verify`, even if the backup was verified
-before. Thus `restore` also needs `sqlite3` 3.37 or later on the host. A failed verification keeps
-the target in its current state and its data unchanged. The verification status records the failure
-and keeps the last successful result. After verification, `restore` stops the container and unpacks
-the backup next to the data. Only when the archive is unpacked does it replace `/data`. When the
-instance has data, `restore` needs `--replace`, which deletes that data, so back it up first.
+`restore` needs `sqlite3` 3.37 or later on the host and as much temporary space as `verify`.
+It checks the backup checksums and repeats the full `verify` procedure in a temporary folder,
+even if you verified this backup earlier. If verification fails, the container and its data stay
+as they were. The verification status shows the failure and retains the last successful result.
+
+Only after these checks pass does `restore` stop the container. It unpacks the archive beside
+the current data and checks the required files before it replaces the contents of `/data`.
+When the instance has data, `restore` needs `--replace`, which deletes that data, so back it up first.
 Because the old data stays until the end, the disk of the instance needs free space for the data of
 the backup. When it has less, copy the old data to another disk, delete it from
 `/srv/openbot/<name>/data`, and restore into the empty folder.
@@ -368,52 +395,63 @@ the backup. When it has less, copy the old data to another disk, delete it from
 
 ## Upgrades
 
+When OpenBot cannot start, for example after a failed start of a new image, it stops its start loop
+and runs its safe mode: each member's app shows why the server does not start and which version it
+runs. The safe mode opens no database. After one hour it exits, and the restart policy starts the
+container again. A newer image is the fix. See [hosted servers](hosted-servers.md#start-loop).
+
+The entrypoint also starts the [watchdog](hosted-servers.md#watchdog) of the hosted servers. When
+main stops updating its heartbeat file for 10 minutes, for example because its main thread is
+blocked, the watchdog stops OpenBot with `SIGKILL`. The container then exits, and the restart policy
+starts it again. A blocked main thread cannot answer `docker stop`, so without the watchdog the
+container stayed running and did not answer until someone restarted it.
+
 OpenBot does not update itself in a container. A new image replaces it. An instance of
 `docker/instances` can ask the host for that from the app, see
 [Updates from the app](#updates-from-the-app). Do not go back to an older tag: an older OpenBot cannot
 open a database that a newer one migrated, so it does not start.
 
-### Update automation
+### Select a release in an update script
 
-`latest` follows the newest published release. The release workflow does not publish a floating
-minor tag such as `0.39`, or a separate `stable` tag. For a controlled upgrade, keep an exact
-version in your Compose file or `OPENBOT_TAG` in the instance env file.
+To control when you upgrade, specify the full version in Compose or set `OPENBOT_TAG` in the
+instance env file. The `latest` tag changes with each published release. The release workflow
+publishes neither `stable` nor a tag for a minor series such as `0.39`.
 
-The [GitHub latest-release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
-is the machine-readable source for the newest full release. For example, this read-only command
-prints its tag:
+A script can read the tag of the most recent full release from the
+[GitHub latest-release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release).
+This command only reads the release information.
 
 ```sh
-gh api repos/nightly-labs/openbot/releases/latest --jq '.tag_name'
+gh api repos/openbot-hub/openbot/releases/latest --jq '.tag_name'
 ```
 
-Automation can poll that metadata and download an image. Installation needs these checks:
+You can automate the lookup and download. Before you install the image, do these steps.
 
-1. Read the release notes and check that the candidate is newer than the running version. Stop on
-   an API error or an unexpected tag. Do not substitute `latest` for a failed version lookup.
-2. Compare your deployment files with the files at the candidate release tag. Check
-   `docker/compose.yaml` and `docker/seccomp.json`. For an instance of `docker/instances`, check
-   the `docker/instances/` files too. These files can change between releases; there is no promise
-   that an old copy remains sufficient. Stop for operator review when they change. Keep local
-   settings.
-3. Pull the exact image tag and check its release version and architecture before replacing the
-   container. The release workflow publishes the GitHub release before the image tags, so a new
-   release can appear while its image is not available yet. A failed pull leaves installation pending.
-4. Back up the complete `/data` recovery unit, including the keyring and password file. For an
-   instance of `docker/instances`, run `openbot-instance backup <name> --verify`, see
-   [Backups](#backups). For a container from `docker/compose.yaml` or `docker run`, stop the
-   container, confirm that it stopped, and copy the volume, see [Data](#data). Keep the previous
-   complete backup.
-5. Replace the container with the chosen image and the same volume and runtime options. For an
-   instance of `docker/instances`, set `OPENBOT_TAG` in its env file and run
-   `openbot-instance upgrade <name>`. This command takes the lock of the instance, so no backup,
-   restore or update from the app runs at the same time. A manual replacement does not take the
-   lock. Check `openbot status` and the container log before the upgrade is reported as complete.
+1. Stop if the API call fails or returns an unexpected tag. Never use `latest` as a substitute.
+   Read the release notes and verify that the version is newer than the one in use.
+2. Compare your copies of `docker/compose.yaml` and `docker/seccomp.json` with the versions at
+   the release tag. If you use `docker/instances`, include the files in `docker/instances/`.
+   Older files can be incompatible with the new image. If any file changed, stop the upgrade
+   until an operator reviews the changes. Preserve your local settings.
+3. Pull the image with the full version tag. GitHub can show the release before the workflow
+   publishes the image. If the pull fails, wait to install the release. Verify the version and
+   architecture of the image before you replace the container.
+4. Keep your previous full backup. Make a new copy of all of `/data`, including the keyring
+   and its password file.
+   - With `docker/instances`, run `openbot-instance backup <name> --verify`. See [Backups](#backups).
+   - With `docker/compose.yaml` or `docker run`, stop the container. Confirm that it is no longer
+     running before you copy the volume. See [Data](#data).
+5. Use the selected image to replace the container. Reuse its volume and runtime options.
+   For `docker/instances`, set `OPENBOT_TAG` in the instance env file and run
+   `openbot-instance upgrade <name>`. The command locks the instance to prevent a backup,
+   a restore or an update from the app during the upgrade. If you replace the container
+   manually, you have no such lock. Before you report success, run `openbot status` and
+   inspect the container log.
 
-An unattended image watcher does not perform these checks or make a consistent backup. Keep the
-installation step under operator control unless your own job implements them. A failed upgrade
-must not start an older image against the upgraded data. Recovery uses the complete backup with
-a compatible release, not an image-tag rollback of the live volume.
+Keep an operator in control of installation unless your automation performs all five steps.
+An image watcher alone cannot verify the deployment or make a consistent backup.
+If the upgrade fails, restore the complete backup with a compatible release. Never start an
+older image with the live volume after a database upgrade.
 
 ## Memory
 
@@ -434,7 +472,8 @@ Main has an OOM score adjustment of 0 in the container, and each process that it
 So when the container is out of memory, the kernel is more likely to stop a provider CLI, an MCP
 server or an agent tool than OpenBot. Agent processes also run at nice 10, and at the `critical` level
 main stops leftover agent processes, such as the workers of a build whose parent was stopped. See
-[agent processes](hosted-servers.md#memory).
+[agent processes](hosted-servers.md#memory). The container does not split its cgroup: agent processes
+share the CPU, disk and memory of the container with main.
 
 ## Environment
 
@@ -444,9 +483,12 @@ environment of OpenBot, so they can read these values.
 | Variable | Use |
 | --- | --- |
 | `XAI_API_KEY`, `CURSOR_API_KEY`, `CLINE_API_KEY` | A provider API key. |
-| `OPENBOT_CODEX_PATH`, `OPENBOT_CLAUDE_PATH`, `OPENBOT_GROK_PATH`, `OPENBOT_OPENCODE_PATH`, `OPENBOT_CURSOR_PATH`, `OPENBOT_CLINE_PATH`, `OPENBOT_KIMI_PATH`, `OPENBOT_ANTIGRAVITY_PATH`, `OPENBOT_PI_PATH`, `OPENBOT_MUSE_PATH` | Another provider executable. Mount it read-only in the container. |
+| `OPENBOT_CODEX_PATH`, `OPENBOT_CLAUDE_PATH`, `OPENBOT_GROK_PATH`, `OPENBOT_OPENCODE_PATH`, `OPENBOT_CURSOR_PATH`, `OPENBOT_CLINE_PATH`, `OPENBOT_KIMI_PATH`, `OPENBOT_DEVIN_PATH`, `OPENBOT_COPILOT_PATH`, `OPENBOT_MISTRAL_PATH`, `OPENBOT_ANTIGRAVITY_PATH`, `OPENBOT_PI_PATH`, `OPENBOT_MUSE_PATH`, `OPENBOT_HERMES_PATH` | Another provider executable. Mount it read-only in the container. With `OPENBOT_HERMES_PATH`, OpenBot does not offer the Hermes download. |
 | `OPENBOT_AUTH_API_URL` | Another account server, for example a [self-hosted account service](self-hosting.md). |
+| `OPENBOT_REMOTE_SIGNAL_URL` | The Signal of a [self-hosted account service](self-hosting.md#4-start-the-app), as a `wss:` URL. Set it together with `OPENBOT_AUTH_API_URL`. Without that variable, OpenBot does not start. |
 | `OPENBOT_DISPLAY_SIZE` | The size of the virtual display that computer use reads, as `WIDTHxHEIGHT` from 640x480 to 2576x2576. The default is 1280x800. A value that is not valid writes a warning in `docker logs`, and the container starts with 1280x800. See [Display size](self-hosted-server.md#display-size) for when to use 1920x1080. `docker/instances/compose.yaml` does not pass it, so an instance uses 1280x800. |
+| `OPENBOT_UMASK` | The file mask of OpenBot and its agents, as an octal number such as `027`. The default is `077`: new files are readable only by the user of OpenBot. Set `027` so that the group of a shared folder can read new files. The group can then also read the data of OpenBot in `/data`, such as the browser sign-ins. The mask must give the owner all access and other users no write access. A value that is not valid writes a warning in `docker logs`, and the container starts with `077`. The keyring and the start files stay readable only by the user of OpenBot. |
+| `OPENBOT_SETUP_PAGE_PORT` | A port from 1024 to 65535 for the [setup page](umbrel.md#the-setup-page), which signs the server in from a browser. The Umbrel app sets it. Publish the port only behind a proxy that asks for a password: any client that reaches it can sign in a server that is signed out. |
 
 ## Security
 
@@ -459,13 +501,53 @@ environment of OpenBot, so they can read these values.
 - **Not root.** The image runs as UID 1000. Root owns the release, so agents cannot change it. The
   release has no SUID file. `no-new-privileges` keeps it that way.
 - **Agents have full access in the container.** They run commands, change all of `/data` and use the
-  network. The container is the boundary. Do not mount the Docker socket, your home folder or another
+  network. The container is the boundary. All agents run as UID 1000, so an agent can read the files
+  and processes of the other agents, also the API key files of a Vault key that is for other agents.
+  Put agents that must not share keys in different containers. Do not mount the Docker socket, your home folder or another
   host folder that agents must not change.
-- **Check the image.** Each release image has a build provenance attestation:
+- **Check the image.** Each release image has a build provenance attestation from the release
+  workflow. This command accepts only an attestation that this workflow made for the tag of that
+  release:
 
   ```sh
-  gh attestation verify oci://ghcr.io/nightly-labs/openbot:<version> --repo nightly-labs/openbot
+  gh attestation verify oci://ghcr.io/openbot-hub/openbot:<version> \
+    --repo openbot-hub/openbot \
+    --signer-workflow openbot-hub/openbot/.github/workflows/release.yml \
+    --source-ref refs/tags/v<version>
   ```
+
+### User namespace check
+
+At its start, the container checks that it can make a user namespace for the Electron sandbox. When
+it cannot, the container stops, and `docker logs` shows the error of `unshare` and the causes that
+can give that error:
+
+| Error | Possible cause |
+| --- | --- |
+| `Operation not permitted` | The container does not have `seccomp.json`, or the host sets `kernel.unprivileged_userns_clone` to 0. |
+| `Permission denied` | An AppArmor policy of the host or of Docker refuses the user namespace. |
+| `write failed /proc/self/uid_map` | The host restricts unprivileged user namespaces, for example with `kernel.apparmor_restrict_unprivileged_userns`. |
+| `No space left on device` | The host sets `user.max_user_namespaces` to 0. |
+
+To find the cause, run these commands on the host. They change nothing. The third command starts a
+temporary container that stops at once. The last command shows the AppArmor profile that refused the
+user namespace.
+
+```sh
+sudo docker version --format '{{.Server.Version}}'
+sysctl user.max_user_namespaces kernel.unprivileged_userns_clone kernel.apparmor_restrict_unprivileged_userns
+sudo docker run --rm --security-opt seccomp=seccomp.json --entrypoint unshare ghcr.io/openbot-hub/openbot:<version> --user --map-root-user true
+sudo journalctl -k | grep 'apparmor="DENIED"' | grep -i userns
+```
+
+Do not use `seccomp=unconfined`, `--privileged` or `--no-sandbox` to pass the check.
+
+Not confirmed: on umbrelOS 2.0.1 (Debian 13, Docker 28.5.0), users report `Permission denied`, and
+one report has the kernel line `apparmor="DENIED" operation="userns_create" profile="docker-default"`
+(#14843, #21460, #28732). A possible reason: before Docker 29.5, the `docker-default` profile has no
+`abi` line, so the AppArmor parser of Debian 13 can compile it with user namespace mediation. Docker
+29.5 and newer adds `abi <abi/3.0>` to that profile when the host has that ABI file. A host with a
+newer Docker was not tested.
 
 ## How it works
 
@@ -475,12 +557,19 @@ checksums. `docker/Dockerfile` unpacks the AppImage to `/opt/OpenBot/app` and in
 of a self-hosted server from that release. The workflow starts and stops each image once, and pushes
 the images to GHCR only after the GitHub Release is published.
 
+The package step installs the current Ubuntu security updates, because the Ubuntu base image can be
+older than a fix: in November 2026 the newest `ubuntu:24.04` image still had libc6 2.39-0ubuntu8.9,
+and the glibc fixes of USN-9065-1 were only in the Ubuntu archive. Dependabot opens a pull request
+each week when a new `ubuntu:24.04` digest is available. It does not change the tag: the package
+lists are for Ubuntu 24.04.
+
 `tini` is process 1. It starts `resources/hosting/openbot-container` from the release, which checks
 that it can make a user namespace, starts D-Bus, two virtual displays and the keyring, and then
 becomes OpenBot with `OPENBOT_SERVER=1`. OpenBot shows its windows on `:0`, at 1280x800. The agents
 work on `:1`, at the size of `OPENBOT_DISPLAY_SIZE`, which the script names in
 `OPENBOT_AGENT_DISPLAY`. Computer Use and remote desktop use `:1`, so they do not show the OpenBot
-window. On a stop, tini gives the signal to OpenBot and waits for it.
+window. `:1` has a window manager (Openbox, from `openbot-desktop`), which tini adopts as it adopts
+Xvfb. On a stop, tini gives the signal to OpenBot and waits for it.
 `/opt/OpenBot/hosted/mode` is `container`, so the `openbot` command talks to the control socket and
 does not use systemd.
 
@@ -505,13 +594,25 @@ does not use systemd.
 - Not tested: a sign-in with `openbot login` in a container, remote use of a container from the app,
   Podman, Kubernetes, rootless Docker, and hosts that restrict user namespaces with AppArmor, such as
   Ubuntu 23.10 or newer. On such a host, the container can need an AppArmor profile that permits
-  `userns`.
+  `userns`. See [User namespace check](#user-namespace-check).
 - Host networking: users report that it makes the connection fast on a local network and on a
   Tailscale tailnet. This was not tested here. On a public Ubuntu 24.04 VPS with Docker 29, the
   bridge network connected in 2.0 to 2.6 s and host networking in 2.0 to 2.4 s.
 - The two displays of the entrypoint were tested with a stand-in for OpenBot: `:0` is 1280x800 and
   `:1` has the display size. Computer Use and remote desktop on `:1` were not tested.
+- The Openbox desktop on `:1` was tested in Ubuntu 24.04 and 26.04 containers (arm64) with the
+  steps of `openbot-container` and a stand-in for OpenBot: the background, the menu, the terminal
+  and the file manager, focus, Alt+Tab, Alt+F4, title bar drag, maximize, the close button, and a
+  restart after a kill. The image itself was not built with it.
 - Not tested: a Codex agent with Workspace only access in a container. Codex runs its commands in
   bubblewrap, which mounts its root in a user namespace. The seccomp profile allows `mount` only with
   `CAP_SYS_ADMIN` and always refuses `pivot_root`, and the `docker-default` AppArmor profile refuses
-  `mount`, so these commands can fail. An agent with Full access does not use bubblewrap.
+  `mount`, so these commands can fail. A user report confirms the failure
+  (`bwrap: Failed to make / slave: Operation not permitted`, #9694). The chat then shows a warning
+  that tells the user to choose Ask first or Full access. Agents with these two options do not use
+  bubblewrap.
+- A Claude agent with Workspace only access also runs its commands in bubblewrap, and fails in the
+  same way (#32481). For a command whose exit code 1 is a normal result, such as `grep` or `diff`,
+  Claude Code returns this failure as a result that is not an error, so OpenBot looks for the
+  bubblewrap failure in each command result. The chat then shows a warning that tells the user to
+  choose Full access or another provider.

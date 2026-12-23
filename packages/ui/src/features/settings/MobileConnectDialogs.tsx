@@ -31,42 +31,51 @@ import type { SettingsMobileConnectStore } from "./stores/mobile-connect-store";
 type Store = SettingsMobileConnectStore;
 
 const QR_SIZE = 176;
-/** How long a dialog shows the phone that connected before it closes. */
 const CONNECTED_CLOSE_MS = 1_400;
-/** The permanent code hides itself after this, so it does not stay on the screen. */
 const LINK_VISIBLE_SECONDS = 60;
 
 interface PhoneApp {
   platform: MobilePlatformLogoVariant;
-  label: string;
+  label: AppTextKey;
   url: string;
   qrLabel: AppTextKey;
   tag: AppTextKey;
 }
 
-/** The store page of each phone app. Its QR code opens the store on the phone. */
-const PHONE_APPS: readonly PhoneApp[] = [
+const PHONE_APPS = [
   {
     platform: "ios",
-    label: "iPhone",
+    label: "sidebar.mobileApp.iphone",
     url: IOS_APP_STORE_URL,
     qrLabel: "settings.mobileConnect.iosApp.qrLabel",
     tag: "settings.mobileConnect.qr.appStore",
   },
   {
     platform: "android",
-    label: "Android",
+    label: "sidebar.mobileApp.android",
     url: ANDROID_PLAY_STORE_URL,
     qrLabel: "settings.mobileConnect.androidApp.qrLabel",
     tag: "settings.mobileConnect.qr.playStore",
   },
-];
+] as const satisfies readonly PhoneApp[];
+
+export function mobileStoreApp(platform: MobilePlatformLogoVariant) {
+  return PHONE_APPS.find((phone) => phone.platform === platform) ?? PHONE_APPS[0];
+}
+
+export function MobileInstallCode(props: { app: PhoneApp }) {
+  const { t } = useText();
+  return (
+    <QrCode class="settings-mobile-qr-code" value={props.app.url} size={QR_SIZE} label={t(props.app.qrLabel)}>
+      <PlatformLogo platform={props.app.platform} class="settings-mobile-app-qr-platform" />
+    </QrCode>
+  );
+}
 
 function countdown(seconds: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-/** The tag under each code: what the code does, in words and with an icon. */
 function QrTag(props: { kind: "store" | "signin" | "permanent" | "success" | "idle"; children: JSX.Element }) {
   return (
     <span class="settings-mobile-qr-tag" data-kind={props.kind}>
@@ -89,8 +98,7 @@ function QrTag(props: { kind: "store" | "signin" | "permanent" | "success" | "id
   );
 }
 
-/** A code, the success mark over it when a phone connected, and its tag. */
-function CodeStage(props: { value: string; label: string; connected: boolean; tag: JSX.Element }) {
+function CodeStage(props: { value: string; label: string; connected: boolean; tag?: JSX.Element }) {
   return (
     <div class="settings-mobile-qr">
       <div class="settings-mobile-connect-qr-stage" data-success={props.connected ? "" : undefined}>
@@ -108,7 +116,6 @@ function CodeStage(props: { value: string; label: string; connected: boolean; ta
   );
 }
 
-/** Where a code appears when there is none. The same size as the code, so nothing moves. */
 function CodeSlot(props: { children: JSX.Element }) {
   return (
     <div class="settings-mobile-qr">
@@ -147,7 +154,6 @@ function DialogFrame(props: { open: boolean; title: string; onClose: () => void;
   );
 }
 
-/** Captures the phone that connected, and closes the dialog a moment later. */
 function createConnectedClose(source: () => { name: string; value: string } | null, close: () => void) {
   const [connected, setConnected] = createSignal<{ name: string; value: string } | null>(null);
   createEffect(source, (found) => {
@@ -163,25 +169,31 @@ function createConnectedClose(source: () => { name: string; value: string } | nu
 
 type AddScreen = "ask" | "install" | "signin";
 
-/**
- * Adds a phone in steps, with one code per step: the store code to get the app, or the one-time
- * sign-in code. Closing the dialog cancels a code that no phone used.
- */
+export interface MobileInstallRequest {
+  platform: MobilePlatformLogoVariant;
+  nonce: number;
+}
+
 export function MobileConnectAddPhoneDialog(props: {
   open: boolean;
   store: Store;
   canCancelTicket: boolean;
+  installRequest?: MobileInstallRequest | null;
   onClose: () => void;
 }) {
   const { t } = useText();
   const [screen, setScreen] = createSignal<AddScreen>("ask");
   const [platform, setPlatform] = createSignal<MobilePlatformLogoVariant>("ios");
+  createEffect(
+    () => props.installRequest,
+    (request) => {
+      if (!request) return;
+      setPlatform(request.platform);
+      setScreen("install");
+    },
+  );
   const session = () => props.store.state.connect.session;
-  const live = () => {
-    const current = session();
-    return Boolean(current && !current.collapsing && !current.successDeviceName && !props.store.expired());
-  };
-  // A code that no phone used is cancelled when its screen closes, also when it arrives after that.
+  const live = () => props.store.ticketActive();
   createEffect(
     () => !(props.open && screen() === "signin") && live() && !props.store.state.connect.busy && props.canCancelTicket,
     (cancel) => {
@@ -204,7 +216,7 @@ export function MobileConnectAddPhoneDialog(props: {
     if (!live()) void props.store.createTicket();
   };
   const back = () => setScreen("ask");
-  const app = () => PHONE_APPS.find((candidate) => candidate.platform === platform()) ?? PHONE_APPS[0];
+  const app = () => mobileStoreApp(platform());
   const title = () => {
     if (screen() === "install") return t("settings.mobileConnect.add.install.heading");
     if (screen() === "signin") return t("settings.mobileConnect.signIn.title");
@@ -255,7 +267,7 @@ export function MobileConnectAddPhoneDialog(props: {
                       {(phone) => (
                         <SlidingTabs.Trigger class="settings-mobile-app-tab" value={phone.platform}>
                           <PlatformLogo platform={phone.platform} />
-                          {phone.label}
+                          {t(phone.label)}
                         </SlidingTabs.Trigger>
                       )}
                     </For>
@@ -264,9 +276,7 @@ export function MobileConnectAddPhoneDialog(props: {
                 <Show when={app()} keyed>
                   {(phone) => (
                     <div class="settings-mobile-qr">
-                      <QrCode class="settings-mobile-qr-code" value={phone.url} size={QR_SIZE} label={t(phone.qrLabel)}>
-                        <PlatformLogo platform={phone.platform} class="settings-mobile-app-qr-platform" />
-                      </QrCode>
+                      <MobileInstallCode app={phone} />
                       <QrTag kind="store">{t(phone.tag)}</QrTag>
                     </div>
                   )}
@@ -276,7 +286,22 @@ export function MobileConnectAddPhoneDialog(props: {
                 </Text>
               </Match>
               <Match when={current === "signin"}>
-                <SignInCode store={props.store} connected={connected()} live={live()} />
+                <MobileSignInCode
+                  store={props.store}
+                  connected={connected()}
+                  tag={
+                    <QrTag kind="signin">
+                      {t("settings.mobileConnect.qr.signIn")}
+                      <span class="settings-mobile-qr-tag-time">{props.store.expiryLabel()}</span>
+                    </QrTag>
+                  }
+                >
+                  <ol class="settings-mobile-steps">
+                    <li>{t("settings.mobileConnect.step.open")}</li>
+                    <li>{t("settings.mobileConnect.step.scan")}</li>
+                    <li>{t("settings.mobileConnect.step.point")}</li>
+                  </ol>
+                </MobileSignInCode>
               </Match>
             </Switch>
           </div>
@@ -314,8 +339,12 @@ export function MobileConnectAddPhoneDialog(props: {
   );
 }
 
-/** The one-time code with its countdown, the phone that it connected, or a way to get a new code. */
-function SignInCode(props: { store: Store; connected: { name: string; value: string } | null; live: boolean }) {
+export function MobileSignInCode(props: {
+  store: Store;
+  connected?: { name: string; value: string } | null;
+  tag?: JSX.Element;
+  children?: JSX.Element;
+}) {
   const { t } = useText();
   return (
     <>
@@ -358,25 +387,16 @@ function SignInCode(props: { store: Store; connected: { name: string; value: str
             </div>
           )}
         </Match>
-        <Match when={props.live && props.store.state.connect.session}>
+        <Match when={props.store.ticketActive() && props.store.state.connect.session}>
           {(session) => (
             <>
               <CodeStage
                 value={session().ticket.qrData}
                 label={t("settings.mobileConnect.qrLabel")}
                 connected={false}
-                tag={
-                  <QrTag kind="signin">
-                    {t("settings.mobileConnect.qr.signIn")}
-                    <span class="settings-mobile-qr-tag-time">{props.store.expiryLabel()}</span>
-                  </QrTag>
-                }
+                tag={props.tag}
               />
-              <ol class="settings-mobile-steps">
-                <li>{t("settings.mobileConnect.step.open")}</li>
-                <li>{t("settings.mobileConnect.step.scan")}</li>
-                <li>{t("settings.mobileConnect.step.point")}</li>
-              </ol>
+              {props.children}
             </>
           )}
         </Match>
@@ -392,10 +412,6 @@ function SignInCode(props: { store: Store; connected: { name: string; value: str
   );
 }
 
-/**
- * The permanent link: what it is and a way to make one, or its code with a warning. The code shows
- * when the dialog opens, and hides when the dialog closes or after a minute.
- */
 export function MobileConnectLinkDialog(props: { open: boolean; store: Store; onClose: () => void }) {
   const { t } = useText();
   const link = () => props.store.state.link;
@@ -479,7 +495,6 @@ export function MobileConnectLinkDialog(props: { open: boolean; store: Store; on
   );
 }
 
-/** The permanent code with its warning. It counts down from its first render and hides at zero. */
 function LinkCode(props: { url: string; connectedName: string | null; onHide: () => void }) {
   const { t } = useText();
   const shownAt = Date.now();

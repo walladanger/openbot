@@ -6,6 +6,10 @@ export const messages = {
   "attachment.preview": "Podgląd: {name}",
   "attachment.notFound": "Nie znaleziono pliku",
   "attachment.download": "Pobierz {name}",
+  "attachment.downloadProgress": "{received} z {total}",
+  "attachment.stopDownload": "Zatrzymaj pobieranie {name}, {percent}%",
+  "attachment.downloadFailed": "Pobieranie nie powiodło się",
+  "attachment.retryDownload": "Ponów pobieranie {name}",
   "attachment.open": "Otwórz {name}",
   "attachment.loadMedia": "Odtwórz: {name}",
   "attachment.previewUnavailable": "Podgląd jest niedostępny.",
@@ -16,5 +20,7 @@ export const messages = {
   "attachment.error.fileFallback": "Plik",
   "attachment.error.fileNotFound":
     "Nie znaleziono „{name}” pod tą ścieżką. Plik mógł zostać przeniesiony lub usunięty.",
+  "attachment.error.linkBesideOriginal":
+    "Ten link jest względny wobec oryginalnego pliku, a załącznik nie zachowuje jego folderu. Poproś agenta, aby wysłał też podlinkowany plik, albo otwórz oryginalny plik z folderu agenta.",
   "attachment.error.previewFile": "Nie udało się wyświetlić podglądu „{name}”. Spróbuj ponownie.",
 } as const satisfies PartialTranslation<typeof source>;

@@ -1,4 +1,6 @@
 import { type DynamicRecord, isBoolean, isDynamicRecord, isNumber, isString } from "../runtime-values";
+import { TEAM_PROTOCOL_CAPABILITY_LIMITS } from "./capability-limits";
+import { teamRoutePathname } from "./route-pathname";
 
 export const TEAM_PROTOCOL_V1 = 1;
 export const TEAM_PROTOCOL_VERSION_HEADER = "OpenBot-Protocol-Version";
@@ -274,7 +276,6 @@ function isTeamProtocolV1EventType(value: string): value is keyof typeof TEAM_PR
   return TEAM_PROTOCOL_V1_EVENT_TYPE_SET.has(value);
 }
 
-// This is the frozen v1 wire validator. Do not replace its nested checks with current IPC validators.
 function isTeamProtocolV1KnownEvent(value: DynamicRecord): value is TeamProtocolV1Event {
   switch (value.type) {
     case "status":
@@ -400,7 +401,7 @@ function isV1BotSummary(value: unknown): value is TeamProtocolV1JsonObject {
     isV1Identifier(value.id) &&
     isV1BoundedString(value.name, 80) &&
     isV1BoundedString(value.title, 120) &&
-    isV1BoundedString(value.description, 16_000) &&
+    isV1BoundedString(value.description, 2_000) &&
     isBoolean(value.notifications) &&
     (value.provider === "codex" || value.provider === "claude" || value.provider === "grok") &&
     isString(value.model) &&
@@ -998,7 +999,7 @@ export function decodeTeamProtocolSupportV1(value: unknown): TeamProtocolSupport
     !isProtocolVersion(protocol.maximum) ||
     protocol.minimum > protocol.maximum ||
     !Array.isArray(value.capabilities) ||
-    value.capabilities.length > 64 ||
+    value.capabilities.length > TEAM_PROTOCOL_CAPABILITY_LIMITS[1] ||
     !value.capabilities.every(isCapability)
   ) {
     throw new Error("Invalid Team API compatibility response.");
@@ -1044,7 +1045,6 @@ interface TeamProtocolV1HttpContract {
   response: TeamProtocolV1HttpPayloadKind;
 }
 
-// This registry is the frozen v1 HTTP surface. A new route or a changed payload must use a new protocol.
 const TEAM_PROTOCOL_V1_HTTP_CONTRACTS = {
   "GET compatibility": { request: "none", response: "object" },
   "GET identity": { request: "none", response: "nullable-object" },
@@ -1898,11 +1898,8 @@ function projectV1RoutineSchedule(value: DynamicRecord): TeamProtocolV1JsonObjec
   }
 }
 
-// The host encodes every JSON response through this adapter, so a path `TEAM_API_ROUTES` builds that this
-// frozen list cannot name is a route no client can be answered on. Classification only: it reads the
-// list below and decides nothing, so exporting it leaves every released response meaning what it did.
 export function teamProtocolV1HttpRoute(method: string, path: string): TeamProtocolV1HttpRoute | null {
-  const pathname = new URL(path, "http://openbot.invalid").pathname;
+  const pathname = teamRoutePathname(path);
   const exact: Record<string, TeamProtocolV1HttpRoute> = {
     "GET /v1/compatibility": "GET compatibility",
     "GET /v1/identity": "GET identity",
@@ -2064,7 +2061,7 @@ function validateTeamProtocolV1HttpRequest(route: TeamProtocolV1HttpRoute, value
     case "POST agents":
       valid =
         isV1LimitedString(value.name, 80) &&
-        isV1BoundedString(value.description, 16_000) &&
+        isV1BoundedString(value.description, 2_000) &&
         isString(value.avatarSeed) &&
         (value.avatarHue === null || isV1OneOf([0, 30, 55, 100, 150, 185, 215, 245, 280, 320], value.avatarHue)) &&
         isV1BoundedString(value.initialMessage, 100_000);
@@ -2705,7 +2702,7 @@ function isV1BotUpdate(value: TeamProtocolV1JsonObject): boolean {
   return (
     (value.name === undefined || isV1BoundedString(value.name, 80)) &&
     (value.title === undefined || isV1BoundedString(value.title, 120)) &&
-    (value.description === undefined || isV1BoundedString(value.description, 16_000)) &&
+    (value.description === undefined || isV1BoundedString(value.description, 2_000)) &&
     (value.notifications === undefined || isBoolean(value.notifications)) &&
     (value.provider === undefined || isV1OneOf(["codex", "claude", "grok"], value.provider)) &&
     (value.model === undefined || isV1BoundedString(value.model, 160)) &&

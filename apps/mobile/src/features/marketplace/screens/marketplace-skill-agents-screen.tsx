@@ -2,8 +2,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { usePreventRemove } from "expo-router/react-navigation";
 import { Spinner, Typography } from "heroui-native";
-import Check from "lucide-react-native/icons/check";
 import { useEffect, useRef, useState } from "react";
+import { View } from "react-native";
 import { useCSSVariable } from "uniwind";
 import { AvatarThumbnail } from "@/features/agents/components/bloub-avatar";
 import { mobileAnalytics } from "@/features/analytics/mobile-analytics";
@@ -14,29 +14,44 @@ import {
   useMobileWorkspaceSelector,
 } from "@/features/workspace/context/mobile-workspace-context";
 import { queryKeys } from "@/features/workspace/model/query-keys";
+import { SaveError } from "@/shared/components/save-error";
+import { SheetCloseAction } from "@/shared/components/sheet-close-action";
 import { SheetSaveAction } from "@/shared/components/sheet-save-action";
 import { SheetScrollView } from "@/shared/components/sheet-scroll-view";
+import { RetryLine } from "@/shared/components/states/state-views";
 import { haptics } from "@/shared/lib/haptics";
+import { useSaveFailure } from "@/shared/lib/save-failure";
 import { useText } from "@/shared/lib/text";
+import { Check } from "@/shared/ui/icons";
 import { loadMarketplaceSkill } from "../api/marketplace-catalog";
 import { useMarketplaceInstalled } from "../model/use-marketplace";
+import { useSkillLibrary } from "../model/use-skill-library";
 
-/**
- * The second page of a skill's sheet: the agents of the server, to choose the ones that get the skill.
- * An agent that has it already shows so. Add skill installs it on each chosen agent, then goes back.
- */
 export function MarketplaceSkillAgentsScreen() {
   const { t, errorMessage } = useText();
-  const { serverId, skillId } = useLocalSearchParams<{ serverId: string; skillId: string }>();
+  const { serverId, skillId, source } = useLocalSearchParams<{
+    serverId: string;
+    skillId: string;
+    source?: string;
+  }>();
+  const fromLibrary = source === "library";
   const { session } = useMobileSession();
   const apiUrl = session?.apiUrl ?? null;
-  // The listing page read it already, so this answers from the cache.
-  const skill = useQuery({
+  const library = useSkillLibrary(serverId);
+  const catalogSkill = useQuery({
     queryKey: queryKeys.marketplace(apiUrl, "skill", skillId),
-    enabled: apiUrl !== null,
+    enabled: apiUrl !== null && !fromLibrary,
     retry: false,
     queryFn: ({ signal }) => loadMarketplaceSkill(apiUrl ?? "", skillId, signal),
   });
+  const catalog = {
+    skill: catalogSkill.data,
+    loading: catalogSkill.isPending,
+    failed: catalogSkill.isError,
+    retrying: catalogSkill.isFetching,
+    refetch: catalogSkill.refetch,
+  };
+  const skill = fromLibrary ? { ...library, skill: library.skills.find((item) => item.id === skillId) } : catalog;
   const { installAgentSkill } = useMobileWorkspaceActions();
   const queryClient = useQueryClient();
   const queryScope = useQueryScope();
@@ -45,12 +60,11 @@ export function MarketplaceSkillAgentsScreen() {
   const holders = new Set(installed.skillAgentIds(skillId));
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { failure, fail, clear } = useSaveFailure();
   const accent = String(useCSSVariable("--openbot-accent-text"));
   const lock = useRef(false);
   const [leaving, setLeaving] = useState(false);
   usePreventRemove(pending, () => undefined);
-  // Back only after the render that releases the guard, or the guard keeps the page.
   useEffect(() => {
     if (leaving) router.back();
   }, [leaving]);
@@ -66,16 +80,18 @@ export function MarketplaceSkillAgentsScreen() {
   }
 
   async function install() {
-    const detail = skill.data;
-    if (lock.current || chosen.size === 0 || !detail) return;
+    const target = fromLibrary
+      ? skill.skill && { skillId }
+      : catalogSkill.data && { skillId: catalogSkill.data.id, versionId: catalogSkill.data.versionId };
+    if (lock.current || chosen.size === 0 || !target) return;
     lock.current = true;
     setPending(true);
-    setError(null);
+    clear();
     const added: string[] = [];
     try {
       await mobileAnalytics.operation("marketplace_action", { entity: "skill", action: "install" }, async () => {
         for (const agentId of chosen) {
-          await installAgentSkill({ agentId, skillId: detail.id, versionId: detail.versionId }, serverId);
+          await installAgentSkill({ agentId, ...target }, serverId);
           added.push(agentId);
         }
       });
@@ -83,16 +99,14 @@ export function MarketplaceSkillAgentsScreen() {
       setPending(false);
       setLeaving(true);
     } catch (cause) {
-      void haptics.notification("error");
-      setError(errorMessage(cause, t("mobile.marketplace.installFailed")));
-      // The agents that have it now leave the choice; the others stay for a retry.
+      fail(cause, errorMessage(cause, t("mobile.marketplace.installFailed")));
       setChosen((current) => new Set([...current].filter((agentId) => !added.includes(agentId))));
       lock.current = false;
       setPending(false);
     } finally {
-      // The agent pages and the listing read the skills again, with the ones that were added.
       for (const agentId of added)
         void queryClient.invalidateQueries({ queryKey: queryKeys.agentInfo(queryScope, serverId, agentId) });
+      if (fromLibrary) void queryClient.invalidateQueries({ queryKey: queryKeys.skillLibrary(queryScope, serverId) });
     }
   }
 
@@ -105,25 +119,34 @@ export function MarketplaceSkillAgentsScreen() {
       <Stack.Screen
         options={{ title: t("mobile.marketplace.skill.chooseAgents"), headerBackButtonDisplayMode: "minimal" }}
       />
+      {fromLibrary ? <SheetCloseAction disabled={pending} onPress={() => router.back()} /> : null}
       <SheetSaveAction
         dirty={chosen.size > 0}
-        canSave={canManage && skill.data !== undefined}
+        canSave={canManage && skill.skill !== undefined}
         pending={pending}
         label={t("mobile.marketplace.skill.add")}
         pendingLabel={t("mobile.marketplace.skill.adding")}
         onSave={() => void install()}
       />
-      {skill.isPending ? <Spinner className="mt-10 self-center" /> : null}
-      {error ? (
-        <Typography.Paragraph accessibilityRole="alert" className="px-4 text-danger-text">
-          {error}
-        </Typography.Paragraph>
+      {skill.loading ? <Spinner className="mt-10 self-center" /> : null}
+      {skill.failed ? (
+        <View className="px-4">
+          <RetryLine
+            message={t("mobile.marketplace.skill.loadFailed")}
+            retrying={skill.retrying}
+            onRetry={() => void skill.refetch()}
+          />
+        </View>
       ) : null}
+      {fromLibrary && library.loaded && !skill.skill ? (
+        <SettingsNote>{t("mobile.marketplace.skill.loadFailed")}</SettingsNote>
+      ) : null}
+      <SaveError failure={failure} className="px-4" />
       {installed.agents.length === 0 ? (
         <SettingsNote>{t("mobile.marketplace.skill.noServerAgents")}</SettingsNote>
       ) : (
         <SettingsSection
-          title={skill.data ? t("mobile.marketplace.skill.addNamed", { name: skill.data.name }) : undefined}
+          title={skill.skill ? t("mobile.marketplace.skill.addNamed", { name: skill.skill.name }) : undefined}
           footer={t("mobile.marketplace.skill.addToHint")}
         >
           {installed.agents.map((agent) => {
@@ -142,7 +165,7 @@ export function MarketplaceSkillAgentsScreen() {
                       {t("mobile.marketplace.skill.hasIt")}
                     </Typography.Paragraph>
                   ) : selected ? (
-                    <Check color={accent} size={20} strokeWidth={2.4} />
+                    <Check color={accent} size={20} />
                   ) : undefined
                 }
                 onPress={has ? undefined : () => toggle(agent.id)}

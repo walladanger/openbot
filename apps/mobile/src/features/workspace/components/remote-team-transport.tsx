@@ -1,27 +1,23 @@
-import type { AgentEvent, TeamRealtimeEvent } from "@openbot/contracts/ipc";
-import { TEAM_API_ROUTES } from "@openbot/contracts/team-api-routes";
-import {
-  INSTANCE_TRANSFER_REMOTE_BYTES,
-  INSTANCE_TRANSFER_ROUTES,
-} from "@openbot/contracts/team-protocol/instance-transfer-v1";
-import { isQueueEditRoute, QueueEditRejectedError } from "@openbot/contracts/team-protocol/queue-edit-v1";
+import type { SyncClientMessage } from "@openbot/contracts/team-protocol/sync-v1";
 import type { TeamProtocolV2Json } from "@openbot/contracts/team-protocol/v2";
 import { sourceText } from "@openbot/i18n/source";
 import type { RemoteTeamDirectoryClient } from "@openbot/team-client";
 import { runTeamEffect } from "@openbot/team-client";
 import {
   createRemoteCommandMailbox,
+  type RemoteDownloadWatch,
   type RemoteFileUpload,
+  type RemoteLargeDownload,
   type RemoteTeamCommand,
   type RemoteTeamCommandResult,
   type RemoteTeamConnectionUpdate,
   type RemoteTeamDiagnostic,
-  type RemoteUploadProgress,
+  type RemoteTeamEvent,
 } from "@openbot/team-client/remote-peer";
-import { referenceFrom } from "@openbot/user-errors";
 import type { DOMProps } from "expo/dom";
 import * as Crypto from "expo-crypto";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import type { ConnectPhase } from "@/features/analytics/connection";
 import { useMobileSession } from "@/features/auth/context/mobile-session-context";
 import type {
   BrowserViewBridgeCommand,
@@ -29,55 +25,78 @@ import type {
   BrowserViewBridgeOpen,
   RemoteBrowserViewSession,
 } from "@/features/browser/model/browser-view-bridge";
-import { supportLog, supportLogUrl } from "@/features/support/model/support-log";
-import { InactiveRequestError } from "@/features/workspace/model/pending-approvals";
+import type {
+  RemoteDesktopRelayCommand,
+  RemoteDesktopRelayEvent,
+} from "@/features/remote-desktop/model/remote-desktop-relay";
+import { supportLog } from "@/features/support/model/support-log";
 import { referencedError } from "@/features/workspace/model/referenced-error";
-import {
-  BACKGROUND_READS_IN_FLIGHT,
-  createRequestLimiter,
-  isBackgroundRead,
-} from "@/features/workspace/model/request-lanes";
+import { createReadScheduler } from "@/features/workspace/model/request-lanes";
+import { rememberSignalHome, signalHomeOf, signalHomesGeneration } from "@/features/workspace/model/signal-homes";
 import { expoGoDomOptions } from "@/shared/lib/expo-go-dom";
+import type { NetworkChange } from "@/shared/lib/network-change";
 import { currentText } from "@/shared/lib/text";
-
 import RemoteTeamBridge, { type RemoteTeamBridgeHandle } from "./remote-team-bridge.dom";
+import {
+  createBootstrapTickets,
+  createTeamFileTransfers,
+  diagnosticLevel,
+  type RemoteTeamCommandInput,
+  settleTeamRequest,
+  teamCommand,
+} from "./team-transport-shared";
 
 export interface RemoteTeamTransportRef {
-  connect(hostId: string, hostPublicKey: string): Promise<void>;
+  connect(hostId: string, hostPublicKey: string): Promise<{ kept: boolean }>;
   disconnect(): Promise<void>;
+  networkChanged(change: NetworkChange): void;
+  newPage(): void;
   request<T>(
     method: string,
     path: string,
     decode: (value: unknown) => T,
     body?: TeamProtocolV2Json,
     upload?: RemoteFileUpload,
-    /** Hears the fraction of the uploaded file sent so far, from 0 to 1. */
     onUploadProgress?: (fraction: number) => void,
+    largeDownload?: RemoteLargeDownload,
+    download?: RemoteDownloadWatch,
   ): Promise<T>;
-  /** Null until the peer page is ready for views. Events of a closed view are dropped. */
   openBrowserView(
     options: Omit<BrowserViewBridgeOpen, "viewId">,
     listener: (event: BrowserViewBridgeEvent) => void,
   ): RemoteBrowserViewSession | null;
+  fetchRaw(
+    method: string,
+    path: string,
+    body?: TeamProtocolV2Json,
+    upload?: RemoteFileUpload,
+  ): Promise<{ status: number; body: unknown }>;
+  openRemoteDesktopStream(path: string, listener: (event: RemoteDesktopRelayEvent) => void): RemoteDesktopStream | null;
+  sendSync(message: SyncClientMessage): void;
+}
+
+export type RemoteDesktopConnection = Pick<RemoteTeamTransportRef, "fetchRaw" | "openRemoteDesktopStream">;
+
+export interface RemoteDesktopStream {
+  sendText(data: string): void;
+  sendBinary(base64: string): void;
+  close(code: number, reason: string): void;
 }
 
 interface RemoteTeamTransportProps {
+  hostId: string;
   active: boolean;
   directory: RemoteTeamDirectoryClient;
   onConnectionUpdate: (update: RemoteTeamConnectionUpdate) => void;
-  /** Signal says this account's server list changed on another device. */
+  onDiagnostic?: (step: RemoteTeamDiagnostic["step"], detail: string | undefined) => void;
   onMembershipChanged?: () => Promise<void>;
-  /** The phone got a network again. */
   onNetworkRestored?: () => void;
-  onTeamEvent: (hostId: string, event: AgentEvent | TeamRealtimeEvent) => void;
+  onTeamEvent: (hostId: string, event: RemoteTeamEvent) => void;
+  onSyncEvent?: (hostId: string, value: unknown) => void;
+  onNewPage?: () => void;
+  onPhase?: (phase: ConnectPhase) => void;
 }
 
-type RemoteTeamCommandInput =
-  | { type: "connect"; hostId: string; hostPublicKey: string }
-  | { type: "disconnect" }
-  | { type: "request"; method: string; path: string; body: TeamProtocolV2Json; upload?: RemoteFileUpload };
-
-// One object, not a new one for each render.
 const BRIDGE_DOM: DOMProps = {
   ...expoGoDomOptions,
   containerStyle: {
@@ -94,10 +113,8 @@ const BRIDGE_DOM: DOMProps = {
   style: { flex: 0, height: 1, width: 1 },
 };
 
-/**
- * The hidden page that holds the peer. Each render sends all props to the page, on Android through
- * the UI thread, so the props change only with `active`: the callbacks read the newest props here.
- */
+const GATHERING_STALLS_BEFORE_NEW_BRIDGE = 2;
+
 export const RemoteTeamTransport = memo(
   forwardRef<RemoteTeamTransportRef, RemoteTeamTransportProps>(function RemoteTeamTransport(props, ref) {
     const { refreshProfile } = useMobileSession();
@@ -105,14 +122,10 @@ export const RemoteTeamTransport = memo(
     latest.current = { props, refreshProfile };
 
     const bridge = useRef<RemoteTeamBridgeHandle>(null);
-    // A command goes to the page once. A page that is not ready yet gets it when it reports ready.
     const deliverCommands = useCallback((commands: RemoteTeamCommand[]) => {
-      // The handle has the method only after the page has registered it.
       const teamCommands = bridge.current?.teamCommands;
       if (typeof teamCommands === "function" && commands.length > 0) teamCommands(commands);
     }, []);
-    // Runs before the effect of the parent `ServerConnection` that starts the connect at a return, so
-    // the page is active before the command arrives. The prop alone arrives after it.
     const sendActive = useCallback((active: boolean) => {
       const setActive = bridge.current?.setActive;
       if (typeof setActive === "function") setActive(active);
@@ -121,52 +134,54 @@ export const RemoteTeamTransport = memo(
     const mailboxRef = useRef<ReturnType<typeof createRemoteCommandMailbox> | null>(null);
     if (!mailboxRef.current) mailboxRef.current = createRemoteCommandMailbox((command) => deliverCommands([command]));
     const mailbox = mailboxRef.current;
-    // The server of this transport, for support log lines. Requests do not name it.
     const hostIdRef = useRef<string | null>(null);
     useEffect(() => () => mailbox.dispose(), [mailbox]);
-    const backgroundReads = useRef<ReturnType<typeof createRequestLimiter> | null>(null);
-    backgroundReads.current ??= createRequestLimiter(BACKGROUND_READS_IN_FLIGHT);
-    const backgroundLane = backgroundReads.current;
+    const [runRequest] = useState(createReadScheduler);
 
     const viewListeners = useRef(new Map<string, (event: BrowserViewBridgeEvent) => void>());
     const sendViewCommand = useCallback((command: BrowserViewBridgeCommand) => {
-      // The handle has the method only after the page has registered it.
       const browserView = bridge.current?.browserView;
       if (typeof browserView !== "function") return false;
       browserView(command);
       return true;
     }, []);
 
-    // Upload progress arrives from the web view by command ID, while the command is still pending.
-    const uploadListeners = useRef(new Map<string, (fraction: number) => void>());
+    const desktopListeners = useRef(new Map<string, (event: RemoteDesktopRelayEvent) => void>());
+    const sendDesktopCommand = useCallback((command: RemoteDesktopRelayCommand) => {
+      const remoteDesktop = bridge.current?.remoteDesktop;
+      if (typeof remoteDesktop !== "function") return false;
+      remoteDesktop(command);
+      return true;
+    }, []);
+
+    const [bridgeKey, setBridgeKey] = useState(0);
+    const gatheringStalls = useRef(0);
+    const newPage = useCallback((reason: string) => {
+      gatheringStalls.current = 0;
+      supportLog.add("warn", "connection", `${latest.current.props.hostId} new page ${reason}`);
+      bridge.current = null;
+      setBridgeKey((key) => key + 1);
+    }, []);
+
+    const transfers = useRef<ReturnType<typeof createTeamFileTransfers> | null>(null);
+    transfers.current ??= createTeamFileTransfers(() => {
+      const cancelUpload = bridge.current?.cancelUpload;
+      if (typeof cancelUpload === "function") cancelUpload(null);
+    });
+    const fileTransfers = transfers.current;
     const enqueue = useCallback(
       (
         next: RemoteTeamCommandInput,
         onUploadProgress?: (fraction: number) => void,
-      ): Promise<RemoteTeamCommandResult> => {
-        const id = Crypto.randomUUID();
-        const command: RemoteTeamCommand =
-          next.type === "connect"
-            ? { id, type: "connect", hostId: next.hostId, hostPublicKey: next.hostPublicKey }
-            : next.type === "request"
-              ? {
-                  id,
-                  type: "request",
-                  method: next.method,
-                  path: next.path,
-                  body: next.body,
-                  upload: next.upload,
-                  // The transfer file is the one answer larger than an attachment.
-                  ...(next.path === INSTANCE_TRANSFER_ROUTES.export
-                    ? { largeDownload: { maxBytes: INSTANCE_TRANSFER_REMOTE_BYTES, mimeType: "application/zip" } }
-                    : {}),
-                }
-              : { id, type: "disconnect" };
-        if (!onUploadProgress) return mailbox.send(command);
-        uploadListeners.current.set(id, onUploadProgress);
-        return mailbox.send(command).finally(() => uploadListeners.current.delete(id));
-      },
-      [mailbox],
+        onDownloadProgress?: (received: number, total: number) => void,
+      ): Promise<RemoteTeamCommandResult> =>
+        fileTransfers.run(
+          teamCommand(Crypto.randomUUID(), next),
+          (command) => mailbox.send(command),
+          onUploadProgress,
+          onDownloadProgress,
+        ),
+      [mailbox, fileTransfers],
     );
 
     useImperativeHandle(
@@ -180,7 +195,13 @@ export const RemoteTeamTransport = memo(
               result.error ?? currentText().t("mobile.workspace.error.connectFailed"),
               result.reference,
             );
+          return { kept: result.kept === true };
         },
+        networkChanged: (change) => {
+          const networkChanged = bridge.current?.networkChanged;
+          if (typeof networkChanged === "function") networkChanged(change);
+        },
+        newPage: () => newPage("on refresh"),
         disconnect: async () => {
           const result = await enqueue({ type: "disconnect" });
           if (!result.ok)
@@ -196,33 +217,18 @@ export const RemoteTeamTransport = memo(
           body: TeamProtocolV2Json = {},
           upload?: RemoteFileUpload,
           onUploadProgress?: (fraction: number) => void,
+          largeDownload?: RemoteLargeDownload,
+          download?: RemoteDownloadWatch,
         ): Promise<T> => {
           const started = Date.now();
-          const send = () => enqueue({ type: "request", method, path, body, upload }, onUploadProgress);
-          const result = await (isBackgroundRead(method, path) ? backgroundLane(send) : send());
-          // Method, path, status and time only. Never the body or the upload.
-          const request = `${hostIdRef.current ?? "unknown server"} ${method} ${supportLogUrl(path)}`;
-          const time = `(${Date.now() - started} ms)`;
-          if (!result.ok)
-            supportLog.add("warn", "connection", `${request} -> failed: ${result.error ?? "no error"} ${time}`);
-          else
-            supportLog.add(
-              result.status !== undefined && result.status >= 400 ? "warn" : "info",
-              "connection",
-              `${request} -> ${result.status ?? "no status"} ${time}`,
-            );
-          if (!result.ok)
-            throw referencedError(result.error ?? sourceText("error.remote.serverRequestFailed"), result.reference);
-          if (result.status === 409 && isQueueEditRoute(method, path))
-            throw new QueueEditRejectedError(currentText().t("mobile.workspace.error.queueEditRejected"));
-          // The host answers 409 when a form or an approval no longer waits: answered elsewhere, or ended.
-          if (result.status === 409 && method === "POST" && path === TEAM_API_ROUTES.respond.approval)
-            throw new InactiveRequestError(currentText().t("mobile.workspace.error.approvalInactive"));
-          if (result.status === 409 && method === "POST" && path === TEAM_API_ROUTES.respond.prompt)
-            throw new InactiveRequestError(currentText().t("mobile.workspace.error.formUnavailable"));
-          if (result.status !== undefined && result.status >= 400)
-            throw referencedError(sourceText("error.remote.serverRequestFailed"), referenceFrom("http", result.status));
-          return decode(result.body);
+          const result = await runRequest(method, path, () =>
+            enqueue(
+              { type: "request", method, path, body, upload, largeDownload, downloadSize: download?.size },
+              onUploadProgress,
+              download?.onProgress,
+            ),
+          );
+          return settleTeamRequest(hostIdRef.current, method, path, started, result, decode);
         },
         openBrowserView: (options, listener) => {
           const viewId = Crypto.randomUUID();
@@ -242,15 +248,59 @@ export const RemoteTeamTransport = memo(
             },
           };
         },
+        fetchRaw: async (method, path, body = {}, upload) => {
+          const result = await enqueue({ type: "request", method, path, body, upload });
+          if (!result.ok)
+            throw referencedError(result.error ?? sourceText("error.remote.serverRequestFailed"), result.reference);
+          return { status: result.status ?? 200, body: result.body };
+        },
+        openRemoteDesktopStream: (path, listener) => {
+          const streamId = Crypto.randomUUID();
+          desktopListeners.current.set(streamId, listener);
+          if (!sendDesktopCommand({ type: "open", streamId, path })) {
+            desktopListeners.current.delete(streamId);
+            return null;
+          }
+          return {
+            sendText: (data) => {
+              if (desktopListeners.current.has(streamId)) sendDesktopCommand({ type: "text", streamId, data });
+            },
+            sendBinary: (base64) => {
+              if (desktopListeners.current.has(streamId)) sendDesktopCommand({ type: "binary", streamId, base64 });
+            },
+            close: (code, reason) => {
+              if (!desktopListeners.current.delete(streamId)) return;
+              sendDesktopCommand({ type: "close", streamId, code, reason });
+            },
+          };
+        },
+        sendSync: (message) => {
+          const sendSync = bridge.current?.sendSync;
+          if (typeof sendSync !== "function") throw new Error(sourceText("error.remote.hostConnectionOffline"));
+          sendSync(
+            message.type === "sync-subscribe"
+              ? { ...message, have: message.have.map(([key, version]) => [key, version]) }
+              : message,
+          );
+        },
       }),
-      [enqueue, sendViewCommand, backgroundLane],
+      [enqueue, sendViewCommand, sendDesktopCommand, runRequest, newPage],
     );
 
-    // A page that loads again, such as after Android ends its renderer, has none of the commands.
-    // The page takes later states from the handle only, so it gets the current one before its commands.
+    const signalHomesFrom = useRef(signalHomesGeneration());
+    const pageLoads = useRef(0);
     const handleReady = useCallback(async () => {
+      pageLoads.current += 1;
+      const outstanding = mailbox.outstanding();
+      supportLog.add(
+        "info",
+        "connection",
+        `${latest.current.props.hostId} page ready, load ${pageLoads.current}, ${outstanding.length} commands waiting`,
+      );
       sendActive(latest.current.props.active);
-      deliverCommands(mailbox.outstanding());
+      latest.current.props.onPhase?.("bridge");
+      if (pageLoads.current > 1) latest.current.props.onNewPage?.();
+      deliverCommands(outstanding);
     }, [sendActive, deliverCommands, mailbox]);
     const handleCommandResult = useCallback(
       async (result: RemoteTeamCommandResult) => {
@@ -258,35 +308,67 @@ export const RemoteTeamTransport = memo(
       },
       [mailbox],
     );
+    const tickets = useRef<ReturnType<typeof createBootstrapTickets> | null>(null);
+    tickets.current ??= createBootstrapTickets(() => latest.current.props.directory);
+    const bootstrapTickets = tickets.current;
+    useEffect(() => {
+      if (props.active) bootstrapTickets.startEarly(props.hostId);
+    }, [props.active, props.hostId, bootstrapTickets]);
     const [actions] = useState(() => ({
+      ...fileTransfers.actions,
       endSession: (sessionId: string) => runTeamEffect(latest.current.props.directory.endSession(sessionId)),
-      getBootstrap: (hostId: string, clientPublicKey: string, existingSessionId: string | null) =>
-        runTeamEffect(latest.current.props.directory.createBootstrap(hostId, clientPublicKey, existingSessionId)),
-      onUploadProgress: async ({ commandId, sent, total }: RemoteUploadProgress) =>
-        uploadListeners.current.get(commandId)?.(total > 0 ? sent / total : 1),
+      getBootstrap: async (hostId: string, clientPublicKey: string, existingSessionId: string | null) => {
+        const ticket = await bootstrapTickets.ticket(hostId, clientPublicKey, existingSessionId);
+        latest.current.props.onPhase?.("ticket");
+        return ticket;
+      },
       onAccountProfileChanged: () => latest.current.refreshProfile(),
       onBrowserViewEvent: async (event: BrowserViewBridgeEvent) => {
         const listener = viewListeners.current.get(event.viewId);
         if (event.type === "ended") viewListeners.current.delete(event.viewId);
         listener?.(event);
       },
+      onRemoteDesktopEvent: async (event: RemoteDesktopRelayEvent) => {
+        const listener = desktopListeners.current.get(event.streamId);
+        if (event.type === "closed") desktopListeners.current.delete(event.streamId);
+        listener?.(event);
+      },
       onAccountServersChanged: async () => latest.current.props.onMembershipChanged?.(),
       onConnectionUpdate: async (update: RemoteTeamConnectionUpdate) => latest.current.props.onConnectionUpdate(update),
-      onDiagnostic: async ({ hostId, step, detail }: RemoteTeamDiagnostic) =>
-        supportLog.add(
-          step === "failed" ? "warn" : "info",
-          "connection",
-          `${hostId} peer ${step}${detail ? `: ${detail}` : ""}`,
-        ),
+      onDiagnostic: async ({ hostId, step, detail }: RemoteTeamDiagnostic) => {
+        supportLog.add(diagnosticLevel(step), "connection", `${hostId} peer ${step}${detail ? `: ${detail}` : ""}`);
+        if (step === "authenticated") gatheringStalls.current = 0;
+        if (step === "ice-gathering-stalled") {
+          gatheringStalls.current += 1;
+          if (gatheringStalls.current >= GATHERING_STALLS_BEFORE_NEW_BRIDGE) newPage("after ICE gathering stalls");
+        }
+        latest.current.props.onDiagnostic?.(step, detail);
+      },
       onNetworkRestored: async () => latest.current.props.onNetworkRestored?.(),
-      onTeamEvent: async (hostId: string, event: AgentEvent | TeamRealtimeEvent) =>
-        latest.current.props.onTeamEvent(hostId, event),
+      onSignalHome: async (hostId: string, signalUrl: string) =>
+        rememberSignalHome(hostId, signalUrl, signalHomesFrom.current),
+      onSyncEvent: async (hostId: string, value: unknown) => latest.current.props.onSyncEvent?.(hostId, value),
+      onTeamEvents: async (hostId: string, events: RemoteTeamEvent[]) => {
+        const { onTeamEvent } = latest.current.props;
+        let failure: { error: unknown } | null = null;
+        for (const event of events) {
+          try {
+            onTeamEvent(hostId, event);
+          } catch (error) {
+            failure ??= { error };
+          }
+        }
+        if (failure) throw failure.error;
+      },
     }));
 
     return (
       <RemoteTeamBridge
+        key={bridgeKey}
         ref={bridge}
         active={props.active}
+        signalHomeHostId={props.hostId}
+        signalHomeUrl={signalHomeOf(props.hostId) ?? null}
         dom={BRIDGE_DOM}
         onCommandResult={handleCommandResult}
         onReady={handleReady}

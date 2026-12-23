@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises";
+import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
 import {
   TELEGRAM_FILE_BYTES_LIMIT,
   TELEGRAM_TEXT_LIMIT,
@@ -9,10 +10,12 @@ import {
 } from "@openbot/contracts/signal-protocol/telegram-route";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect, Result } from "effect";
+import type { MessagingHistoryStore } from "../messaging-history-store";
 import type { MessagingAnswerFile } from "../messaging-threads";
 import {
   type ConnectionIdentity,
   type ContextEntry,
+  type HistoryFilter,
   type InboundFile,
   type MessageBody,
   type MessageTarget,
@@ -21,22 +24,28 @@ import {
   type MessagingDriver,
   type MessagingDriverOptions,
   type MessagingIngress,
-  type MessagingPlace,
+  type MessagingPlaces,
+  type MessagingUploadSkip,
+  type RecentMessages,
+  type SkippedUpload,
   type StatusReaction,
   TelegramCallError,
   type TelegramGateway,
 } from "../messaging-types";
 import { type TelegramChatState, TelegramChats } from "./telegram-chats";
-import { escapeHtml, telegramChunks, telegramHtml, telegramPlainText } from "./telegram-render";
+import { escapeHtml, hasTelegramMention, telegramChunks, telegramHtml, telegramPlainText } from "./telegram-render";
 import { TelegramTransport } from "./telegram-transport";
-import { TELEGRAM_CALLBACK_PREFIXES, telegramPlacement, telegramThreadKey } from "./telegram-updates";
+import {
+  TELEGRAM_CALLBACK_PREFIXES,
+  TELEGRAM_DIRECT_THREAD,
+  telegramPlacement,
+  telegramThreadKey,
+} from "./telegram-updates";
 
-/** Emoji that the Bot API accepts as a reaction. A bot sets one reaction on a message. */
-/** As the Slack client: a rate-limited call waits and tries again, up to this many times. */
 const RATE_LIMIT_RETRIES = 3;
 const RATE_LIMIT_WAIT_LIMIT_S = 60;
-/** A shorter wait does not change the connection's state. */
 const RATE_LIMIT_NOTICE_S = 5;
+const TOO_LARGE: MessagingUploadSkip = { reason: "too_large", limitBytes: TELEGRAM_FILE_BYTES_LIMIT };
 
 const REACTIONS: Record<StatusReaction, string> = {
   received: "👀",
@@ -45,7 +54,6 @@ const REACTIONS: Record<StatusReaction, string> = {
   stopped: "🫡",
 };
 
-/** The credentials of one Telegram connection. None is secret: the bot token is in Signal. */
 interface TelegramCredentials {
   botId: string;
   chatId: string;
@@ -53,7 +61,6 @@ interface TelegramCredentials {
   chatTitle?: string;
 }
 
-/** The Bot API side of one chat, through Signal. It never logs message text. */
 class TelegramAdapter implements MessagingAdapter {
   readonly platform = "telegram" as const;
   readonly #ingress: MessagingIngress;
@@ -77,11 +84,6 @@ class TelegramAdapter implements MessagingAdapter {
     this.#rateLimited = options.rateLimited;
   }
 
-  /**
-   * The chat was linked through Signal, which checked it. Only a link whose bot lookup failed needs
-   * the network: a mention needs the bot's username, so a failure here makes the service try again.
-   * The transport holds the socket only after this, so the lookup holds it itself.
-   */
   identify(): Effect.Effect<ConnectionIdentity, MessagingAdapterError> {
     return Effect.gen({ self: this }, function* () {
       if (!this.#state.botUsername) {
@@ -122,9 +124,16 @@ class TelegramAdapter implements MessagingAdapter {
       message_id: Number(messageId),
       ...this.#content(body),
     }).pipe(Effect.catch((failure) => (notModified(failure) ? Effect.void : Effect.fail(failure))));
+    return messageId;
   });
 
-  /** Telegram has no private message in a group, so the text is a reply that everyone in the chat sees. */
+  readonly remove = Effect.fnUntraced(function* (this: TelegramAdapter, target: MessageTarget, messageId: string) {
+    yield* this.#call("deleteMessage", {
+      chat_id: this.#chatNumber(target),
+      message_id: Number(messageId),
+    });
+  });
+
   postPrivate(target: MessageTarget, _userId: string, text: string): Effect.Effect<void, MessagingAdapterError> {
     return this.post(target, { text }).pipe(Effect.asVoid);
   }
@@ -143,6 +152,19 @@ class TelegramAdapter implements MessagingAdapter {
     });
   });
 
+  readonly addEmoji = Effect.fnUntraced(function* (
+    this: TelegramAdapter,
+    target: MessageTarget,
+    messageId: string,
+    emoji: string,
+  ) {
+    yield* this.#call("setMessageReaction", {
+      chat_id: this.#chatNumber(target),
+      message_id: Number(messageId),
+      reaction: [{ type: "emoji", emoji }],
+    });
+  });
+
   readonly postAnswer = Effect.fnUntraced(function* (
     this: TelegramAdapter,
     target: MessageTarget,
@@ -150,23 +172,24 @@ class TelegramAdapter implements MessagingAdapter {
     replaceMessageId: string | null,
   ) {
     const [first = "", ...rest] = telegramChunks(markdown);
-    let firstId: string;
-    if (replaceMessageId) {
-      firstId = replaceMessageId;
+    let firstId: string | null = null;
+    if (replaceMessageId && !hasTelegramMention(first)) {
       const updated = yield* Effect.result(
         this.#answerPart(first, (text) => this.#editText(target, replaceMessageId, text)),
       );
-      if (Result.isFailure(updated)) {
-        yield* this.#call("deleteMessage", {
-          chat_id: this.#chatNumber(target),
-          message_id: Number(replaceMessageId),
-        }).pipe(Effect.catch(() => Effect.void));
-        firstId = yield* this.#answerPart(first, (text) => this.#postText(target, text));
-      }
-    } else firstId = yield* this.#answerPart(first, (text) => this.#postText(target, text));
+      if (Result.isSuccess(updated)) firstId = replaceMessageId;
+    }
+    if (firstId === null) {
+      firstId = yield* this.#answerPart(first, (text) => this.#postText(target, text));
+      if (replaceMessageId) yield* this.remove(target, replaceMessageId).pipe(Effect.catch(() => Effect.void));
+    }
     for (const chunk of rest) yield* this.#answerPart(chunk, (text) => this.#postText(target, text));
     return firstId;
   });
+
+  fileBytesLimit(): number {
+    return TELEGRAM_FILE_BYTES_LIMIT;
+  }
 
   readonly upload = Effect.fnUntraced(function* (
     this: TelegramAdapter,
@@ -174,6 +197,8 @@ class TelegramAdapter implements MessagingAdapter {
     files: MessagingAnswerFile[],
   ) {
     const skipped: string[] = [];
+    const skipReasons: SkippedUpload[] = [];
+    let firstId: string | null = null;
     for (const file of files) {
       const sent = yield* Effect.result(
         Effect.gen({ self: this }, function* () {
@@ -181,7 +206,8 @@ class TelegramAdapter implements MessagingAdapter {
             try: () => stat(file.path).then((info) => info.size),
             catch: (cause) => new MessagingAdapterError({ cause }),
           });
-          if (size === 0 || size > TELEGRAM_FILE_BYTES_LIMIT) return false;
+          if (size === 0) return { reason: "empty" } as const;
+          if (size > TELEGRAM_FILE_BYTES_LIMIT) return TOO_LARGE;
           const ticket = yield* this.#call("sendDocument", {
             chat_id: this.#chatNumber(target),
             file_name: file.name.slice(0, 255) || "file",
@@ -189,14 +215,40 @@ class TelegramAdapter implements MessagingAdapter {
           });
           if (!ticket.uploadToken) return yield* new MessagingAdapterError({ cause: new Error("no_upload_token") });
           const messageId = yield* this.#gateway.upload(ticket.uploadToken, file.path);
-          this.#state.rememberThread(messageId, telegramThreadKey(target));
-          return true;
+          if (target.replyThreadId !== null) this.#state.rememberThread(messageId, this.#replyThreadKey(target));
+          firstId ??= String(messageId);
+          return null;
         }),
       );
-      if (Result.isFailure(sent) || !sent.success) skipped.push(file.name);
+      const skip = Result.isFailure(sent) ? uploadSkip(sent.failure.cause) : sent.success;
+      if (!skip) continue;
+      skipped.push(file.name);
+      skipReasons.push({ name: file.name, skip });
     }
-    return skipped;
+    return { skipped, firstId, skipReasons };
   });
+
+  rememberPost(target: MessageTarget, postId: string, text: string): void {
+    this.#state.rememberMessage({
+      id: postId,
+      threadKey: this.#postThreadKey(target, postId),
+      authorId: this.#botId,
+      authorName: "OpenBot",
+      text,
+      sentAt: new Date().toISOString(),
+    });
+  }
+
+  #postThreadKey(target: MessageTarget, postId: string): string {
+    if (this.#chatNumber(target) > 0) return TELEGRAM_DIRECT_THREAD;
+    return target.replyThreadId === null ? postId : this.#replyThreadKey(target);
+  }
+
+  #replyThreadKey(target: MessageTarget): string {
+    const threadKey = telegramThreadKey(target);
+    const answeredId = target.replyThreadId?.includes(":") ? Number.NaN : Number(threadKey);
+    return Number.isSafeInteger(answeredId) ? (this.#state.threadOf(answeredId) ?? threadKey) : threadKey;
+  }
 
   history(
     _platformChannelId: string,
@@ -207,13 +259,17 @@ class TelegramAdapter implements MessagingAdapter {
     return Effect.sync(() => this.#state.history(threadKey, afterId, beforeId));
   }
 
-  /** Telegram has no history API: this is what the host saw of the chat since it started. */
+  get searchesHistory(): boolean {
+    return this.#state.searchesHistory;
+  }
+
   recent(
     _platformChannelId: string,
     threadKey: string | null,
     limit: number,
-  ): Effect.Effect<ContextEntry[], MessagingAdapterError> {
-    return Effect.sync(() => this.#state.recent(threadKey, limit));
+    filter?: HistoryFilter,
+  ): Effect.Effect<RecentMessages, MessagingAdapterError> {
+    return Effect.sync(() => ({ messages: this.#state.recent(threadKey, limit, filter) }));
   }
 
   readonly download = Effect.fnUntraced(function* (
@@ -237,16 +293,12 @@ class TelegramAdapter implements MessagingAdapter {
     return Effect.sync(() => this.#state.title || platformChannelId);
   }
 
-  /** One connection is one chat, and Signal lets this host post only in its linked chats. */
-  places(): Effect.Effect<MessagingPlace[], MessagingAdapterError> {
-    return Effect.sync(() => [{ id: this.#chatId, name: this.#state.title || this.#chatId, kind: "chat" }]);
+  places(): Effect.Effect<MessagingPlaces, MessagingAdapterError> {
+    return Effect.sync(() => ({
+      places: [{ id: this.#chatId, name: this.#state.title || this.#chatId, kind: "chat" }],
+    }));
   }
 
-  /**
-   * A marker, not markup: status text is escaped as a whole, which would make a link inert.
-   * `#statusHtml` turns the marker back into a mention after the escape. The answer of an agent never
-   * goes through it, so an answer cannot mention anyone.
-   */
   mention(userId: string): string {
     return /^[0-9]+$/u.test(userId) ? `@${userId}` : userId;
   }
@@ -258,7 +310,6 @@ class TelegramAdapter implements MessagingAdapter {
     });
   }
 
-  /** Status text is written by the host. Buttons become an inline keyboard. */
   #content(body: MessageBody): {
     text: string;
     parse_mode: "HTML";
@@ -284,14 +335,12 @@ class TelegramAdapter implements MessagingAdapter {
     };
   }
 
-  /** One part of an answer as HTML, or as plain text when Telegram cannot parse the HTML. */
   #answerPart<A>(
     markdown: string,
     send: (text: { text: string; html: boolean }) => Effect.Effect<A, MessagingAdapterError>,
   ): Effect.Effect<A, MessagingAdapterError> {
-    const html = telegramHtml(markdown);
+    const html = telegramHtml(markdown, (userId) => this.#state.name(userId) ?? userId);
     const plain = () => send({ text: telegramPlainText(markdown), html: false });
-    // Escapes make HTML longer than its text. Signal refuses a longer call and closes the socket.
     if (new TextEncoder().encode(html).byteLength > TELEGRAM_TEXT_LIMIT) return plain();
     return send({ text: html, html: true }).pipe(
       Effect.catch((failure) => (unparsable(failure) ? plain() : Effect.fail(failure))),
@@ -327,11 +376,9 @@ class TelegramAdapter implements MessagingAdapter {
     }).pipe(Effect.asVoid);
   }
 
-  /** Remembers the conversation of a post, so a reply to it in a basic group finds the conversation. */
   #posted(target: MessageTarget, messageId: number | undefined): Effect.Effect<string, MessagingAdapterError> {
     if (messageId === undefined) return Effect.fail(new MessagingAdapterError({ cause: new Error("no_message_id") }));
-    // A top-level post, such as one that an agent sends to the chat, starts its own reply chain.
-    if (target.replyThreadId !== null) this.#state.rememberThread(messageId, telegramThreadKey(target));
+    if (target.replyThreadId !== null) this.#state.rememberThread(messageId, this.#replyThreadKey(target));
     return Effect.succeed(String(messageId));
   }
 
@@ -357,6 +404,17 @@ class TelegramAdapter implements MessagingAdapter {
   }
 }
 
+function uploadSkip(cause: unknown): MessagingUploadSkip {
+  if (cause instanceof TelegramCallError) {
+    if (cause.errorCode === 413 || cause.message.endsWith("file is too big")) return TOO_LARGE;
+    if (cause.errorCode === 503 && cause.message === "relay_unavailable") return { reason: "offline" };
+    if (cause.errorCode >= 500 || cause.message === "upload_failed") return { reason: "no_answer" };
+    return { reason: "refused", code: cause.code };
+  }
+  if (isDynamicRecord(cause) && isString(cause.syscall)) return { reason: "unreadable" };
+  return { reason: "no_answer" };
+}
+
 function notModified(failure: MessagingAdapterError): boolean {
   const error = failure.cause;
   return error instanceof TelegramCallError && error.errorCode === 400 && /not modified/iu.test(error.message);
@@ -368,11 +426,10 @@ function unparsable(failure: MessagingAdapterError): boolean {
 }
 
 export interface TelegramDriverOptions {
-  /** The Signal relay, which brings each chat's updates and carries its Bot API calls. Without it, no chat connects. */
   ingress?: MessagingIngress;
+  history?: MessagingHistoryStore;
 }
 
-/** Each chat added the one OpenBot bot. Its updates and calls go through the ingress relay. */
 export function telegramDriver(options: TelegramDriverOptions = {}): MessagingDriver {
   const chats = new TelegramChats();
   const state = (credentials: Record<string, string>) => {
@@ -385,6 +442,12 @@ export function telegramDriver(options: TelegramDriverOptions = {}): MessagingDr
     createAdapter(credentials, driverOptions) {
       if (!options.ingress) throw new Error(sourceText("error.messaging.telegramUnsupported"));
       const chat = state(credentials);
+      if (options.history)
+        chat.state.attach({
+          connectionId: driverOptions.connectionId,
+          chatId: chat.values.chatId,
+          store: options.history,
+        });
       return new TelegramAdapter(options.ingress, chat.values, chat.state, driverOptions);
     },
     createTransport(credentials, identity) {

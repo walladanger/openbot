@@ -1,56 +1,76 @@
+import { UI_BLOCK_PREVIEW_EDIT_CAPABILITY } from "@openbot/contracts/team-protocol/ui-block-preview-edit-v1";
+import { withWholePromptText } from "@openbot/team-client/runtime-attention";
 import type { QuestionPromptComposerAnswer } from "@openbot/ui/components/QuestionPromptBubble";
-import { createMemo, Loading, lazy, Show } from "solid-js";
+import { createMemo, Loading, Show, untrack } from "solid-js";
 import { deviceSendShortcut } from "../../send-shortcut-preference";
+import { serverSupportsCapability } from "../servers/server-capabilities";
+import { QuestionPromptBubble, UiBlockPrompt } from "./conversation-cards";
 import { useConversationViewScope } from "./conversation-scope";
 import type { ConversationProps, PromptAnswerOptions } from "./conversation-types";
 
-/**
- * The question that the open thread waits for, as a card. The agent's chat and an open side thread show it.
- * `elementRef` gets the card, for the chat that keeps it in view. `onAnswer` replaces the view's answer.
- * `registerComposerAnswer` lets the message box of the same chat answer the question.
- */
 export function ConversationQuestionPrompt(props: {
   elementRef?: (element: HTMLElement | undefined) => void;
   onAnswer?: (answers: Record<string, string[]>, options?: PromptAnswerOptions) => Promise<boolean>;
   registerComposerAnswer?: ((answer: QuestionPromptComposerAnswer) => () => void) | undefined;
+  onUnsavedKeyChange?: ((save: (() => Promise<boolean>) | undefined) => void) | undefined;
 }) {
-  const { props: view, openExternalMessageUrl } = useConversationViewScope();
+  const {
+    props: view,
+    openExternalMessageUrl,
+    keepUnsentPromptAnswer,
+    keepTypedPromptAnswers,
+    typedPromptAnswersKey,
+    typedPromptAnswersOf,
+    keepConfirmingAction,
+    confirmingActionOfOpenPrompt,
+  } = useConversationViewScope();
   let cachedPrompt: { key: string; prompt: NonNullable<ConversationProps["prompt"]> } | null = null;
+  const promptKey = (prompt: NonNullable<ConversationProps["prompt"]>) =>
+    JSON.stringify([prompt.turnId, String(prompt.requestId)]);
   const keyedPrompt = createMemo(() => {
     const prompt = view.prompt;
     if (!prompt) {
       cachedPrompt = null;
       return null;
     }
-    const key = JSON.stringify([prompt.turnId, String(prompt.requestId)]);
+    const key = promptKey(prompt);
     if (cachedPrompt?.key === key) return cachedPrompt;
     cachedPrompt = { key, prompt };
     return cachedPrompt;
   });
-  /**
-   * The block of the waiting prompt draws it as a card. Until the block's message arrives, or when the
-   * agent asked without one, the prompt's questions draw it.
-   */
   const pendingPromptBlock = createMemo(() => (keyedPrompt() ? view.promptUiBlock : undefined));
   const answer = (answers: Record<string, string[]>, options?: PromptAnswerOptions) =>
     (props.onAnswer ?? view.onAnswerPrompt)(answers, options);
   return (
     <Show when={keyedPrompt()} keyed>
       {(entry) => {
+        let shown = entry.prompt;
+        const shownQuestions = () => {
+          const latest = view.prompt;
+          if (latest && promptKey(latest) === entry.key) shown = withWholePromptText(shown, latest.questions);
+          return shown.questions;
+        };
         const presentResolution = () =>
           view.onPromptResolutionPresented?.(entry.prompt.agentId, entry.prompt.turnId, entry.prompt.requestId);
+        const answersKey = untrack(() => typedPromptAnswersKey(entry.key));
+        const keepDrafts = (drafts: Record<string, string> | undefined) => {
+          if (drafts === undefined || keyedPrompt() === entry) keepTypedPromptAnswers(answersKey, drafts);
+        };
         return (
           <Loading>
             <Show
               when={pendingPromptBlock()}
               fallback={
                 <QuestionPromptBubble
-                  questions={entry.prompt.questions}
+                  questions={shownQuestions()}
                   elementRef={(element) => props.elementRef?.(element)}
                   registerComposerAnswer={props.registerComposerAnswer}
+                  drafts={typedPromptAnswersOf(entry.key)}
+                  onDraftsChange={keepDrafts}
                   sendShortcut={deviceSendShortcut(view.platform)}
                   onSubmit={answer}
                   onResolutionPresented={presentResolution}
+                  onOpenLink={(url) => void openExternalMessageUrl(url)}
                 />
               }
             >
@@ -63,6 +83,12 @@ export function ConversationQuestionPrompt(props: {
                   onOpenLink={(url) => void openExternalMessageUrl(url)}
                   elementRef={(element) => props.elementRef?.(element)}
                   onAnswer={answer}
+                  canEditPreview={serverSupportsCapability(view.server, UI_BLOCK_PREVIEW_EDIT_CAPABILITY)}
+                  answersAsMember={view.server?.kind === "remote" && view.server.role === "member"}
+                  onUnsentPreviewChange={keepUnsentPromptAnswer}
+                  confirmingActionId={confirmingActionOfOpenPrompt()}
+                  onConfirmingChange={keepConfirmingAction}
+                  onUnsavedKeyChange={props.onUnsavedKeyChange}
                   onAnswered={presentResolution}
                 />
               )}
@@ -73,8 +99,3 @@ export function ConversationQuestionPrompt(props: {
     </Show>
   );
 }
-
-const QuestionPromptBubble = lazy(() =>
-  import("@openbot/ui/components/QuestionPromptBubble").then((module) => ({ default: module.QuestionPromptBubble })),
-);
-const UiBlockPrompt = lazy(() => import("./UiBlockPrompt").then((module) => ({ default: module.UiBlockPrompt })));

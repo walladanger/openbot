@@ -1,34 +1,43 @@
-// The payloads of the workflow endpoints. Only a malformed payload fails here, so the text stays
-// English; a graph that is too large is the one exception that a person can cause.
-
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import {
   type CreateWorkflowInput,
   type DecideWorkflowStepInput,
   isCreateWorkflowInput,
   isDecideWorkflowStepInput,
+  isRemoveWorkflowQueuedInput,
   isRenameWorkflowInput,
   isRetryWorkflowStepInput,
+  isRunWorkflowQueuedInput,
   isRunWorkflowStepInput,
   isSaveWorkflowGraphInput,
+  isSetWorkflowConcurrencyInput,
+  isSetWorkflowPausedInput,
   isStartWorkflowRunInput,
   isWorkflowGitHubLastEventInput,
   isWorkflowGitHubRepositoryInput,
+  isWorkflowMediaPriceRequest,
+  isWorkflowQueueInput,
   isWorkflowRunsInput,
   isWorkflowTriggerInput,
   isWorkflowVersionInput,
+  type RemoveWorkflowQueuedInput,
   type RenameWorkflowInput,
   type RetryWorkflowStepInput,
+  type RunWorkflowQueuedInput,
   type RunWorkflowStepInput,
   type SaveWorkflowGraphInput,
+  type SetWorkflowConcurrencyInput,
+  type SetWorkflowPausedInput,
   type StartWorkflowRunInput,
   type WorkflowEdge,
   type WorkflowGitHubLastEventInput,
   type WorkflowGitHubRepositoryInput,
   type WorkflowGraph,
+  type WorkflowMediaPriceRequest,
   type WorkflowNode,
   type WorkflowNodeSize,
   type WorkflowPoint,
+  type WorkflowQueueInput,
   type WorkflowRunsInput,
   type WorkflowTriggerInput,
   type WorkflowVersionInput,
@@ -68,10 +77,6 @@ function knownEdge(edge: WorkflowEdge): WorkflowEdge {
   };
 }
 
-/**
- * The graph with only the keys that the contract names, so the strokes and the run versions that the
- * host keeps as JSON hold no other data. A graph larger than one frame can carry is refused.
- */
 function knownGraph(graph: WorkflowGraph): WorkflowGraph {
   const known: WorkflowGraph = {
     nodes: graph.nodes.map(knownNode),
@@ -93,6 +98,10 @@ export function parseWorkflowId(value: unknown): string {
   return requireString(value, "workflowId", INPUT_LIMITS.identifier);
 }
 
+export function parseWorkflowDraftId(value: unknown): string {
+  return requireString(value, "draftId", INPUT_LIMITS.identifier);
+}
+
 export function parseWorkflowStepId(value: unknown): string {
   return requireString(value, "stepId", INPUT_LIMITS.identifier);
 }
@@ -103,12 +112,50 @@ export function parseWorkflowRunId(value: unknown): string {
 
 export function parseCreateWorkflow(value: unknown): CreateWorkflowInput {
   if (!isCreateWorkflowInput(value)) throw new Error("Invalid workflow.");
-  return { title: value.title, ...(value.graph === undefined ? {} : { graph: knownGraph(value.graph) }) };
+  return {
+    title: value.title,
+    ...(value.graph === undefined ? {} : { graph: knownGraph(value.graph) }),
+    ...(value.paused ? { paused: true } : {}),
+  };
 }
 
 export function parseRenameWorkflow(value: unknown): RenameWorkflowInput {
   if (!isRenameWorkflowInput(value)) throw new Error("Invalid workflow title.");
   return { workflowId: value.workflowId, title: value.title };
+}
+
+export function parseSetWorkflowPaused(value: unknown): SetWorkflowPausedInput {
+  if (!isSetWorkflowPausedInput(value)) throw new Error("Invalid workflow.");
+  return { workflowId: value.workflowId, paused: value.paused };
+}
+
+export function parseSetWorkflowConcurrency(value: unknown): SetWorkflowConcurrencyInput {
+  if (!isSetWorkflowConcurrencyInput(value)) throw new Error("Invalid workflow concurrency.");
+  return {
+    workflowId: value.workflowId,
+    mode: value.mode,
+    ...(value.limit === undefined ? {} : { limit: value.limit }),
+  };
+}
+
+export function parseWorkflowQueue(value: unknown): WorkflowQueueInput {
+  if (!isWorkflowQueueInput(value)) throw new Error("Invalid workflow queue request.");
+  return {
+    workflowId: value.workflowId,
+    limit: value.limit,
+    ...(value.offset === undefined ? {} : { offset: value.offset }),
+    ...(value.query === undefined ? {} : { query: value.query }),
+  };
+}
+
+export function parseRunWorkflowQueued(value: unknown): RunWorkflowQueuedInput {
+  if (!isRunWorkflowQueuedInput(value)) throw new Error("Invalid workflow queued event.");
+  return { workflowId: value.workflowId, queueId: value.queueId };
+}
+
+export function parseRemoveWorkflowQueued(value: unknown): RemoveWorkflowQueuedInput {
+  if (!isRemoveWorkflowQueuedInput(value)) throw new Error("Invalid workflow queued event.");
+  return { workflowId: value.workflowId, queueId: value.queueId };
 }
 
 export function parseSaveWorkflowGraph(value: unknown): SaveWorkflowGraphInput {
@@ -167,4 +214,17 @@ export function parseWorkflowGitHubRepository(value: unknown): WorkflowGitHubRep
 export function parseWorkflowGitHubLastEvent(value: unknown): WorkflowGitHubLastEventInput {
   if (!isWorkflowGitHubLastEventInput(value)) throw new Error("Invalid GitHub trigger run.");
   return { workflowId: value.workflowId, nodeId: value.nodeId, requestId: value.requestId };
+}
+
+export function parseWorkflowMediaPrice(value: unknown): WorkflowMediaPriceRequest {
+  if (!isWorkflowMediaPriceRequest(value)) throw new Error("Invalid media price request.");
+  return {
+    model: value.model,
+    kind: value.kind,
+    aspect: value.aspect,
+    duration: value.duration,
+    resolution: value.resolution,
+    transparent: value.transparent,
+    ...(value.options ? { options: value.options.map(({ name, value }) => ({ name, value })) } : {}),
+  };
 }

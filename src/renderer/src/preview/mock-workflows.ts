@@ -1,37 +1,53 @@
-// The workflow group of the preview: workflows, graphs, versions and runs in memory, and a fixed
-// GitHub connection. A save checks the revision as the host does; the graph rules stay the host's. A
-// run walks the graph as the host does: each step ends after `STEP_MS` with a fixed answer, a
-// condition answers yes, an approval waits for `decide`, and a node with the field `mockFail` fails.
-
 import {
-  isGitHubRepositoryName,
+  type AgentTask,
+  applyWorkflowFolderAction,
+  EMPTY_WORKFLOW_FOLDERS,
   isWorkflowStepKind,
   nodeAgentId,
   type OpenBotDesktopApi,
+  prunedWorkflowFolders,
   type StartWorkflowRunInput,
   WORKFLOW_AUTO_VERSION_INTERVAL_MS,
+  WORKFLOW_BUILDER_AGENT_ID,
+  WORKFLOW_CONCURRENCY_DEFAULT_LIMIT,
+  WORKFLOW_FORMAT,
   WORKFLOW_MAX_VERSIONS,
+  WORKFLOW_MEDIA_MODELS,
+  type WorkflowBuilderRuntime,
+  type WorkflowBuilderSession,
+  type WorkflowConcurrency,
   type WorkflowDetail,
+  type WorkflowFoldersSnapshot,
   type WorkflowGitHubCatalog,
   type WorkflowGitHubDelivery,
   type WorkflowGitHubItem,
   type WorkflowGitHubRepositoryOptions,
   type WorkflowGraph,
+  type WorkflowMediaAccountCredits,
+  type WorkflowMediaCatalogModel,
+  type WorkflowMediaOptionValue,
   type WorkflowNode,
+  type WorkflowQueuedEvent,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowRunSource,
   type WorkflowStep,
+  type WorkflowStepSettings,
   type WorkflowSummary,
   type WorkflowTriggerState,
   type WorkflowVersion,
+  workflowCatalogProvider,
+  workflowFixedCatalogModel,
+  workflowGitHubTriggerRepositories,
+  workflowGraphFormat,
 } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
 import { nextValidRoutineOccurrence } from "@openbot/team-client/routine-schedule";
+import { workflowMediaCreditsOf, workflowMediaProvidersOf } from "@openbot/team-client/workflow-decoding";
+import { mockWebhookUrlToken } from "./mock-events";
 
 const PREVIEW_HOOKS = "https://hooks.openbot.run/wf";
 
-/** The GitHub connection of the preview: two repositories, and the bot cannot change the second one. */
 const PREVIEW_GITHUB_CATALOG: WorkflowGitHubCatalog = {
   connected: true,
   repositories: [
@@ -49,18 +65,16 @@ const PREVIEW_GITHUB_OPTIONS: WorkflowGitHubRepositoryOptions = {
   people: ["octocat", "hubot"],
 };
 
-/** An issue of the repository that a GitHub trigger watches, or of the first preview repository. */
 function previewItem(node: WorkflowNode, number: number, title: string): WorkflowGitHubItem {
-  const repository = node.fields.repository;
+  const repositories = workflowGitHubTriggerRepositories(node.fields);
   return {
-    repository: isGitHubRepositoryName(repository) ? repository : "openbot-preview/app",
+    repository: repositories[number % Math.max(repositories.length, 1)] ?? "openbot-preview/app",
     number,
     pullRequest: false,
     title,
   };
 }
 
-/** The next time of a schedule trigger, in its zone. A schedule without a next time, such as a past once, has none. */
 function nextDue(node: WorkflowNode): string | null {
   if (!node.schedule) return null;
   const zone = typeof node.fields.timezone === "string" && node.fields.timezone ? node.fields.timezone : undefined;
@@ -75,7 +89,6 @@ function nextDue(node: WorkflowNode): string | null {
   }
 }
 
-/** A workflow that a story starts with. */
 export interface MockWorkflowSeed {
   id: string;
   title: string;
@@ -91,7 +104,6 @@ interface MockWorkflowRecord {
 const STEP_MS = 900;
 const OPEN_STEPS: readonly WorkflowStep["status"][] = ["running", "approval"];
 
-/** The fixed answer of a step in the preview. */
 function mockAnswer(node: WorkflowNode, input: string): string {
   switch (node.kind) {
     case "trigger":
@@ -107,16 +119,95 @@ function mockAnswer(node: WorkflowNode, input: string): string {
   }
 }
 
-/** `emit` sends the agent event `workflows-changed` for one workflow that changed. */
+const PREVIEW_VIDEO_OPTIONS: Pick<WorkflowMediaCatalogModel, "aspects" | "options" | "inputs"> = {
+  aspects: ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+  options: [{ name: "generate_audio", kind: "switch", values: ["off", "on"], default: "on" }],
+  inputs: ["frames", "references"],
+};
+
+const previewSeconds = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+
+const PREVIEW_SEEDANCE: Pick<WorkflowMediaCatalogModel, "durations" | "resolutions" | "options" | "inputs"> = {
+  durations: previewSeconds(4, 15),
+  resolutions: ["480p", "720p", "1080p", "4K"],
+  options: [
+    { name: "mode", kind: "choice", values: ["std", "fast"], default: "std" },
+    {
+      name: "genre",
+      kind: "choice",
+      values: ["auto", "action", "horror", "comedy", "noir", "drama", "epic"],
+      default: "auto",
+    },
+    { name: "generate_audio", kind: "switch", values: ["off", "on"], default: "on" },
+  ],
+  inputs: ["frames", "references", "videos", "audios"],
+};
+
+const PREVIEW_KLING: Pick<WorkflowMediaCatalogModel, "aspects" | "durations" | "options" | "inputs" | "modes"> = {
+  aspects: ["1:1", "16:9", "9:16", "21:9"],
+  durations: previewSeconds(3, 30),
+  options: [
+    {
+      name: "mode",
+      kind: "choice",
+      values: ["text-to-video", "image-to-video", "reference-to-video"],
+      default: "text-to-video",
+    },
+  ],
+  inputs: ["frames", "references", "videos"],
+  modes: [
+    { value: "text-to-video", inputs: [] },
+    { value: "image-to-video", inputs: ["frames"] },
+    { value: "reference-to-video", inputs: ["references", "videos"] },
+  ],
+};
+
+const PREVIEW_LIVE_MODELS: Readonly<
+  Record<
+    string,
+    Partial<Pick<WorkflowMediaCatalogModel, "aspects" | "durations" | "resolutions" | "options" | "inputs" | "modes">>
+  >
+> = {
+  "higgsfield-seedance_2_0": PREVIEW_SEEDANCE,
+  "higgsfield-kling4_0": PREVIEW_KLING,
+};
+
+const PREVIEW_MEDIA_CATALOG: WorkflowMediaCatalogModel[] = WORKFLOW_MEDIA_MODELS.flatMap((model) => {
+  if (model.provider === "higgsfield") {
+    const entry = workflowFixedCatalogModel(model, model.provider);
+    if (!model.kinds.includes("video")) return [entry];
+    return [{ ...entry, ...PREVIEW_VIDEO_OPTIONS, ...PREVIEW_LIVE_MODELS[model.id] }];
+  }
+  if (model.provider !== "sunra") return [];
+  const entry = workflowFixedCatalogModel(model, model.provider);
+  return [{ ...entry, resolutions: entry.resolutions.map((value) => value.replace(/K$/u, "k")) }];
+});
+
+function previewQuote(
+  kind: "image" | "video",
+  duration: number,
+  resolution: string | null,
+  options?: readonly WorkflowMediaOptionValue[],
+): number {
+  const scale = resolution?.startsWith("4") || resolution === "1080p" ? 2 : 1;
+  const sound = options?.some((option) => option.name === "generate_audio" && option.value === "off") ? 1 : 1.5;
+  return (kind === "video" ? duration * 2.5 * sound : 1.5) * scale;
+}
+
+const PREVIEW_MEDIA_ACCOUNTS: readonly WorkflowMediaAccountCredits[] = [
+  { provider: "sunra", id: "preview-sunra", name: null, credits: { available: 1240, quota: 2000 } },
+  { provider: "higgsfield", id: "preview-higgsfield", name: null, credits: { available: 860, quota: null } },
+  { provider: "higgsfield", id: "preview-higgsfield-2", name: "Higgsfield 2", credits: { available: 95, quota: null } },
+];
+
 export function mockWorkflows(
   seeds: readonly MockWorkflowSeed[],
   emit: (workflowId: string) => void,
+  emitFolders: () => void = () => undefined,
 ): OpenBotDesktopApi["workflows"] {
   const records = new Map<string, MockWorkflowRecord>();
   const stamp = () => new Date().toISOString();
-  /** The webhook triggers that have a secret, as `<workflowId>/<nodeId>`. The host makes a route only then. */
   const webhooks = new Set<string>();
-  /** The triggers that the host stores: a message trigger does not run in v1, so it has no state. */
   const triggersOf = (id: string, graph: WorkflowGraph): WorkflowTriggerState[] =>
     graph.nodes.flatMap((node): WorkflowTriggerState[] => {
       if (node.kind !== "trigger") return [];
@@ -126,18 +217,26 @@ export function mockWorkflows(
         {
           nodeId: node.id,
           type,
-          nextDueAt: type === "schedule" && node.schedule ? nextDue(node) : null,
+          nextDueAt: type === "schedule" && node.schedule && !pausedIds.has(id) ? nextDue(node) : null,
           webhookUrl: type === "webhook" && webhooks.has(`${id}/${node.id}`) ? `${PREVIEW_HOOKS}/${node.id}` : null,
         },
       ];
     });
-  const summaryOf = (id: string, title: string, graph: WorkflowGraph, updatedAt: string): WorkflowSummary => ({
-    id,
-    title,
-    steps: graph.nodes.filter((node) => isWorkflowStepKind(node.kind)).length,
-    updatedAt,
-    lastRun: null,
-  });
+  const pausedIds = new Set<string>();
+  const concurrencies = new Map<string, WorkflowConcurrency>();
+  const queuedEvents = new Map<string, WorkflowQueuedEvent[]>();
+  const summaryOf = (id: string, title: string, graph: WorkflowGraph, updatedAt: string): WorkflowSummary => {
+    const concurrency = concurrencies.get(id);
+    return {
+      id,
+      title,
+      steps: graph.nodes.filter((node) => isWorkflowStepKind(node.kind)).length,
+      updatedAt,
+      lastRun: null,
+      ...(pausedIds.has(id) ? { paused: true } : {}),
+      ...(concurrency && concurrency.mode !== "skip" ? { concurrency } : {}),
+    };
+  };
   const put = (id: string, title: string, graph: WorkflowGraph, revision: number, updatedAt = stamp()) => {
     const versions = records.get(id)?.versions ?? [];
     const detail: WorkflowDetail = {
@@ -145,6 +244,8 @@ export function mockWorkflows(
       graph: structuredClone(graph),
       revision,
       triggers: triggersOf(id, graph),
+      format: workflowGraphFormat(graph),
+      hostFormat: WORKFLOW_FORMAT,
     };
     records.set(id, { detail, versions });
     return detail;
@@ -161,10 +262,24 @@ export function mockWorkflows(
   };
   for (const seed of seeds) put(seed.id, seed.title, seed.graph, 0, seed.updatedAt);
 
+  const accounts = structuredClone(PREVIEW_MEDIA_ACCOUNTS);
+  const spend = (node: WorkflowNode) => {
+    const provider = typeof node.fields.model === "string" ? workflowCatalogProvider(node.fields.model) : null;
+    if (node.kind !== "image" || !provider) return;
+    const chosen =
+      typeof node.fields.account === "string" && node.fields.account !== "default" ? node.fields.account : "";
+    const balance = accounts.find(
+      (account) => account.provider === provider && (chosen === "" || account.id === chosen),
+    )?.credits;
+    if (!balance) return;
+    const kind = node.fields.media === "video" ? "video" : "image";
+    const duration = typeof node.fields.duration === "number" ? node.fields.duration : 5;
+    const resolution = typeof node.fields.resolution === "string" ? node.fields.resolution : null;
+    balance.available = Math.max(0, balance.available - previewQuote(kind, duration, resolution));
+  };
   const runs = new Map<string, { run: WorkflowRun; graph: WorkflowGraph; scope: Set<string> }>();
   const steps = new Map<string, WorkflowStep>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** The input of each step. A retry and an approval hand it on, as the host does. */
   const stepInputs = new Map<string, string>();
   const runSteps = (runId: string) => [...steps.values()].filter((step) => step.runId === runId);
   const latestOf = (runId: string) => {
@@ -188,7 +303,35 @@ export function mockWorkflows(
     timers.delete(step.id);
     Object.assign(step, { endedAt: stamp(), ...patch });
   };
-  const addStep = (workflowId: string, runId: string | null, node: WorkflowNode, input: string) => {
+  const recorded = new Map<string, WorkflowStepSettings>();
+  const doneSteps = (workflowId: string) => {
+    const latest = new Map<string, WorkflowStep>();
+    for (const step of steps.values())
+      if (step.workflowId === workflowId && step.status === "done") latest.set(step.nodeId, step);
+    return latest;
+  };
+  const recordOf = (
+    graph: WorkflowGraph,
+    node: WorkflowNode,
+    latest: ReadonlyMap<string, WorkflowStep>,
+  ): WorkflowStepSettings => ({
+    settings: Object.fromEntries(Object.entries(node.fields).filter(([name]) => name !== "label")),
+    sources: graph.edges
+      .filter((edge) => edge.to === node.id)
+      .map((edge) => {
+        const from = graph.nodes.find((candidate) => candidate.id === edge.from);
+        const fileId = from?.kind === "asset" && typeof from.fields.fileId === "string" ? from.fields.fileId : null;
+        return { from: edge.from, type: edge.type, stepId: latest.get(edge.from)?.id ?? null, attachmentId: fileId };
+      })
+      .filter((source) => source.stepId !== null || source.attachmentId !== null),
+  });
+  const addStep = (
+    workflowId: string,
+    runId: string | null,
+    node: WorkflowNode,
+    input: string,
+    settings: WorkflowStepSettings,
+  ) => {
     const attempt = [...steps.values()].filter((step) => step.runId === runId && step.nodeId === node.id).length + 1;
     const step: WorkflowStep = {
       id: crypto.randomUUID(),
@@ -206,6 +349,7 @@ export function mockWorkflows(
     };
     steps.set(step.id, step);
     stepInputs.set(step.id, input);
+    recorded.set(step.id, settings);
     if (node.kind === "approval") {
       step.status = "approval";
       return step;
@@ -217,7 +361,10 @@ export function mockWorkflows(
         if (node.fields.mockFail === true)
           end(step, { status: "failed", error: sourceText("error.workflow.modelFailed") });
         else if (node.kind === "condition") end(step, { status: "done", output: input, branch: "yes" });
-        else end(step, { status: "done", output: mockAnswer(node, input) });
+        else {
+          end(step, { status: "done", output: mockAnswer(node, input) });
+          spend(node);
+        }
         if (runId) advance(runId);
         emit(workflowId);
       }, STEP_MS),
@@ -232,7 +379,6 @@ export function mockWorkflows(
         const active = source?.status === "done" && (source.branch === null || edge.branch === source.branch);
         return active ? [source.output ?? ""] : [];
       });
-  /** Starts each node whose nodes before it ended, then sets the run's status. */
   const advance = (runId: string) => {
     const entry = runs.get(runId);
     if (!entry) return;
@@ -255,14 +401,14 @@ export function mockWorkflows(
         const inputs = inputsOf(graph, node.id, latest);
         if (before.length > 0 && inputs.length === 0) {
           if (!current) {
-            const skipped = addStep(run.workflowId, runId, node, "");
+            const skipped = addStep(run.workflowId, runId, node, "", recordOf(graph, node, latest));
             clearTimeout(timers.get(skipped.id));
             end(skipped, { status: "skipped" });
             started = true;
           }
           continue;
         }
-        addStep(run.workflowId, runId, node, inputs.join("\n\n"));
+        addStep(run.workflowId, runId, node, inputs.join("\n\n"), recordOf(graph, node, latest));
         started = true;
       }
       if (!started) break;
@@ -301,7 +447,6 @@ export function mockWorkflows(
     if (!step) throw new Error(sourceText("error.workflow.stepMissing"));
     return step;
   };
-  /** The nodes after `origin`, and `origin` itself. */
   const reach = (graph: WorkflowGraph, origin: string) => {
     const seen = new Set([origin]);
     const pending = [origin];
@@ -315,7 +460,6 @@ export function mockWorkflows(
     return seen;
   };
   const runRequests = new Map<string, string>();
-  /** Starts a run from `fromNodeId`, or of the whole workflow. A repeat of one request gives the same run. */
   const beginRun = (input: StartWorkflowRunInput, source: WorkflowRunSource) => {
     const known = runRequests.get(input.requestId);
     if (known) return runDetail(known);
@@ -346,7 +490,6 @@ export function mockWorkflows(
     emit(input.workflowId);
     return runDetail(run.id);
   };
-  /** The GitHub trigger `nodeId` of a workflow, or the same failure as the host's. */
   const githubTriggerOf = (workflowId: string, nodeId: string) => {
     const node = nodeOf(workflowId, nodeId);
     if (node.kind !== "trigger" || node.fields.trigger !== "github")
@@ -354,7 +497,55 @@ export function mockWorkflows(
     return node;
   };
 
+  let folders: WorkflowFoldersSnapshot = structuredClone(EMPTY_WORKFLOW_FOLDERS);
+  const currentFolders = () => prunedWorkflowFolders(folders, new Set(records.keys()));
+  const builderTasks = new Map<string, AgentTask>();
+  let builderRuntime: WorkflowBuilderRuntime = { provider: "codex", model: "gpt-6-luna", reasoningEffort: "low" };
+  const builderSession = (workflowId: string): WorkflowBuilderSession => {
+    record(workflowId);
+    const task = builderTasks.get(workflowId);
+    return { agentId: WORKFLOW_BUILDER_AGENT_ID, ...builderRuntime, task: task ? structuredClone(task) : null };
+  };
+  const builderTask = (workflowId: string): AgentTask => {
+    const now = stamp();
+    const task: AgentTask = builderTasks.get(workflowId) ?? {
+      id: crypto.randomUUID(),
+      agentId: WORKFLOW_BUILDER_AGENT_ID,
+      threadId: crypto.randomUUID(),
+      origin: "user",
+      title: record(workflowId).detail.summary.title,
+      state: "idle",
+      outcome: null,
+      hold: null,
+      activeTurnId: null,
+      progress: null,
+      error: null,
+      queuedMessages: [],
+      createdAt: now,
+      updatedAt: now,
+      closedAt: null,
+    };
+    const updated = { ...task, updatedAt: now, closedAt: null };
+    builderTasks.set(workflowId, updated);
+    return structuredClone(updated);
+  };
   return {
+    builderOpen: async (input) => builderSession(input.workflowId),
+    builderSend: async (input) => builderTask(input.workflowId),
+    builderRuntime: async ({ workflowId, ...runtime }) => {
+      record(workflowId);
+      builderRuntime = runtime;
+      return builderSession(workflowId);
+    },
+    folders: async () => structuredClone(currentFolders()),
+    setSpot: async () => undefined,
+    folderAction: async (action) => {
+      const current = currentFolders();
+      const next = applyWorkflowFolderAction(current, action, { workflowIds: new Set(records.keys()) });
+      folders = next;
+      if (next !== current) emitFolders();
+      return structuredClone(next);
+    },
     list: async () =>
       structuredClone([...records.values()].map((entry) => entry.detail.summary)).sort((left, right) =>
         right.updatedAt.localeCompare(left.updatedAt),
@@ -362,6 +553,7 @@ export function mockWorkflows(
     get: async (workflowId) => structuredClone(record(workflowId).detail),
     create: async (input) => {
       const id = crypto.randomUUID();
+      if (input.paused) pausedIds.add(id);
       const detail = put(id, input.title.trim(), input.graph ?? { nodes: [], edges: [], strokes: [] }, 0);
       emit(id);
       return structuredClone(detail);
@@ -371,6 +563,30 @@ export function mockWorkflows(
       const next = put(input.workflowId, input.title.trim(), detail.graph, detail.revision);
       emit(input.workflowId);
       return structuredClone(next.summary);
+    },
+    setPaused: async (input) => {
+      const { detail } = record(input.workflowId);
+      if (input.paused) pausedIds.add(input.workflowId);
+      else pausedIds.delete(input.workflowId);
+      const next = put(input.workflowId, detail.summary.title, detail.graph, detail.revision);
+      emit(input.workflowId);
+      return structuredClone(next.summary);
+    },
+    setConcurrency: async (input) => {
+      const { detail } = record(input.workflowId);
+      const nextConcurrency: WorkflowConcurrency =
+        input.mode === "parallel"
+          ? { mode: "parallel", limit: input.limit ?? WORKFLOW_CONCURRENCY_DEFAULT_LIMIT }
+          : { mode: input.mode };
+      if (nextConcurrency.mode === "skip") concurrencies.delete(input.workflowId);
+      else concurrencies.set(input.workflowId, nextConcurrency);
+      const next = put(input.workflowId, detail.summary.title, detail.graph, detail.revision);
+      emit(input.workflowId);
+      return structuredClone(next.summary);
+    },
+    exportFile: async (workflowId) => {
+      record(workflowId);
+      return { saved: false, problem: null };
     },
     delete: async (workflowId) => {
       for (const step of steps.values()) if (step.workflowId === workflowId) stopStep(step);
@@ -405,7 +621,8 @@ export function mockWorkflows(
     startRun: async (input) => beginRun(input, "manual"),
     runStep: async (input) => {
       const node = nodeOf(input.workflowId, input.nodeId);
-      const step = addStep(input.workflowId, null, node, "");
+      const graph = record(input.workflowId).detail.graph;
+      const step = addStep(input.workflowId, null, node, "", recordOf(graph, node, doneSteps(input.workflowId)));
       emit(input.workflowId);
       return structuredClone(step);
     },
@@ -423,6 +640,21 @@ export function mockWorkflows(
       advance(runId);
       emit(entry.run.workflowId);
     },
+    stopAllRuns: async (workflowId) => {
+      record(workflowId);
+      let stopped = 0;
+      for (const entry of runs.values()) {
+        if (entry.run.workflowId !== workflowId) continue;
+        if (entry.run.status !== "running" && entry.run.status !== "approval" && entry.run.status !== "stopping")
+          continue;
+        entry.run.status = "stopping";
+        for (const step of runSteps(entry.run.id)) stopStep(step);
+        advance(entry.run.id);
+        stopped += 1;
+      }
+      if (stopped > 0) emit(workflowId);
+      return { stopped };
+    },
     retryStep: async (input) => {
       const failed = stepOf(input.stepId);
       if (failed.status !== "failed" && failed.status !== "stopped")
@@ -435,7 +667,15 @@ export function mockWorkflows(
         entry.run.status = "running";
         entry.run.endedAt = null;
       }
-      const step = addStep(failed.workflowId, failed.runId, node, stepInputs.get(failed.id) ?? "");
+      const graph = entry?.graph ?? record(failed.workflowId).detail.graph;
+      const latest = entry ? latestOf(entry.run.id) : doneSteps(failed.workflowId);
+      const step = addStep(
+        failed.workflowId,
+        failed.runId,
+        node,
+        stepInputs.get(failed.id) ?? "",
+        recordOf(graph, node, latest),
+      );
       if (entry) advance(entry.run.id);
       emit(failed.workflowId);
       return structuredClone(step);
@@ -447,7 +687,6 @@ export function mockWorkflows(
       if (input.approved) {
         end(step, { status: "done", output: stepInputs.get(step.id) ?? "" });
       } else {
-        // A rejection stops the whole run.
         end(step, { status: "stopped" });
         if (entry) {
           entry.run.status = "stopping";
@@ -464,6 +703,7 @@ export function mockWorkflows(
         .filter((run) => run.workflowId === input.workflowId && (!input.before || run.startedAt < input.before))
         .sort((left, right) => right.startedAt.localeCompare(left.startedAt));
       const page = all.slice(0, input.limit);
+      const queued = queuedEvents.get(input.workflowId) ?? [];
       return {
         runs: page.map((run) => runDetail(run.id)),
         soloSteps: input.before
@@ -472,24 +712,83 @@ export function mockWorkflows(
               [...steps.values()].filter((step) => step.workflowId === input.workflowId && step.runId === null),
             ),
         nextBefore: all.length > page.length ? (page.at(-1)?.startedAt ?? null) : null,
+        ...(!input.before && queued.length > 0
+          ? { queued: structuredClone(queued.slice(0, 25)), queuedTotal: queued.length }
+          : {}),
       };
     },
     run: async (runId) => runDetail(runId),
-    // The preview has no relay: the address takes no request, and the secret is only for the dialog.
+    queue: async (input) => {
+      record(input.workflowId);
+      const list = queuedEvents.get(input.workflowId) ?? [];
+      const query = input.query?.trim().toLowerCase();
+      const matched = query
+        ? list.filter((entry) => entry.item.toLowerCase().includes(query) || entry.source.includes(query))
+        : list;
+      const offset = Math.max(0, input.offset ?? 0);
+      return {
+        items: structuredClone(matched.slice(offset, offset + input.limit)),
+        total: matched.length,
+      };
+    },
+    runQueued: async (input) => {
+      record(input.workflowId);
+      const list = queuedEvents.get(input.workflowId) ?? [];
+      const index = list.findIndex((entry) => entry.id === input.queueId);
+      if (index === -1) throw new Error(sourceText("error.workflow.queuedMissing"));
+      const [item] = list.splice(index, 1);
+      if (!item) throw new Error(sourceText("error.workflow.queuedMissing"));
+      const detail = beginRun(
+        { workflowId: input.workflowId, requestId: `queued:${input.queueId}`, fromNodeId: item.nodeId },
+        item.source,
+      );
+      const entry = runs.get(detail.run.id);
+      if (entry) entry.run.item = item.item;
+      emit(input.workflowId);
+      return runDetail(detail.run.id);
+    },
+    removeQueued: async (input) => {
+      record(input.workflowId);
+      const list = queuedEvents.get(input.workflowId) ?? [];
+      const before = list.length;
+      queuedEvents.set(
+        input.workflowId,
+        list.filter((entry) => entry.id !== input.queueId),
+      );
+      const removed = (queuedEvents.get(input.workflowId)?.length ?? 0) < before;
+      if (removed) emit(input.workflowId);
+      return removed;
+    },
+    clearQueue: async (workflowId) => {
+      record(workflowId);
+      const cleared = queuedEvents.get(workflowId)?.length ?? 0;
+      queuedEvents.delete(workflowId);
+      if (cleared > 0) emit(workflowId);
+      return { cleared };
+    },
+    stepSettings: async (stepId) =>
+      structuredClone(recorded.get(stepOf(stepId).id) ?? { settings: null, sources: null }),
     rotateWebhookSecret: async (input) => {
       const { detail } = record(input.workflowId);
       webhooks.add(`${input.workflowId}/${input.nodeId}`);
       detail.triggers = triggersOf(input.workflowId, detail.graph);
       emit(input.workflowId);
-      return { secret: `whsec_preview_${crypto.randomUUID()}` };
+      return { secret: `whsec_preview_${crypto.randomUUID()}`, urlToken: mockWebhookUrlToken() };
     },
+    keepPicture: async (draftId) => draftId,
+    mediaProviders: async () =>
+      workflowMediaProvidersOf(accounts.map(({ provider, id, name }) => ({ provider, id, name }))),
+    mediaCredits: async () => workflowMediaCreditsOf(structuredClone(accounts)),
+    mediaCatalog: async () => ({ models: PREVIEW_MEDIA_CATALOG }),
+    mediaPrice: async (input) => ({
+      credits: previewQuote(input.kind, input.duration, input.resolution, input.options),
+    }),
     githubCatalog: async () => structuredClone(PREVIEW_GITHUB_CATALOG),
     githubOptions: async (input) => {
       if (!PREVIEW_GITHUB_CATALOG.repositories.some((repository) => repository.fullName === input.repository))
         throw new Error(sourceText("error.workflow.githubNoAccess"));
       return structuredClone(PREVIEW_GITHUB_OPTIONS);
     },
-    // Two events of each GitHub trigger: one that started a run of the preview, and one that a filter skipped.
     githubHistory: async (workflowId) => {
       const { detail } = record(workflowId);
       const triggers = detail.graph.nodes.filter((node) => node.kind === "trigger" && node.fields.trigger === "github");
@@ -528,7 +827,6 @@ export function mockWorkflows(
         }),
       };
     },
-    // The preview has no GitHub: the newest matching item is a fixed one, and the run starts at once.
     githubRunLastEvent: async (input) => {
       githubTriggerOf(input.workflowId, input.nodeId);
       return beginRun({ workflowId: input.workflowId, requestId: input.requestId, fromNodeId: input.nodeId }, "github");

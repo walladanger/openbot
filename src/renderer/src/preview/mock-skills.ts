@@ -1,19 +1,18 @@
-import type {
-  InstalledSkill,
-  MarketplaceSkillDetail,
-  MarketplaceSkillPage,
-  MarketplaceSkillQuery,
-  MarketplaceSkillSummary,
-  OpenBotDesktopApi,
-  SkillSubmission,
-} from "@openbot/contracts/ipc";
 import {
-  STORY_INSTALLED_SKILLS,
-  STORY_MARKETPLACE_SKILL_DETAILS,
-  STORY_MARKETPLACE_SKILLS,
-  STORY_SKILL_PACKAGE_PREVIEW,
-  STORY_SKILL_SUBMISSIONS,
-} from "./fixtures";
+  type DeleteLibrarySkillsInput,
+  type GithubSkillSource,
+  githubSkillDetail,
+  githubSkillId,
+  type InstalledSkill,
+  isGithubSkillId,
+  type LibrarySkill,
+  type MarketplaceSkillDetail,
+  type MarketplaceSkillPage,
+  type MarketplaceSkillQuery,
+  type MarketplaceSkillSummary,
+  type OpenBotDesktopApi,
+} from "@openbot/contracts/ipc";
+import { STORY_INSTALLED_SKILLS, STORY_MARKETPLACE_SKILL_DETAILS, STORY_MARKETPLACE_SKILLS } from "./fixtures";
 import { clone, matchesQuery } from "./mock-support";
 
 export interface MockSkillsOptions {
@@ -26,7 +25,6 @@ function storyReleaseNotesSkill(): MarketplaceSkillDetail {
   if (!skill) throw new Error("The release notes skill fixture is missing.");
   return skill;
 }
-/** Newest first. Equal times keep the catalog order. */
 function byUpdate(a: MarketplaceSkillSummary, b: MarketplaceSkillSummary): number {
   return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
 }
@@ -37,10 +35,6 @@ const SKILL_ORDERS: Record<NonNullable<MarketplaceSkillQuery["sort"]>, typeof by
   name: (a, b) => a.name.localeCompare(b.name),
 };
 
-/**
- * One catalog page as the account service answers it: the search and filters, then the order, then
- * the cursor. No order is featured first, then the latest update.
- */
 export function mockSkillPage(
   skills: readonly MarketplaceSkillSummary[],
   query: MarketplaceSkillQuery = {},
@@ -60,7 +54,58 @@ export function mockSkillPage(
   return clone({ skills: ordered.slice(start, end), nextCursor: end < ordered.length ? String(end) : null });
 }
 
-/** The skills marketplace, local skills, and the skills installed on each agent. */
+const GITHUB_COMMIT = "c5d8b1e2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4";
+const GITHUB_SKILLS: readonly (readonly [string, string])[] = [
+  ["docx", "Creates, edits and reads Word documents, with tracked changes and comments."],
+  ["frontend-design", "Builds distinctive, production-grade web interfaces."],
+  ["mcp-builder", "Guides the build of an MCP server in Python or TypeScript."],
+  ["pdf", "Extracts text and tables, fills in forms, and merges or splits PDF files."],
+  ["skill-creator", "Helps write a new skill and test it."],
+  ["xlsx", "Creates and edits spreadsheets with formulas, formatting and charts."],
+];
+
+function mockGithubSource(): GithubSkillSource {
+  return {
+    owner: "anthropics",
+    repo: "skills",
+    commit: GITHUB_COMMIT,
+    committedAt: "2026-10-28T14:12:00.000Z",
+    path: "",
+    skills: GITHUB_SKILLS.map(([slug, description]) => {
+      const path = `skills/${slug}`;
+      return {
+        id: githubSkillId({ owner: "anthropics", repo: "skills", commit: GITHUB_COMMIT, path }),
+        path,
+        slug,
+        name: slug,
+        description,
+        instructions: `# ${slug}\n\n${description}\n`,
+        files: ["SKILL.md", "reference.md"],
+      };
+    }),
+  };
+}
+
+function readMockGithub(link: string): GithubSkillSource {
+  const match = /^(?:https?:\/\/)?(?:www\.)?github\.com\/anthropics\/skills(?:\/(?:tree|blob)\/[^/]+\/?(.*))?$/iu.exec(
+    link.trim(),
+  );
+  if (!match) throw new Error("OpenBot cannot open this repository. The repository is private, or it does not exist.");
+  const folder = (match[1] ?? "").replace(/\/?SKILL\.md$/iu, "").replace(/\/$/u, "");
+  const source = mockGithubSource();
+  const skills = source.skills.filter(
+    (skill) => !folder || skill.path === folder || skill.path.startsWith(`${folder}/`),
+  );
+  if (skills.length === 0) throw new Error(`There is no SKILL.md in ${folder}.`);
+  return { ...source, path: folder, skills };
+}
+
+function mockGithubDetail(skillId: string): MarketplaceSkillDetail | undefined {
+  const source = mockGithubSource();
+  const skill = source.skills.find((item) => item.id === skillId);
+  return skill && githubSkillDetail(source, skill);
+}
+
 export function createMockSkills(options: MockSkillsOptions, onChanged: (agentId: string) => void = () => {}) {
   const marketplaceSkills = clone(STORY_MARKETPLACE_SKILLS);
   const localSkills = clone(
@@ -77,14 +122,12 @@ export function createMockSkills(options: MockSkillsOptions, onChanged: (agentId
     ],
   );
   const localRevisions = new Map(localSkills.map((skill) => [`${skill.id}:${skill.version}`, skill]));
-  let skillSubmissions = clone(STORY_SKILL_SUBMISSIONS);
   const installedSkills = new Map(Object.entries(clone(options.installedSkills ?? STORY_INSTALLED_SKILLS)));
 
   function readInstalledSkills(agentId: string): InstalledSkill[] {
     return installedSkills.get(agentId) ?? [];
   }
 
-  /** Saves the skills of one agent and reports the change, as the desktop host does. */
   function writeInstalled(agentId: string, next: InstalledSkill[]): void {
     installedSkills.set(agentId, next);
     onChanged(agentId);
@@ -97,32 +140,6 @@ export function createMockSkills(options: MockSkillsOptions, onChanged: (agentId
         ? localRevisions.get(`${skillId}:${revision}`)
         : localSkills.find((item) => item.id === skillId);
       if (!skill) throw new Error("Local skill not found.");
-      return clone(skill);
-    },
-    localCreate: async ({ agentId, sourcePath }) => {
-      const name = sourcePath.split("/").at(-1) || "New skill";
-      const skill = {
-        ...storyReleaseNotesSkill(),
-        id: `local-skill-${crypto.randomUUID()}`,
-        name,
-        slug: name,
-        creatorName: "Local",
-        version: 1,
-        versionId: "1",
-      };
-      localSkills.push(skill);
-      localRevisions.set(`${skill.id}:1`, skill);
-      await skills.localInstall({ agentId, skillId: skill.id, revision: 1 });
-      return clone(skill);
-    },
-    localRevise: async ({ skillId, expectedRevision }) => {
-      const index = localSkills.findIndex((item) => item.id === skillId);
-      const current = localSkills[index];
-      if (!current || current.version !== expectedRevision)
-        throw new Error("The skill changed. Read its latest revision before revising it.");
-      const skill = { ...current, version: expectedRevision + 1, versionId: String(expectedRevision + 1) };
-      localSkills[index] = skill;
-      localRevisions.set(`${skill.id}:${skill.version}`, skill);
       return clone(skill);
     },
     localInstall: async ({ agentId, skillId, revision }) => {
@@ -156,27 +173,7 @@ export function createMockSkills(options: MockSkillsOptions, onChanged: (agentId
       if (!detail) throw new Error("Skill not found");
       return clone(detail);
     },
-    listMine: async () => clone(skillSubmissions),
-    choosePackage: async () => clone(STORY_SKILL_PACKAGE_PREVIEW),
-    submit: async (input) => {
-      const preview = STORY_SKILL_PACKAGE_PREVIEW;
-      const submission: SkillSubmission = {
-        id: `submission-${preview.slug}-${skillSubmissions.length + 1}`,
-        showCreatorAvatar: input.showCreatorAvatar ?? false,
-        skillId: input.skillId ?? `skill-${preview.slug}`,
-        slug: preview.slug,
-        name: preview.name,
-        description: preview.description,
-        category: input.category,
-        version: 1,
-        status: "pending",
-        rejectionNote: null,
-        iconUrl: null,
-        createdAt: new Date().toISOString(),
-      };
-      skillSubmissions = [submission, ...skillSubmissions];
-      return clone(submission);
-    },
+    pluginCatalog: async () => null,
     listInstalled: async (agentId) =>
       clone(
         readInstalledSkills(agentId).map((skill) => {
@@ -198,7 +195,9 @@ export function createMockSkills(options: MockSkillsOptions, onChanged: (agentId
         const skill = await skills.localGet({ skillId });
         return skills.localInstall({ agentId, skillId, revision: skill.version });
       }
-      const skill = marketplaceSkills.find((candidate) => candidate.id === skillId);
+      const skill = isGithubSkillId(skillId)
+        ? mockGithubDetail(skillId)
+        : marketplaceSkills.find((candidate) => candidate.id === skillId);
       if (!skill) throw new Error("Skill not found");
       const previous = readInstalledSkills(agentId).find((item) => item.skillId === skillId);
       const installed: InstalledSkill = {
@@ -237,5 +236,39 @@ export function createMockSkills(options: MockSkillsOptions, onChanged: (agentId
     },
   };
 
-  return { skills, installedSkills, readInstalledSkills };
+  function holders(skillId: string): string[] {
+    return [...installedSkills.entries()]
+      .filter(([, installed]) => installed.some((item) => item.skillId === skillId))
+      .map(([agentId]) => agentId);
+  }
+
+  async function listLibrary(): Promise<LibrarySkill[]> {
+    return localSkills.map((skill) => ({
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      agentIds: holders(skill.id),
+    }));
+  }
+
+  async function deleteLibrary({ skillIds }: DeleteLibrarySkillsInput): Promise<void> {
+    for (const skillId of skillIds) {
+      for (const agentId of holders(skillId))
+        writeInstalled(
+          agentId,
+          readInstalledSkills(agentId).filter((item) => item.skillId !== skillId),
+        );
+      const index = localSkills.findIndex((item) => item.id === skillId);
+      if (index >= 0) localSkills.splice(index, 1);
+    }
+  }
+
+  return {
+    skills,
+    installedSkills,
+    readInstalledSkills,
+    listLibrary,
+    deleteLibrary,
+    readGithub: async (link: string) => clone(readMockGithub(link)),
+  };
 }

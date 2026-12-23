@@ -1,31 +1,85 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { KeyOnlyProviderId } from "@openbot/contracts/agent-providers";
 import { Effect } from "effect";
+import { isOpenRouterServiceTier, OPENROUTER_SERVICE_TIERS } from "./openrouter-service-tiers";
+import { piExtensionFolders } from "./pi-extension-folders";
 import type { PiMcpExtension } from "./pi-mcp";
 import { providerCall } from "./provider-client-effects";
 
-// Each extension takes the key from the environment and removes it before a tool can start a child
-// process. The key is never written to the extension file. Pi runs an extension again when it
-// switches sessions, so the key stays in a process slot for those later runs. Pi reads an apiKey
-// that starts with `$` or `!` as an environment reference or a shell command, so the key is escaped
-// to stay a literal. A header value reads `$` in the same way, but not a `!` after the start.
-const readKey = (provider: KeyOnlyProviderId, variable: string) => `
+const folders = piExtensionFolders("openbot-pi-key-");
+const KEY_FILE = "key";
+const SERVICE_TIER_FILE = "service-tier";
+
+const KEY_FILE_READER = `import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CHILD_REGISTRY = Symbol.for("pi-subagents.required-child-extensions.v1");
+
+function ownPath() {
+  try {
+    return realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return undefined;
+  }
+}
+
+function savedKey(extensionPath) {
+  if (!extensionPath) return undefined;
+  try {
+    return readFileSync(join(dirname(extensionPath), "${KEY_FILE}"), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function childRegistry() {
+  const existing = globalThis[CHILD_REGISTRY];
+  if (existing === undefined) {
+    const created = { version: 1, bySession: new Map() };
+    globalThis[CHILD_REGISTRY] = created;
+    return created;
+  }
+  return existing?.version === 1 && existing.bySession instanceof Map ? existing : undefined;
+}
+
+function loadInSubagents(pi, id, extensionPath) {
+  let registered;
+  pi.on("session_start", (_event, ctx) => {
+    try {
+      const sessionId = ctx.sessionManager.getSessionId();
+      const registry = childRegistry();
+      if (!extensionPath || !sessionId || !registry || registry.bySession.has(sessionId)) return;
+      const snapshot = Object.freeze([Object.freeze({ id, path: extensionPath })]);
+      registry.bySession.set(sessionId, snapshot);
+      registered = { registry, sessionId, snapshot };
+    } catch {
+      registered = undefined;
+    }
+  });
+  pi.on("session_shutdown", () => {
+    if (registered && registered.registry.bySession.get(registered.sessionId) === registered.snapshot)
+      registered.registry.bySession.delete(registered.sessionId);
+    registered = undefined;
+  });
+}
+`;
+
+const readKey = (provider: KeyOnlyProviderId) => `
+  const extensionPath = ownPath();
   const slot = Symbol.for("openbot.pi.${provider}ApiKey");
-  globalThis[slot] ??= process.env.${variable};
-  delete process.env.${variable};
+  globalThis[slot] ??= savedKey(extensionPath);
   const key = globalThis[slot];
   if (!key) return;
+  loadInSubagents(pi, "openbot-${provider}-key", extensionPath);
   const literal = key.replaceAll("$", "$$$$");
   const apiKey = literal.replace(/^!/, "$$!");`;
 
 const KEY_EXTENSIONS = {
-  // Inception serves Mercury through OpenAI chat completions. Pi has no built-in Inception provider,
-  // so this extension registers one for this process only.
   inception: {
-    variable: "OPENBOT_PI_INCEPTION_API_KEY",
-    source: `export default function (pi) {${readKey("inception", "OPENBOT_PI_INCEPTION_API_KEY")}
+    source: `${KEY_FILE_READER}
+export default function (pi) {${readKey("inception")}
   const levels = { off: "instant", minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null };
   const model = (id, name, contextWindow, maxTokens, cost) => ({
     id, name, reasoning: true, input: ["text"], contextWindow, maxTokens, cost, thinkingLevelMap: levels,
@@ -43,17 +97,9 @@ const KEY_EXTENSIONS = {
 }
 `,
   },
-  // Pi has a built-in DeepSeek provider. A registration with only the key keeps its models, endpoint
-  // and thinking levels, which Pi updates (checked in Pi 1.4.0). Pi prefers a DeepSeek key that
-  // `/login` stored in auth.json to this apiKey, but the Authorization header replaces either one.
-  // DeepSeek refuses the whole request when a tool `pattern` has an unescaped `[` in a character class,
-  // such as `^[^[\]]*$` from an MCP server (#4037). JSON Schema reads it as ECMA-262, where it is valid;
-  // DeepSeek reads a nested class. Pi sends patterns as they are, so this removes those patterns only.
-  // Values in `const`, `default`, `enum` and `examples` are data, and the keys of `properties` are names,
-  // so they stay as they are.
   deepseek: {
-    variable: "OPENBOT_PI_DEEPSEEK_API_KEY",
-    source: String.raw`export default function (pi) {${readKey("deepseek", "OPENBOT_PI_DEEPSEEK_API_KEY")}
+    source: String.raw`${KEY_FILE_READER}
+export default function (pi) {${readKey("deepseek")}
   pi.registerProvider("deepseek", { apiKey, headers: { Authorization: "Bearer " + literal } });
   const nestsClass = (pattern) => {
     let inClass = false;
@@ -85,37 +131,122 @@ const KEY_EXTENSIONS = {
 }
 `,
   },
-  // Pi has a built-in OpenRouter provider with OpenRouter's model list (401 models in Pi 1.4.0). As for
-  // DeepSeek, a registration with only the key keeps that list, and the Authorization header replaces a
-  // key from Pi's auth.json or OPENROUTER_API_KEY. Pi sends Anthropic models to OpenRouter's Anthropic
-  // Messages endpoint, which also gets the auth.json key as `x-api-key`, so that header is replaced too.
   openrouter: {
-    variable: "OPENBOT_PI_OPENROUTER_API_KEY",
-    source: `export default function (pi) {${readKey("openrouter", "OPENBOT_PI_OPENROUTER_API_KEY")}
+    source: `${KEY_FILE_READER}
+const AFFORDABLE_RETRY = Symbol.for("openbot.pi.openrouterAffordableRetry");
+const MIN_AFFORDABLE_OUTPUT = 1024;
+const OUTPUT_FIELDS = ["max_tokens", "max_completion_tokens"];
+const HOLD_STEPS = [32000, 8000];
+const MAX_AFFORDABLE_RETRIES = 2;
+const HOLD_REFUSAL = /weight_exceeds_budget|in_flight_budget|maximum cost exceeds your available credits|current in-flight requests/i;
+
+function affordableOutput(text) {
+  const match = /can only afford ([0-9]+)/i.exec(text);
+  return match ? Number(match[1]) : 0;
+}
+
+function retryOutput(text, payload) {
+  const affordable = affordableOutput(text);
+  if (affordable >= MIN_AFFORDABLE_OUTPUT || !HOLD_REFUSAL.test(text)) return affordable;
+  const requested = Math.max(...OUTPUT_FIELDS.map((name) => Number(payload?.[name]) || 0));
+  return HOLD_STEPS.find((step) => step < requested) ?? 0;
+}
+
+function retryWithAffordableOutput(key) {
+  if (globalThis[AFFORDABLE_RETRY]) return;
+  globalThis[AFFORDABLE_RETRY] = true;
+  const send = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    let response = await send(input, init);
+    if (response.status !== 402 || typeof init?.body !== "string") return response;
+    if (new Headers(init.headers).get("authorization") !== "Bearer " + key) return response;
+    let body = init.body;
+    for (let retry = 0; retry < MAX_AFFORDABLE_RETRIES && response.status === 402; retry += 1) {
+      let payload;
+      try {
+        payload = JSON.parse(body);
+      } catch {
+        return response;
+      }
+      const affordable = retryOutput(await response.clone().text(), payload);
+      if (affordable < MIN_AFFORDABLE_OUTPUT) return response;
+      const lowered = withAffordableOutput(payload, affordable);
+      if (!lowered) return response;
+      await response.body?.cancel();
+      body = JSON.stringify(lowered);
+      response = await send(input, { ...init, body });
+    }
+    return response;
+  };
+}
+
+function withAffordableOutput(payload, affordable) {
+  const lowered = OUTPUT_FIELDS.filter((name) => payload?.[name] > affordable);
+  if (lowered.length === 0) return undefined;
+  const budget = payload.thinking?.budget_tokens ?? 0;
+  const thinkingRoom = affordable - MIN_AFFORDABLE_OUTPUT;
+  const lowerBudget = budget > thinkingRoom;
+  if (lowerBudget && thinkingRoom < MIN_AFFORDABLE_OUTPUT) return undefined;
+  return {
+    ...payload,
+    ...Object.fromEntries(lowered.map((name) => [name, affordable])),
+    ...(lowerBudget ? { thinking: { ...payload.thinking, budget_tokens: thinkingRoom } } : {}),
+  };
+}
+
+export default function (pi) {${readKey("openrouter")}
   pi.registerProvider("openrouter", { apiKey, headers: { Authorization: "Bearer " + literal, "x-api-key": literal } });
+  retryWithAffordableOutput(key);
+  const OUTPUT_CAP = 128000;
+  const tierPath = extensionPath ? join(dirname(extensionPath), "${SERVICE_TIER_FILE}") : undefined;
+  const serviceTier = () => {
+    try {
+      const tier = readFileSync(tierPath, "utf8");
+      return ${JSON.stringify(OPENROUTER_SERVICE_TIERS)}.includes(tier) ? tier : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  pi.on("before_provider_request", (event) => {
+    const payload = event.payload;
+    if (!payload || typeof payload !== "object") return undefined;
+    const tier = serviceTier();
+    const field = ["max_tokens", "max_completion_tokens"].find((name) => payload[name] > OUTPUT_CAP);
+    const capped = field && (payload.thinking?.budget_tokens ?? 0) < OUTPUT_CAP ? { [field]: OUTPUT_CAP } : undefined;
+    if (!capped && !tier) return undefined;
+    return { ...payload, ...capped, ...(tier ? { service_tier: tier } : {}) };
+  });
 }
 `,
   },
-} as const satisfies Record<KeyOnlyProviderId, { variable: string; source: string }>;
+} as const satisfies Record<KeyOnlyProviderId, { source: string }>;
 
-/** Owns one temporary, key-free extension file that gives a key-only provider its key in Pi. */
 export const createPiKeyExtension = Effect.fn("PiKeyProviders.createExtension")(function* (
   provider: KeyOnlyProviderId,
   key: string,
   directory?: string,
 ) {
-  const { variable, source } = KEY_EXTENSIONS[provider];
-  const root = directory ?? tmpdir();
-  yield* providerCall(() => mkdir(root, { recursive: true, mode: 0o700 }));
-  const folder = yield* providerCall(() => mkdtemp(join(root, "openbot-pi-")));
+  const { source } = KEY_EXTENSIONS[provider];
+  const folder = yield* folders.make(directory);
   const path = join(folder, `${provider}.mjs`);
-  yield* providerCall(() => writeFile(path, source, { mode: 0o600 })).pipe(
-    Effect.onError(() => providerCall(() => rm(folder, { recursive: true, force: true })).pipe(Effect.orDie)),
-  );
+  yield* providerCall(async () => {
+    await writeFile(path, source, { mode: 0o600 });
+    await writeFile(join(folder, KEY_FILE), key, { mode: 0o600 });
+  }).pipe(Effect.onError(() => folders.remove(folder).pipe(Effect.orDie)));
   return {
     path,
-    environment: { [variable]: key },
+    environment: {},
     secrets: [key],
-    close: () => providerCall(() => rm(folder, { recursive: true, force: true })),
+    close: () => folders.remove(folder),
   } satisfies PiMcpExtension;
+});
+
+export const writePiServiceTier = Effect.fn("PiKeyProviders.writeServiceTier")(function* (
+  extensionPath: string,
+  tier: unknown,
+) {
+  const path = join(dirname(extensionPath), SERVICE_TIER_FILE);
+  yield* providerCall(() =>
+    isOpenRouterServiceTier(tier) ? writeFile(path, tier, { mode: 0o600 }) : rm(path, { force: true }),
+  );
 });

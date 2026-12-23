@@ -13,6 +13,7 @@ const args: Parameters<typeof AccountLogin>[0] = {
   onRequestEmailCode: async () => undefined,
   onVerifyEmailCode: async () => undefined,
   onReset: async () => undefined,
+  inviteField: true,
   language: "en",
   onChangeLanguage: fn(),
 };
@@ -40,6 +41,10 @@ function codeSentState(overrides: Partial<Extract<CentralAuthState, { status: "c
 }
 
 export const SignIn: Story = {};
+
+export const FromInviteLink: Story = {
+  args: { initialInviteCode: "b5c9ygn2" },
+};
 
 export const Interactive: Story = {
   render: (storyArgs) => {
@@ -93,6 +98,10 @@ export const Interactive: Story = {
   },
 };
 
+export const KeyringChanged: Story = {
+  args: { state: { status: "signed_out", reason: "keyring_changed" } },
+};
+
 export const SendingCode: Story = {
   args: { state: { status: "signing_in" } },
 };
@@ -129,6 +138,21 @@ export const ResendRateLimited: Story = {
         retryAfterSeconds: 42,
       },
     }),
+  },
+};
+
+export const NewAddressLimitWithHumanCheck: Story = {
+  args: {
+    onOpenHumanCheck: fn(async () => false),
+    state: {
+      status: "error",
+      issue: {
+        code: "rate_limited",
+        message: "This email address has no OpenBot account yet, so it gets only a few sign-in codes. Try again later.",
+        retryAfterSeconds: 20 * 60 * 60,
+        humanCheckUrl: "https://openbot.run/human-check#t=story",
+      },
+    },
   },
 };
 

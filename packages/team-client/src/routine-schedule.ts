@@ -9,6 +9,8 @@ import { sourceText } from "@openbot/i18n/source";
 const MINIMUM_INTERVAL_MS = ROUTINE_MINIMUM_INTERVAL_MINUTES * 60_000;
 const MAX_SEARCH_DAYS = 366 * 5;
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
+const ZONED_PARTS_LIMIT = 20_000;
+const zonedPartsCache = new Map<string, Map<number, Readonly<CalendarParts>>>();
 
 interface CalendarParts {
   year: number;
@@ -33,7 +35,6 @@ interface CronSpec {
   exactTimes?: Set<string>;
 }
 
-/** A routine request the caller can correct. Other errors are faults. */
 export class RoutineInputError extends Error {}
 
 export function validateStoredRoutineSchedule(schedule: RoutineSchedule, timezone: string): void {
@@ -54,41 +55,37 @@ export function validateStoredRoutineSchedule(schedule: RoutineSchedule, timezon
       );
     }
   }
-  if (schedule.kind !== "custom") return;
-  if (hasRunsTooClose(parseCron(schedule.expression), timezone)) {
-    throw new RoutineInputError(
-      sourceText("error.backend.routineCronTooOften", { minutes: ROUTINE_MINIMUM_INTERVAL_MINUTES }),
-    );
+  if (schedule.kind === "custom") {
+    checkOccurrenceSpacing(parseCron(schedule.expression), timezone, "error.backend.routineCronTooOften");
   }
 }
 
-function hasRunsTooClose(spec: CronSpec, timezone: string): boolean {
-  const reference = new Date("2026-01-01T00:00:00.000Z");
-  let previous = nextCronOccurrence(spec, timezone, reference);
-  for (let index = 0; index < 200; index += 1) {
-    const next = nextCronOccurrence(spec, timezone, previous);
-    if (next.getTime() - previous.getTime() < MINIMUM_INTERVAL_MS) return true;
-    previous = next;
+function checkOccurrenceSpacing(
+  spec: CronSpec,
+  timezone: string,
+  reason: "error.backend.routineCronTooOften" | "error.backend.routineIntervalTooShortFixed",
+) {
+  let occurrence = nextCronOccurrence(spec, timezone, new Date("2026-01-01T00:00:00.000Z"));
+  for (let remaining = 200; remaining > 0; remaining--) {
+    const earliest = occurrence.getTime() + MINIMUM_INTERVAL_MS;
+    occurrence = nextCronOccurrence(spec, timezone, occurrence);
+    if (occurrence.getTime() < earliest) {
+      throw new RoutineInputError(sourceText(reason, { minutes: ROUTINE_MINIMUM_INTERVAL_MINUTES }));
+    }
   }
-  return false;
 }
 
-/**
- * The check for a schedule being saved. Steps restart at each hour or day, so "every 59 minutes"
- * also runs at :59 and then :00. A stored schedule is read through `validateStoredRoutineSchedule`:
- * an older version accepted such a schedule, and rejecting it on read would stop every routine from loading.
- */
 export function validateRoutineSchedule(schedule: RoutineSchedule, timezone: string): void {
   validateStoredRoutineSchedule(schedule, timezone);
-  if (schedule.kind === "custom") validateCronSaveSyntax(schedule.expression);
-  if (
-    schedule.kind === "advanced" &&
-    schedule.time.kind === "every" &&
-    hasRunsTooClose(scheduleCronSpec(schedule), timezone)
-  ) {
-    throw new RoutineInputError(
-      sourceText("error.backend.routineIntervalTooShortFixed", { minutes: ROUTINE_MINIMUM_INTERVAL_MINUTES }),
-    );
+  switch (schedule.kind) {
+    case "custom":
+      validateCronSaveSyntax(schedule.expression);
+      break;
+    case "advanced":
+      if (schedule.time.kind === "every") {
+        checkOccurrenceSpacing(scheduleCronSpec(schedule), timezone, "error.backend.routineIntervalTooShortFixed");
+      }
+      break;
   }
 }
 
@@ -97,7 +94,6 @@ export function nextRoutineOccurrence(schedule: RoutineSchedule, timezone: strin
   return nextValidRoutineOccurrence(schedule, timezone, after);
 }
 
-/** For a schedule that `validateStoredRoutineSchedule` accepted: a custom one costs 200 searches to validate. */
 export function nextValidRoutineOccurrence(schedule: RoutineSchedule, timezone: string, after: Date): Date {
   if (schedule.kind === "once") {
     const due = routineOnceInstant(schedule, timezone);
@@ -115,10 +111,6 @@ export function nextValidRoutineOccurrence(schedule: RoutineSchedule, timezone: 
   return nextCronOccurrence(scheduleCronSpec(schedule), timezone, after);
 }
 
-/**
- * The instant of a one-time schedule. A local time that repeats runs at its first instant. A local
- * time in a gap runs at the first minute after the gap, so a date that a clock change skips still runs.
- */
 export function routineOnceInstant(schedule: Extract<RoutineSchedule, { kind: "once" }>, timezone: string): Date {
   const [year = Number.NaN, month = Number.NaN, day = Number.NaN] = schedule.date.split("-").map(Number);
   const [hour, minute] = parseTime(schedule.time);
@@ -141,7 +133,6 @@ export function routineOnceInstant(schedule: Extract<RoutineSchedule, { kind: "o
   throw new RoutineInputError(sourceText("error.backend.routineNoOccurrence"));
 }
 
-/** The longest clock change of a time zone is shorter than this. */
 const MAX_GAP_MINUTES = 3 * 60;
 
 export function normalizeRoutineSchedule(schedule: RoutineSchedule, now = new Date()): RoutineSchedule {
@@ -228,8 +219,7 @@ function cronSpec(
 function nextCronOccurrence(spec: CronSpec, timezone: string, after: Date): Date {
   const start = zonedParts(after, timezone);
   const calendar = new Date(Date.UTC(start.year, start.month - 1, start.day));
-  const exactTimes = spec.exactTimes;
-  const repeatedStart = zonedDateTimeCandidates(start, timezone).length > 1;
+  const lowerBound = zonedDateTimeCandidates(start, timezone).length > 1 ? 0 : start.hour * 60 + start.minute;
   for (let offset = 0; offset <= MAX_SEARCH_DAYS; offset += 1) {
     const current = new Date(calendar.getTime() + offset * 86_400_000);
     const year = current.getUTCFullYear();
@@ -249,38 +239,44 @@ function nextCronOccurrence(spec: CronSpec, timezone: string, after: Date): Date
             : dayMatches || weekdayMatches;
     if (!calendarMatches) continue;
 
-    let repeatedCandidate: Date | undefined;
-    for (const hour of spec.hour.values) {
-      for (const minute of spec.minute.values) {
-        if (exactTimes && !exactTimes.has(`${hour}:${minute}`)) continue;
-        if (offset === 0 && (hour < start.hour || (hour === start.hour && minute < start.minute)) && !repeatedStart) {
-          continue;
-        }
-        const candidates = zonedDateTimeCandidates({ year, month, day, weekday, hour, minute }, timezone);
-        for (const [index, candidate] of candidates.entries()) {
-          if (candidate.getTime() <= after.getTime()) continue;
-          // First occurrences follow wall-clock order. A second occurrence can precede a later
-          // wall time's first occurrence, even across hours when the clock moves back several hours.
-          if (index === 0) {
-            return repeatedCandidate && repeatedCandidate.getTime() < candidate.getTime()
-              ? repeatedCandidate
-              : candidate;
-          }
-          if (!repeatedCandidate || candidate.getTime() < repeatedCandidate.getTime()) {
-            repeatedCandidate = candidate;
-          }
-        }
-      }
-    }
-    if (repeatedCandidate) return repeatedCandidate;
+    const first = occurrenceOnDay(
+      spec,
+      timezone,
+      { year, month, day, weekday },
+      offset ? 0 : lowerBound,
+      after.getTime(),
+    );
+    if (first) return first;
   }
   throw new RoutineInputError(sourceText("error.backend.routineNoOccurrence"));
 }
 
+function occurrenceOnDay(
+  spec: CronSpec,
+  timezone: string,
+  date: Omit<CalendarParts, "hour" | "minute">,
+  startMinute: number,
+  after: number,
+): Date | undefined {
+  let secondPass = Number.POSITIVE_INFINITY;
+  for (const hour of spec.hour.values) {
+    if (hour * 60 + 59 < startMinute) continue;
+    for (const minute of spec.minute.values) {
+      if (hour * 60 + minute < startMinute) continue;
+      if (spec.exactTimes && !spec.exactTimes.has(`${hour}:${minute}`)) continue;
+      const [first, ...repeated] = zonedDateTimeCandidates({ ...date, hour, minute }, timezone);
+      if (first && first.getTime() > after) return new Date(Math.min(first.getTime(), secondPass));
+      for (const instant of repeated) {
+        const time = instant.getTime();
+        if (time > after) secondPass = Math.min(secondPass, time);
+      }
+    }
+  }
+  return Number.isFinite(secondPass) ? new Date(secondPass) : undefined;
+}
+
 function zonedDateTimeCandidates(parts: CalendarParts, timezone: string): Date[] {
   const approximate = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
-  // A local time falls at its UTC time less an offset that the zone uses near it. A time in a gap
-  // has no candidate, and a time that repeats has two.
   const offsets = new Set(
     [-18, 0, 18].map((hours) => {
       const instant = approximate + hours * 3_600_000;
@@ -305,7 +301,21 @@ function zonedDateTimeCandidates(parts: CalendarParts, timezone: string): Date[]
   return result.sort((left, right) => left.getTime() - right.getTime());
 }
 
-function zonedParts(date: Date, timezone: string): CalendarParts {
+function zonedParts(date: Date, timezone: string): Readonly<CalendarParts> {
+  const instant = date.getTime();
+  let known = zonedPartsCache.get(timezone);
+  const cached = known?.get(instant);
+  if (cached) return cached;
+  const parts = formattedZonedParts(date, timezone);
+  if (!known || known.size >= ZONED_PARTS_LIMIT) {
+    known = new Map();
+    zonedPartsCache.set(timezone, known);
+  }
+  known.set(instant, parts);
+  return parts;
+}
+
+function formattedZonedParts(date: Date, timezone: string): CalendarParts {
   let formatter = formatterCache.get(timezone);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat("en-US", {
@@ -331,9 +341,14 @@ function zonedParts(date: Date, timezone: string): CalendarParts {
   };
 }
 
+const validTimezones = new Set<string>();
+
 function validateTimezone(timezone: string): void {
+  if (validTimezones.has(timezone)) return;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format();
+    if (validTimezones.size >= 512) validTimezones.clear();
+    validTimezones.add(timezone);
   } catch {
     throw new RoutineInputError(sourceText("error.backend.routineTimezoneInvalid"));
   }
@@ -351,29 +366,15 @@ function parseCron(expression: string): CronSpec {
   );
 }
 
-/** Only ASCII digits. `Number` also reads forms such as `0x5`, `1e1`, `+5` and `5.0`. */
-const CRON_DECIMAL = /^[0-9]+$/;
+const CRON_COLUMNS = ["minute", "hour", "day", "month", "weekday"];
+const CRON_SEGMENT = /^(?:\*|[0-9]+(?:-[0-9]+)?)(?:\/[0-9]+)?$/u;
 
-/** Reject tokens the released parser ignores or reads loosely, but keep stored schedules readable. */
 function validateCronSaveSyntax(expression: string): void {
-  const values = expression.trim().split(/\s+/);
-  if (!hasFiveFields(values)) throw new RoutineInputError(sourceText("error.backend.routineCronFields"));
-  const fields = [
-    [values[0], "minute"],
-    [values[1], "hour"],
-    [values[2], "day"],
-    [values[3], "month"],
-    [values[4], "weekday"],
-  ] as const;
-  for (const [source, label] of fields) {
-    for (const segment of source.split(",")) {
-      const [rangeSource = "", stepSource, ...extra] = segment.split("/");
-      const bounds = rangeSource === "*" ? [] : rangeSource.split("-");
-      const step = stepSource === undefined ? [] : [stepSource];
-      if (extra.length > 0 || ![...bounds, ...step].every((value) => CRON_DECIMAL.test(value))) {
-        throw new RoutineInputError(sourceText("error.backend.routineCronValueInvalid", { field: label }));
-      }
-    }
+  const columns = expression.trim().split(/\s+/u);
+  if (!hasFiveFields(columns)) throw new RoutineInputError(sourceText("error.backend.routineCronFields"));
+  for (const [index, field] of CRON_COLUMNS.entries()) {
+    if (columns[index]?.split(",").every((part) => CRON_SEGMENT.test(part))) continue;
+    throw new RoutineInputError(sourceText("error.backend.routineCronValueInvalid", { field }));
   }
 }
 
@@ -441,18 +442,13 @@ function steppedValues(minimum: number, maximum: number, step: number): number[]
   return result;
 }
 
-function intervalMilliseconds(amount: number, unit: RoutineIntervalUnit): number {
+export function intervalMilliseconds(amount: number, unit: RoutineIntervalUnit): number {
   const unitMs = unit === "minutes" ? 60_000 : unit === "hours" ? 3_600_000 : 86_400_000;
   return amount * unitMs;
 }
 
 const WEEKDAY_INDEX: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 
-/**
- * Walks a trigger forward over every occurrence the process slept through and returns the last one
- * plus the first still in the future. Missed occurrences are collapsed, never replayed: an app that
- * was closed for a week must not wake into a week of firings.
- */
 export function collapseMissedOccurrences(
   schedule: RoutineSchedule,
   timezone: string,

@@ -1,18 +1,21 @@
-// The routines of this computer, for the in-app calendar and for the iCalendar feed.
-
 import type { RoutineCalendarOwner } from "@openbot/contracts/ipc";
 import type { AppTranslate } from "@openbot/i18n";
-import { buildRoutineCalendar, type RoutineCalendarSource } from "@openbot/team-client/routine-calendar";
+import {
+  buildRoutineCalendar,
+  buildWorkflowCalendar,
+  type RoutineCalendarSource,
+} from "@openbot/team-client/routine-calendar";
 import { Effect } from "effect";
 import type { AgentService } from "../backend/agent-service";
+import type { WorkflowsHandle } from "../backend/workflows/workflows";
 import { routineFeedIcs } from "./routine-feed-ics";
 import { RoutineFeedAgentNotFound } from "./routine-feed-server";
 
-/** How far ahead the feed lists runs. A calendar app reads the feed again long before the end. */
 const FEED_DAYS = 30;
 
 export function localRoutineCalendarSource(service: AgentService): RoutineCalendarSource<never> {
   return {
+    batch: (owners, range) => service.routineCalendarRows(owners, range),
     owners: () =>
       Effect.sync(() => {
         const archived = service.channels.store.archivedIds();
@@ -37,10 +40,14 @@ export function localRoutineCalendarSource(service: AgentService): RoutineCalend
   };
 }
 
-/**
- * The feed of the next 30 days of runs: every active routine, or only those of the agent `agentId`.
- * A paused routine is left out, so it leaves the user's calendar at the next read.
- */
+export const localWorkflowCalendar = Effect.fn("RoutineCalendar.localWorkflows")(function* (
+  workflows: Pick<WorkflowsHandle, "scheduledTriggers">,
+  input: { from: string; to: string },
+) {
+  const triggers = yield* workflows.scheduledTriggers();
+  return buildWorkflowCalendar(triggers, { from: new Date(input.from), to: new Date(input.to) }, new Date());
+});
+
 export function localRoutineFeedDocument(service: AgentService, translate: AppTranslate) {
   return Effect.fn("RoutineFeed.document")(function* (agentId: string | null) {
     const agents = service.listAgents();
@@ -49,7 +56,7 @@ export function localRoutineFeedDocument(service: AgentService, translate: AppTr
     }
     const local = localRoutineCalendarSource(service);
     const source: RoutineCalendarSource<never> = {
-      ...local,
+      runs: local.runs,
       owners: () =>
         agentId === null ? local.owners() : Effect.succeed([{ kind: "agent", agentId } satisfies RoutineCalendarOwner]),
       routines: (owner) => local.routines(owner).pipe(Effect.map((routines) => routines.filter((r) => r.active))),

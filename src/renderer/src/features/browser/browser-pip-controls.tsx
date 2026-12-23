@@ -5,12 +5,9 @@ import { createSignal } from "solid-js";
 import "../../styles.css";
 import { syncAppearance } from "../../appearance-choice";
 import { I18nProvider } from "../../i18n-context";
+import { markSoftwareRendering } from "../../software-rendering";
 import { browserPort } from "./browser-port";
 
-/**
- * The controls are a 30-pixel overlay view with no toaster, so a failed action is announced in a
- * live region. A visible toast would need the main window.
- */
 function BrowserPictureInPictureControls() {
   const { t, errorMessage } = useText();
   const [failure, setFailure] = createSignal("");
@@ -50,6 +47,7 @@ function BrowserPictureInPictureControls() {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Browser Picture in Picture controls root was not found.");
+markSoftwareRendering();
 syncAppearance();
 render(
   () => (

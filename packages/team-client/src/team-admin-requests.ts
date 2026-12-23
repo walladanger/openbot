@@ -1,210 +1,337 @@
 import {
+  type AgentProviderRef,
+  type DownloadableProviderId,
+  isAgentProviderRef,
+} from "@openbot/contracts/agent-providers";
+import type { GoogleAppsLimitUpdate, GoogleAppsUsage } from "@openbot/contracts/google-apps-usage";
+import { parseHostedSiteList } from "@openbot/contracts/hosted-sites";
+import {
+  type AccountUsage,
   type AddAgentFolderInput,
+  type AddedAgent,
+  type AddMessagingOrchestratorResult,
   type AgentAccessChange,
   type AgentAccessSnapshot,
+  type AgentAdminSettings,
+  type AgentBrowserProfile,
+  type AgentColors,
   type AgentExclusionChange,
   type AgentFolderBrowse,
   type AgentFolderChange,
   type AgentFolderInput,
   type AgentFolderList,
-  type AgentNotificationLevelsSnapshot,
-  type AgentSessionSettings,
-  type BrowseAgentFoldersInput,
-  type DiscordAccess,
-  type DiscordRoleList,
-  decodeAgentAccessSnapshot,
-  decodeAgentExclusionChangeFromMain,
-  decodeAgentFolderBrowse,
-  decodeAgentFolderChangeFromMain,
-  decodeAgentFolderListFromMain,
-  decodeServerAuditLog,
-  type HiddenAgentsSnapshot,
-  type HostDiscordAccessInput,
-  type HostSetDiscordAccessInput,
-  isAgentNotificationLevelsSnapshot,
-  isAgentSessionSettings,
-  isDiscordAccess,
-  isDiscordRoleList,
-  isHiddenAgentsSnapshot,
-  isSidebarPinsSnapshot,
-  type ResetAgentSessionSettingInput,
-  type ServerAuditLog,
-  type SetAgentHiddenInput,
-  type SetAgentNotificationLevelInput,
-  type SetAgentSessionSettingInput,
-  type SetOwnServerNotificationLevelInput,
-  type SidebarPin,
-  type SidebarPinsSnapshot,
-} from "@openbot/contracts/ipc";
-import { AGENT_ACCESS_ROUTES } from "@openbot/contracts/team-protocol/agent-access-v1";
-import { AGENT_FOLDERS_ROUTES } from "@openbot/contracts/team-protocol/agent-folders-v1";
-import { AGENT_HIDDEN_ROUTES } from "@openbot/contracts/team-protocol/agent-hidden-v1";
-import { AGENT_MEMORY_LIMIT_ROUTES } from "@openbot/contracts/team-protocol/agent-memory-limit-v1";
-import { AGENT_NOTIFICATION_LEVELS_ROUTES } from "@openbot/contracts/team-protocol/agent-notification-levels-v1";
-import { AGENT_SESSION_SETTINGS_ROUTES } from "@openbot/contracts/team-protocol/agent-session-settings-v1";
-import { CUSTOM_AGENTS_ROUTES } from "@openbot/contracts/team-protocol/custom-agents-v1";
-import type { CUSTOM_PROVIDER_HARNESS_ROUTES } from "@openbot/contracts/team-protocol/custom-provider-harness-v1";
-import { DISCORD_ACCESS_ROUTES } from "@openbot/contracts/team-protocol/discord-access-v1";
-import { HOST_KEY_ROTATION_ROUTES } from "@openbot/contracts/team-protocol/host-key-rotation-v1";
-import { HOST_MEMBER_UPDATE_ROUTES } from "@openbot/contracts/team-protocol/host-member-update-v1";
-import { HOST_RELEASE_ROUTES } from "@openbot/contracts/team-protocol/host-release-v1";
-import { HOST_TIMEZONE_ROUTES } from "@openbot/contracts/team-protocol/host-timezone-v1";
-import { MEMORY_REVIEW_ROUTES } from "@openbot/contracts/team-protocol/memory-review-v1";
-import { PROMPT_CACHE_TTL_ROUTES } from "@openbot/contracts/team-protocol/prompt-cache-ttl-v1";
-import { PROVIDER_DEFAULT_ROUTES } from "@openbot/contracts/team-protocol/provider-default-v1";
-import type { PROVIDERS_V5_ROUTES } from "@openbot/contracts/team-protocol/providers-v5";
-import { PROVIDERS_V8_ROUTES } from "@openbot/contracts/team-protocol/providers-v8";
-import { SIDEBAR_PINS_ROUTES } from "@openbot/contracts/team-protocol/sidebar-pins-v1";
-// Admin requests to one host: agent settings and skills, shared tables, agent share links, the server name and logo,
-// the server timezone, the browser profiles, the server key, the agent memory limit, the memory review, the prompt cache time, the default provider, the Discord roles that can use OpenBot, the app update, MCP servers, storage, hosted sites and providers.
-//
-// The desktop sends the same routes from the main process. The web client and the mobile app send
-// them through their own transport, so the path, body and decoding of each request are here once.
-// The host answers only an owner or admin; a member gets a refusal, which the transport rejects.
-
-import { type AgentProviderRef, isAgentProviderRef, type ManagedProviderId } from "@openbot/contracts/agent-providers";
-import { parseHostedSiteList } from "@openbot/contracts/hosted-sites";
-import {
-  type AccountUsage,
-  type AddedAgent,
-  type AddMessagingOrchestratorResult,
-  type AgentAdminSettings,
-  type AgentBrowserProfile,
+  type AgentMemorySourceSettings,
   type AgentModelId,
+  type AgentNotificationLevelsSnapshot,
   type AgentProviderId,
+  type AgentSessionSettings,
   type AgentStatus,
   type AgentTemplatePreview,
   type AgentTemplatePublication,
+  type AgentVoiceChanges,
+  type AgentVoices,
+  type AnswerWhatsAppRequestInput,
+  agentVoiceChangeBody,
   assertStorageUsageScope,
+  type BackgroundCompactionSetting,
+  type BackgroundProcess,
   type BitwardenConnectorStatus,
   type BitwardenHostConnectInput,
+  type BrowseAgentFoldersInput,
+  type BrowseChannelFoldersInput,
   type BrowserProfileList,
   type BrowserProfileSummary,
+  type BrowserProxyList,
+  type BrowserProxySummary,
+  type CacheExpiryCompactionSetting,
   type CancelMcpSignInInput,
+  type ChannelFolderChange,
+  type ChannelFolderInput,
+  type ChannelFolderList,
+  type ChatColors,
+  type ClaudeCompactWindowSetting,
   type ClearBrowserDataInput,
   type ClearStorageInput,
   type ConnectProviderAccountInput,
+  type ConnectProviderAccountKeyInput,
+  type ConnectWhatsAppAgentInput,
+  type ConnectWhatsAppAgentResult,
+  type ContextCompactionSizes,
+  type ContextCompactionSizeUpdate,
   type CustomAgentResult,
   type CustomAgentSummary,
   type CustomProviderResult,
   type CustomProviderSummary,
+  DEFAULT_CUSTOM_PROVIDER_HARNESS,
+  type DeleteBrowserProxyInput,
   type DeleteCustomProviderInput,
+  type DeleteLibrarySkillsInput,
   type DeleteStoredFileInput,
+  type DiscordAccess,
+  type DiscordRoleList,
+  decodeAgentAccessSnapshot,
   decodeAgentAdminSettings,
   decodeAgentBrowserProfile,
+  decodeAgentExclusionChangeFromMain,
+  decodeAgentFolderBrowse,
+  decodeAgentFolderChangeFromMain,
+  decodeAgentFolderListFromMain,
+  decodeAgentMemorySourceSettings,
   decodeBrowserProfileList,
   decodeBrowserProfileSummary,
+  decodeBrowserProxyList,
+  decodeBrowserProxySummary,
+  decodeChannelFolderChangeFromMain,
+  decodeChannelFolderListFromMain,
+  decodeChannelStorageUsage,
+  decodeContextCompactionSizes,
   decodeCustomAgentResult,
   decodeCustomAgentSummaries,
   decodeCustomProviderResult,
   decodeCustomProviderSummaries,
+  decodeGithubSkillSource,
   decodeHostAddedAgent,
+  decodeHostAgentLimit,
   decodeHostAgentMemoryLimit,
   decodeHostAgentTemplatePreview,
   decodeHostAgentTemplatePublication,
   decodeHostBitwardenConnectorStatus,
+  decodeHostBrowsingMemory,
   decodeHostGitHubConnectorRepositories,
   decodeHostGitHubConnectorStatus,
   decodeHostMemoryReview,
   decodeHostMessagingOverview,
   decodeHostOnePasswordConnectorStatus,
+  decodeHostPasswordManagerList,
+  decodeHostPasswordManagerStatus,
+  decodeHostPersonality,
+  decodeHostProviderAccountModels,
+  decodeHostProviderAccountPools,
   decodeHostProviderAccounts,
   decodeHostProviderAccountUsage,
   decodeHostReleaseStatus,
+  decodeHostRemoteChatContent,
+  decodeHostSharedInstructions,
+  decodeHostSignalHomeSettings,
+  decodeHostSkillLearning,
   decodeHostTimezoneSettings,
+  decodeHostTurnLimits,
+  decodeHostUpdateEarlyAccess,
   decodeHostUpdateStatus,
+  decodeHostVaultCodes,
   decodeHostVaultImport,
   decodeHostVaultState,
+  decodeHostVoiceModel,
+  decodeHostWhatsAppAgentOverview,
+  decodeHostWhatsAppFailureNotices,
+  decodeHostWhatsAppLinkState,
+  decodeHostWhatsAppOverview,
   decodeInstalledSkills,
+  decodeLibrarySkillList,
+  decodeMcpAccessSnapshot,
   decodeMcpServerConfigs,
   decodeMcpSignInAppState,
   decodeMcpSignInStates,
   decodeMcpSignInStatus,
   decodeMcpTestResult,
+  decodeMeetModelSettings,
+  decodeMessagingStatusSettings,
   decodePromptCacheTtlSetting,
+  decodeProviderAccountCodeLoginStart,
+  decodeProviderAccountCodeLoginStatus,
   decodeProviderApiKeyStatus,
   decodeProviderCodeLoginStart,
   decodeProviderHostSignInStatus,
+  decodeProviderModelVisibility,
   decodeProviderRuntimeSnapshot,
   decodeProviderRuntimeSnapshotV8,
   decodeProviderUsageResetOutcome,
   decodeProviderUsageResets,
+  decodeRetentionPolicy,
+  decodeRetentionPreview,
   decodeRoutineResultConnectionOptions,
   decodeRoutineResultDestinationAnswer,
+  decodeSaveSkillSuggestionResult,
+  decodeServerAuditLog,
   decodeSignInRelayFlow,
   decodeSignInRelayStatus,
   decodeStorageUsage,
+  decodeUnreadableCustomProviders,
+  decodeVoiceAudioSetting,
   type GetStorageUsageInput,
   type GitHubConnectorRepositories,
+  type GithubSkillSource,
+  type HiddenAgentsSnapshot,
   type HostAddMessagingOrchestratorInput,
+  type HostAgentLimit,
+  type HostAgentLimitInput,
   type HostAgentMemoryLimit,
+  type HostBrowsingMemory,
+  type HostDiscordAccessInput,
   type HostedSiteList,
   type HostGitHubConnectorStatus,
   type HostMemoryReview,
   type HostMessagingConnectInput,
   type HostMessagingPlatformInput,
   type HostMessagingWorkspaceInput,
+  type HostPersonality,
+  type HostProviderAccountModels,
   type HostProviderAccounts,
   type HostReleaseStatus,
+  type HostRemoteChatContent,
+  type HostSetDiscordAccessInput,
   type HostSetMessagingEnabledInput,
+  type HostSharedInstructions,
+  type HostSignalHomeSettings,
+  type HostSkillLearning,
   type HostTimezoneSettings,
+  type HostTurnLimits,
+  type HostTurnLimitsInput,
+  type HostUpdateEarlyAccess,
   type HostUpdateSettingsChange,
   type HostUpdateStatus,
+  type HostVoiceModel,
+  type HostVoiceModelChange,
   type InstallAgentTemplateInput,
   type InstalledSkill,
   type InstallMarketplaceAgentInput,
   type InstallSkillInput,
   isAddMessagingOrchestratorResult,
+  isAgentColors,
   isAgentModel,
+  isAgentNotificationLevelsSnapshot,
+  isAgentSessionSettings,
   isAgentStatus,
+  isChatColors,
+  isConnectWhatsAppAgentResult,
+  isDiscordAccess,
+  isDiscordRoleList,
+  isHiddenAgentsSnapshot,
+  isNotificationRules,
   isSharedTable,
+  isSidebarPinsSnapshot,
+  isWhatsAppEveryMessageList,
+  isWhatsAppGroupList,
+  isWhatsAppReadOnlyList,
+  isWhatsAppStatusReactionsList,
+  isWhatsAppWorkingMessageList,
+  type LibrarySkill,
+  type McpAccessSnapshot,
   type McpServerConfig,
   type McpSignInAppInput,
   type McpSignInAppState,
   type McpSignInState,
   type McpSignInStatus,
   type McpTestResult,
+  type MediaApprovalCreditsSetting,
+  type MediaApprovalCreditsUpdate,
+  type MeetModelRequest,
   type MessagingOverview,
+  type MessagingStatusInput,
+  type MessagingStatusSettings,
+  type MessagingWorkspaceInput,
+  type NotificationRules,
   type OnePasswordConnectorStatus,
   type OnePasswordHostConnectInput,
+  type PasswordManagerConnectInput,
+  type PasswordManagerId,
+  type PasswordManagerStatus,
   type PromptCacheTtl,
   type PromptCacheTtlSetting,
+  type PromptSuggestionsSetting,
+  type ProviderAccountCodeLoginStart,
+  type ProviderAccountCodeLoginStatus,
   type ProviderCodeLoginStart,
+  type ProviderEnvironment,
+  type ProviderEnvironmentProvider,
+  type ProviderEnvironmentUpdate,
   type ProviderHostSignInStatus,
+  type ProviderModelVisibility,
+  type ProviderModelVisibilityChange,
   type ProviderRuntimeSnapshot,
   type ProviderUsageResetOutcome,
   type ProviderUsageResets,
   type PublishAgentTemplateInput,
   type RemoveMcpServerInput,
+  type RemoveNotificationExceptionInput,
   type RemoveProviderAccountInput,
+  type RemoveUnreadableCustomProviderInput,
+  type RemoveWhatsAppSenderInput,
   type RenameProviderAccountInput,
+  type ResetAgentSessionSettingInput,
   type ResetProviderUsageInput,
+  type RetentionPolicy,
+  type RetentionPreview,
   type RoutineResultConnectionOption,
   type RoutineResultDestination,
   type RoutineResultRoutineInput,
+  type SaveBrowserProxyInput,
   type SaveCustomAgentInput,
   type SaveCustomProviderInput,
   type SaveMcpServerInput,
   type SaveMcpSignInAppInput,
+  type SaveSkillSuggestionInput,
+  type SaveSkillSuggestionResult,
+  type ServerAuditLog,
+  type SetAgentChatColorInput,
+  type SetAgentColorInput,
+  type SetAgentHiddenInput,
+  type SetAgentNotificationLevelInput,
   type SetAgentProviderAccountInput,
+  type SetAgentSessionSettingInput,
+  type SetBrowserProfileProxyInput,
   type SetEnabledSkillInput,
+  type SetLiveVoiceAccountInput,
+  type SetMcpAccessInput,
   type SetMcpServerEnabledInput,
+  type SetMessagingEnabledInput,
+  type SetNotificationDefaultsInput,
+  type SetNotificationExceptionInput,
+  type SetOwnServerNotificationLevelInput,
+  type SetProviderAccountPoolInput,
   type SetProviderApiKeyInput,
   type SetRoutineResultDestinationInput,
+  type SetVoiceAudioInput,
+  type SetWhatsAppFailureNoticesInput,
+  type SetWhatsAppGroupEveryMessageInput,
+  type SetWhatsAppOwnNumberInput,
+  type SetWhatsAppSenderReadOnlyInput,
+  type SetWhatsAppStatusReactionsInput,
+  type SetWhatsAppWorkingMessageInput,
   type SharedTable,
+  type SidebarPin,
+  type SidebarPinsSnapshot,
   type SignInRelayStatus,
   type SignOutMcpServerInput,
+  type StartWhatsAppLinkInput,
+  type SubmitProviderAccountCodeLoginInput,
   type SubmitProviderCodeLoginInput,
   type TestMcpServerInput,
   type UninstallSkillInput,
+  type UnreadableCustomProvider,
   type UpdateAgentAdminSettingsInput,
   type UpdateAgentBrowserProfileInput,
+  type UpdateAgentMemorySourceInput,
   type UpdateBrowserProfileInput,
+  type UpdateCustomProviderInput,
   type UpdateHostIdentityInput,
   type UpdateRestartMode,
   type VaultHostImportResult,
   type VaultSaveInput,
   type VaultState,
+  type VaultTwoStepCodes,
+  type VoiceAudioSetting,
+  type WhatsAppAgentOverview,
+  type WhatsAppAgentWorkspaceInput,
+  type WhatsAppEveryMessageList,
+  type WhatsAppFailureNoticesList,
+  type WhatsAppGroupList,
+  type WhatsAppLinkState,
+  type WhatsAppOverview,
+  type WhatsAppReadOnlyList,
+  type WhatsAppSenderInput,
+  type WhatsAppStatusReactionsList,
+  type WhatsAppWorkingMessageList,
 } from "@openbot/contracts/ipc";
 import {
   decodeRecord,
@@ -214,11 +341,14 @@ import {
   requiredString,
 } from "@openbot/contracts/ipc-decoding";
 import {
+  type AgentWebhookSecret,
+  decodeAgentWebhookSecret,
   decodeEventActivity,
   decodeEventRoutineRuns,
   decodeEventRoutines,
   decodeEventStatus,
   decodeSaveEventRoutineResult,
+  decodeWebhookDomainSettings,
   decodeWebhookSecret,
   decodeWebhookTestResult,
   type EventActivity,
@@ -231,52 +361,215 @@ import {
   type ListEventRoutinesInput,
   type SaveEventRoutineInput,
   type SaveEventRoutineResult,
+  type SetWebhookSecretInput,
+  type WebhookDomainSettings,
   type WebhookSecret,
   type WebhookTestResult,
 } from "@openbot/contracts/ipc-events";
+import type { McpSignInReturnClient } from "@openbot/contracts/mcp-sign-in-return";
+import {
+  decodeMcpManagementState,
+  type McpManagementInput,
+  type McpManagementState,
+} from "@openbot/contracts/openbot-mcp";
 import { TEAM_API_ROUTES } from "@openbot/contracts/team-api-routes";
+import { AGENT_ACCESS_ROUTES } from "@openbot/contracts/team-protocol/agent-access-v1";
 import { AGENT_ADMIN_ROUTES } from "@openbot/contracts/team-protocol/agent-admin-v1";
+import { AGENT_COLORS_ROUTES } from "@openbot/contracts/team-protocol/agent-colors-v1";
+import { AGENT_FOLDERS_ROUTES } from "@openbot/contracts/team-protocol/agent-folders-v1";
+import { AGENT_HIDDEN_ROUTES } from "@openbot/contracts/team-protocol/agent-hidden-v1";
 import { AGENT_INSTALL_ROUTES } from "@openbot/contracts/team-protocol/agent-install-v1";
+import { MEET_MODEL_ROUTE } from "@openbot/contracts/team-protocol/agent-meet-model-v1";
+import { AGENT_MEMORY_LIMIT_ROUTES } from "@openbot/contracts/team-protocol/agent-memory-limit-v1";
+import { AGENT_MEMORY_SOURCE_ROUTES } from "@openbot/contracts/team-protocol/agent-memory-source-v1";
+import { AGENT_NOTIFICATION_LEVELS_ROUTES } from "@openbot/contracts/team-protocol/agent-notification-levels-v1";
 import { AGENT_PUBLISH_IMAGE_BYTES, AGENT_PUBLISH_ROUTES } from "@openbot/contracts/team-protocol/agent-publish-v1";
+import { AGENT_SESSION_SETTINGS_ROUTES } from "@openbot/contracts/team-protocol/agent-session-settings-v1";
 import { AGENT_UPDATE_ROUTES } from "@openbot/contracts/team-protocol/agent-update-v1";
+import { AGENT_VOICES_ROUTES, decodeAgentVoicesSnapshot } from "@openbot/contracts/team-protocol/agent-voices-v1";
+import {
+  BACKGROUND_COMPACTION_ROUTES,
+  decodeBackgroundCompactionResponse,
+} from "@openbot/contracts/team-protocol/background-compaction-v1";
+import {
+  BACKGROUND_PROCESSES_ROUTES,
+  decodeBackgroundProcessesResponse,
+} from "@openbot/contracts/team-protocol/background-processes-v1";
 import { BITWARDEN_CONNECTOR_ROUTES } from "@openbot/contracts/team-protocol/bitwarden-connector-v1";
 import { BROWSER_PROFILES_ROUTES } from "@openbot/contracts/team-protocol/browser-profiles-v1";
-import { CONNECTORS_ROUTES } from "@openbot/contracts/team-protocol/connectors-v1";
+import { BROWSER_PROXIES_ROUTES } from "@openbot/contracts/team-protocol/browser-proxies-v1";
+import { BROWSING_MEMORY_ROUTES } from "@openbot/contracts/team-protocol/browsing-memory-v1";
+import {
+  CACHE_EXPIRY_COMPACTION_ROUTES,
+  decodeCacheExpiryCompactionResponse,
+} from "@openbot/contracts/team-protocol/cache-expiry-compaction-v1";
+import { CHANNEL_FOLDERS_ROUTES } from "@openbot/contracts/team-protocol/channel-folders-v1";
+import { CHAT_COLORS_ROUTES } from "@openbot/contracts/team-protocol/chat-colors-v1";
+import {
+  CLAUDE_COMPACT_WINDOW_ROUTES,
+  decodeClaudeCompactWindowResponse,
+} from "@openbot/contracts/team-protocol/claude-compact-window-v1";
+import { CONNECTORS_ROUTES, GITHUB_ACCOUNTS_ROUTES } from "@openbot/contracts/team-protocol/connectors-v1";
+import { CONTEXT_COMPACTION_SIZES_ROUTES } from "@openbot/contracts/team-protocol/context-compaction-sizes-v1";
+import { CUSTOM_AGENTS_ROUTES } from "@openbot/contracts/team-protocol/custom-agents-v1";
+import { CUSTOM_PROVIDER_EDIT_ROUTES } from "@openbot/contracts/team-protocol/custom-provider-edit-v1";
+import { CUSTOM_PROVIDER_HARNESS_CHOICE_ROUTES } from "@openbot/contracts/team-protocol/custom-provider-harness-choice-v1";
+import type { CUSTOM_PROVIDER_HARNESS_ROUTES } from "@openbot/contracts/team-protocol/custom-provider-harness-v1";
+import {
+  CUSTOM_PROVIDER_MODEL_SETTINGS_ROUTES,
+  customProviderModelSettingsBody,
+  decodeCustomProviderModelSettingsResult,
+  decodeCustomProviderModelSettingsSummaries,
+} from "@openbot/contracts/team-protocol/custom-provider-model-settings-v1";
+import { CUSTOM_PROVIDER_UNREADABLE_ROUTES } from "@openbot/contracts/team-protocol/custom-provider-unreadable-v1";
+import { DISCORD_ACCESS_ROUTES } from "@openbot/contracts/team-protocol/discord-access-v1";
 import { EVENTS_ROUTES } from "@openbot/contracts/team-protocol/events-v1";
+import { GITHUB_SKILLS_ROUTES } from "@openbot/contracts/team-protocol/github-skills-v1";
+import {
+  decodeGoogleAppsUsageResponse,
+  GOOGLE_APPS_USAGE_ROUTES,
+} from "@openbot/contracts/team-protocol/google-apps-usage-v1";
 import { HOST_ADMIN_ROUTES } from "@openbot/contracts/team-protocol/host-admin-v1";
+import { HOST_AGENT_LIMIT_ROUTES } from "@openbot/contracts/team-protocol/host-agent-limit-v1";
+import { HOST_APPEARANCE_ROUTES, type ServerAppearance } from "@openbot/contracts/team-protocol/host-appearance-v1";
+import { HOST_KEY_ROTATION_ROUTES } from "@openbot/contracts/team-protocol/host-key-rotation-v1";
+import { HOST_MEMBER_UPDATE_ROUTES } from "@openbot/contracts/team-protocol/host-member-update-v1";
+import { HOST_PERSONALITY_ROUTES } from "@openbot/contracts/team-protocol/host-personality-v1";
+import { HOST_RELEASE_ROUTES } from "@openbot/contracts/team-protocol/host-release-v1";
+import { HOST_RESTART_ROUTES } from "@openbot/contracts/team-protocol/host-restart-v1";
+import { HOST_SHARED_INSTRUCTIONS_ROUTES } from "@openbot/contracts/team-protocol/host-shared-instructions-v1";
+import { HOST_SIGNAL_HOME_ROUTES } from "@openbot/contracts/team-protocol/host-signal-home-v1";
+import { HOST_TIMEZONE_ROUTES } from "@openbot/contracts/team-protocol/host-timezone-v1";
+import { HOST_TURN_LIMITS_ROUTES } from "@openbot/contracts/team-protocol/host-turn-limits-v1";
+import { HOST_UPDATE_EARLY_ACCESS_ROUTES } from "@openbot/contracts/team-protocol/host-update-early-access-v1";
 import { HOST_UPDATE_ROUTES } from "@openbot/contracts/team-protocol/host-update-v1";
+import { HOST_VOICE_MODEL_ROUTES } from "@openbot/contracts/team-protocol/host-voice-model-v1";
 import { HOSTED_SITES_ROUTES } from "@openbot/contracts/team-protocol/hosted-sites-v1";
+import {
+  decodeLiveVoiceAccount,
+  LIVE_VOICE_ACCOUNT_ROUTES,
+} from "@openbot/contracts/team-protocol/live-voice-account-v1";
+import { LOCAL_SERVERS_ROUTES } from "@openbot/contracts/team-protocol/local-servers-v1";
+import { MCP_ACCESS_ROUTES } from "@openbot/contracts/team-protocol/mcp-access-v1";
 import { MCP_SIGN_IN_APP_ROUTES } from "@openbot/contracts/team-protocol/mcp-sign-in-app-v1";
 import { MCP_SIGN_IN_ROUTES } from "@openbot/contracts/team-protocol/mcp-sign-in-v1";
 import { MCP_ROUTES } from "@openbot/contracts/team-protocol/mcp-v1";
+import {
+  decodeMediaApprovalCreditsResponse,
+  MEDIA_APPROVAL_CREDITS_ROUTES,
+} from "@openbot/contracts/team-protocol/media-approval-credits-v1";
+import { MEMORY_REVIEW_ROUTES } from "@openbot/contracts/team-protocol/memory-review-v1";
+import { MESSAGING_STATUS_ROUTE } from "@openbot/contracts/team-protocol/messaging-status-v1";
+import { MODEL_VISIBILITY_ROUTES } from "@openbot/contracts/team-protocol/model-visibility-v1";
+import { NOTIFICATION_RULES_ROUTES } from "@openbot/contracts/team-protocol/notification-rules-v1";
 import { ONEPASSWORD_CONNECTOR_ROUTES } from "@openbot/contracts/team-protocol/onepassword-connector-v1";
+import { OPENBOT_MCP_ROUTE } from "@openbot/contracts/team-protocol/openbot-mcp-v1";
+import { PASSWORD_MANAGERS_ROUTES } from "@openbot/contracts/team-protocol/password-managers-v1";
+import { PROMPT_CACHE_TTL_ROUTES } from "@openbot/contracts/team-protocol/prompt-cache-ttl-v1";
+import {
+  decodePromptSuggestionsResponse,
+  PROMPT_SUGGESTION_ROUTES,
+} from "@openbot/contracts/team-protocol/prompt-suggestion-v1";
+import { PROVIDER_ACCOUNT_CODE_ROUTES } from "@openbot/contracts/team-protocol/provider-account-code-v1";
+import { PROVIDER_ACCOUNT_KEYS_ROUTES } from "@openbot/contracts/team-protocol/provider-account-keys-v1";
+import { PROVIDER_ACCOUNT_MODELS_ROUTES } from "@openbot/contracts/team-protocol/provider-account-models-v1";
+import {
+  decodeProviderAccountPoolStrategies,
+  PROVIDER_ACCOUNT_POOL_STRATEGY_ROUTES,
+  type ProviderAccountPoolStrategyRow,
+} from "@openbot/contracts/team-protocol/provider-account-pool-strategy-v1";
+import { PROVIDER_ACCOUNT_POOL_ROUTES } from "@openbot/contracts/team-protocol/provider-account-pool-v1";
 import type {
   ProviderAccountRelay,
   ProviderAccountRelayProvider,
 } from "@openbot/contracts/team-protocol/provider-account-relays";
+import {
+  type HostProviderAccountParts,
+  mergeHostProviderAccountParts,
+  type ProviderAccountsPart,
+  type ProviderAccountsReload,
+} from "@openbot/contracts/team-protocol/provider-accounts-events-v1";
 import { PROVIDER_ACCOUNTS_ROUTES } from "@openbot/contracts/team-protocol/provider-accounts-v1";
+import { PROVIDER_DEFAULT_ROUTES } from "@openbot/contracts/team-protocol/provider-default-v1";
+import {
+  decodeProviderEnvironmentResponse,
+  PROVIDER_ENVIRONMENT_ROUTES,
+} from "@openbot/contracts/team-protocol/provider-environment-v1";
 import { PROVIDER_HOST_SIGN_IN_ROUTES } from "@openbot/contracts/team-protocol/provider-host-sign-in-v1";
+import type {
+  ProviderSignInRelay,
+  ProviderSignInRelayProvider,
+} from "@openbot/contracts/team-protocol/provider-sign-in-relays";
 import { PROVIDER_SIGN_OUT_ROUTES } from "@openbot/contracts/team-protocol/provider-sign-out-v1";
 import { PROVIDER_USAGE_RESET_ROUTES } from "@openbot/contracts/team-protocol/provider-usage-reset-v1";
+import { decodeProviderUseResponse, PROVIDER_USE_ROUTES } from "@openbot/contracts/team-protocol/provider-use-v1";
 import { PROVIDERS_ADMIN_ROUTES } from "@openbot/contracts/team-protocol/providers-v1";
 import type { PROVIDERS_RUNTIMES_V2_ROUTES } from "@openbot/contracts/team-protocol/providers-v2";
 import { PROVIDERS_SIGN_IN_V3_ROUTES } from "@openbot/contracts/team-protocol/providers-v3";
 import type { PROVIDERS_V4_ROUTES } from "@openbot/contracts/team-protocol/providers-v4";
+import type { PROVIDERS_V5_ROUTES } from "@openbot/contracts/team-protocol/providers-v5";
+import { PROVIDERS_V8_ROUTES } from "@openbot/contracts/team-protocol/providers-v8";
+import { REMOTE_CHAT_CONTENT_ROUTES } from "@openbot/contracts/team-protocol/remote-chat-content-v1";
+import { RETENTION_ROUTES } from "@openbot/contracts/team-protocol/retention-v1";
+import { decodeRoutineEndTimes, ROUTINE_END_TIMES_ROUTES } from "@openbot/contracts/team-protocol/routine-end-times-v1";
 import { ROUTINE_RECOVERY_ROUTES } from "@openbot/contracts/team-protocol/routine-recovery-v1";
 import { ROUTINE_RESULTS_ROUTES } from "@openbot/contracts/team-protocol/routine-results-v1";
+import {
+  decodeRoutineRunPlace,
+  decodeRoutineRunPlaces,
+  ROUTINE_RUN_PLACE_ROUTES,
+} from "@openbot/contracts/team-protocol/routine-run-place-v1";
 import { SERVER_AUDIT_ROUTES } from "@openbot/contracts/team-protocol/server-audit-v1";
 import { SHARED_TABLES_ROUTES } from "@openbot/contracts/team-protocol/shared-tables-v1";
-import { type SIGN_IN_RELAY_PROVIDERS, SIGN_IN_RELAY_ROUTES } from "@openbot/contracts/team-protocol/sign-in-relay-v1";
+import { SIDEBAR_PINS_ROUTES } from "@openbot/contracts/team-protocol/sidebar-pins-v1";
+import { SIGN_IN_RELAY_RETURN_ROUTES } from "@openbot/contracts/team-protocol/sign-in-relay-return-v1";
+import { SIGN_IN_RELAY_ROUTES } from "@openbot/contracts/team-protocol/sign-in-relay-v1";
+import { SKILL_LEARNING_ROUTES } from "@openbot/contracts/team-protocol/skill-learning-v1";
+import { SKILL_LIBRARY_ROUTES } from "@openbot/contracts/team-protocol/skill-library-v1";
 import { SKILLS_ADMIN_ROUTES } from "@openbot/contracts/team-protocol/skills-admin-v1";
+import { STORAGE_CHANNEL_ROUTES } from "@openbot/contracts/team-protocol/storage-channel-v1";
 import { STORAGE_ROUTES } from "@openbot/contracts/team-protocol/storage-v1";
+import {
+  decodeT3CodeFindResponse,
+  T3_CODE_ROUTES,
+  type T3CodeRuntime,
+} from "@openbot/contracts/team-protocol/t3-code-v1";
 import type { TeamProtocolV2Json } from "@openbot/contracts/team-protocol/v2";
 import { VAULT_IMPORT_ROUTES } from "@openbot/contracts/team-protocol/vault-import-v1";
 import { VAULT_ROUTES } from "@openbot/contracts/team-protocol/vault-v1";
 import { VAULT_V2_ROUTES } from "@openbot/contracts/team-protocol/vault-v2";
+import { VAULT_V3_ROUTES } from "@openbot/contracts/team-protocol/vault-v3";
+import { VAULT_V4_ROUTES } from "@openbot/contracts/team-protocol/vault-v4";
+import { VAULT_V5_ROUTES } from "@openbot/contracts/team-protocol/vault-v5";
+import { VOICE_MESSAGE_AUDIO_ROUTES } from "@openbot/contracts/team-protocol/voice-message-audio-v1";
+import { WEBHOOK_AGENT_SECRET_ROUTES } from "@openbot/contracts/team-protocol/webhook-agent-secret-v1";
+import { WEBHOOK_DOMAIN_ROUTES } from "@openbot/contracts/team-protocol/webhook-domain-v1";
+import { WEBHOOK_SENDER_SECRET_ROUTES } from "@openbot/contracts/team-protocol/webhook-sender-secret-v1";
 import { WEBHOOK_TESTS_ROUTES } from "@openbot/contracts/team-protocol/webhook-tests-v1";
-import { Effect, Schema } from "effect";
+import { WHATSAPP_AGENT_CONNECTOR_ROUTES } from "@openbot/contracts/team-protocol/whatsapp-agent-connector-v1";
+import { WHATSAPP_CONNECTOR_ROUTES } from "@openbot/contracts/team-protocol/whatsapp-connector-v1";
+import { WHATSAPP_EVERY_MESSAGE_ROUTES } from "@openbot/contracts/team-protocol/whatsapp-every-message-v1";
+import { WHATSAPP_FAILURE_NOTICES_ROUTES } from "@openbot/contracts/team-protocol/whatsapp-failure-notices-v1";
+import { WHATSAPP_READ_ONLY_ROUTES } from "@openbot/contracts/team-protocol/whatsapp-read-only-v1";
+import { WHATSAPP_STATUS_REACTIONS_ROUTES } from "@openbot/contracts/team-protocol/whatsapp-status-reactions-v1";
+import { WHATSAPP_WORKING_MESSAGE_ROUTES } from "@openbot/contracts/team-protocol/whatsapp-working-message-v1";
+import { sourceText } from "@openbot/i18n/source";
+import { Effect, Result, Schema } from "effect";
 import { bytesToBase64 } from "./base64";
-import type { TeamApiRequest } from "./team-api-requests";
+import {
+  isOnceSchedule,
+  listOnceEventRoutines,
+  type RoutinesOncePost,
+  routinesOnceUnsupported,
+  saveOnceEventRoutine,
+} from "./routines-once";
+import {
+  listRoutinePauseReasons,
+  type TeamApiRequest,
+  withRoutineEndTimes,
+  withRoutinePauseReasons,
+  withRoutineRunPlaces,
+} from "./team-api-requests";
 
 export class TeamAdminRequestError extends Schema.TaggedError<TeamAdminRequestError>()("TeamAdminRequestError", {
   cause: Schema.Defect(),
@@ -288,7 +581,6 @@ const adminCall = <A>(operation: () => Promise<A>) =>
     catch: (cause) => new TeamAdminRequestError({ cause }),
   });
 
-// The route codec has already checked the empty reply.
 function ignoreResponse(): void {}
 
 const decodeSharedTables = guardedListDecoder(isSharedTable, "remote shared tables");
@@ -348,7 +640,13 @@ export function listAgentSkills(
   return adminCall(() => request("POST", SKILLS_ADMIN_ROUTES.list, decodeInstalledSkills, { agentId }));
 }
 
-/** Only ids cross the wire: the host downloads the skill with its own account. */
+export function readGithubSkills(
+  request: TeamApiRequest,
+  link: string,
+): Effect.Effect<GithubSkillSource, TeamAdminRequestError> {
+  return adminCall(() => request("POST", GITHUB_SKILLS_ROUTES.read, decodeGithubSkillSource, { link }));
+}
+
 export function installAgentSkill(
   request: TeamApiRequest,
   input: InstallSkillInput,
@@ -356,11 +654,6 @@ export function installAgentSkill(
   return adminCall(() => request("POST", SKILLS_ADMIN_ROUTES.install, decodeInstalledSkill, { ...input }));
 }
 
-/**
- * Adds a new agent from a marketplace listing, or updates one added from it. Only ids cross the wire:
- * the host downloads the listing with its own account. agent-install-v1 only adds, so an update goes
- * to agent-update-v1 rather than as an add that would make a copy.
- */
 export function installMarketplaceAgent(
   request: TeamApiRequest,
   input: InstallMarketplaceAgentInput,
@@ -375,7 +668,6 @@ export function installMarketplaceAgent(
   );
 }
 
-/** A shared agent template on the host. The host reads the template again and refuses a newer version. */
 export function installAgentTemplate(
   request: TeamApiRequest,
   input: InstallAgentTemplateInput,
@@ -390,7 +682,6 @@ export function installAgentTemplate(
   );
 }
 
-/** What the host would publish for one of its agents, and its link when it is published. */
 export function previewAgentTemplate(
   request: TeamApiRequest,
   agentId: string,
@@ -398,7 +689,6 @@ export function previewAgentTemplate(
   return adminCall(() => request("POST", AGENT_PUBLISH_ROUTES.preview, decodeHostAgentTemplatePreview, { agentId }));
 }
 
-/** The host publishes with its own account. A card too large for the wire is left out, as one that cannot be drawn. */
 export function publishAgentTemplate(
   request: TeamApiRequest,
   { agentId, card }: PublishAgentTemplateInput,
@@ -416,6 +706,17 @@ export function unpublishAgentTemplate(
   agentId: string,
 ): Effect.Effect<void, TeamAdminRequestError> {
   return adminCall(() => request("POST", AGENT_PUBLISH_ROUTES.unpublish, ignoreResponse, { agentId }));
+}
+
+export function listLibrarySkills(request: TeamApiRequest): Effect.Effect<LibrarySkill[], TeamAdminRequestError> {
+  return adminCall(() => request("POST", SKILL_LIBRARY_ROUTES.list, decodeLibrarySkillList, {}));
+}
+
+export function deleteLibrarySkills(
+  request: TeamApiRequest,
+  input: DeleteLibrarySkillsInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", SKILL_LIBRARY_ROUTES.delete, ignoreResponse, { ...input }));
 }
 
 export function uninstallAgentSkill(
@@ -444,30 +745,100 @@ export function getEventStatus(request: TeamApiRequest): Effect.Effect<EventStat
   return adminCall(() => request("POST", EVENTS_ROUTES.status, decodeEventStatus, {}));
 }
 
-/** With `recovery`, for a host with `routine-recovery-v1`, the routines carry `missedPolicy`. */
 export function listEventRoutines(
   request: TeamApiRequest,
   input: ListEventRoutinesInput,
   recovery = false,
+  runPlaces = false,
+  once = false,
+  pauseReasons = false,
+  endTimes = false,
 ): Effect.Effect<EventRoutine[], TeamAdminRequestError> {
-  const path = recovery ? ROUTINE_RECOVERY_ROUTES.listRoutines : EVENTS_ROUTES.listRoutines;
-  return adminCall(() => request("POST", path, decodeEventRoutines, eventBody(input)));
+  const routines = listReleasedEventRoutines(request, input, recovery, runPlaces, pauseReasons, endTimes);
+  if (!once) return routines;
+  const onceRoutines = adminCall(() => listOnceEventRoutines(onceSend(request), input.owner));
+  return Effect.all([routines, onceRoutines], { concurrency: "unbounded" }).pipe(
+    Effect.map(([released, extra]) => [...released, ...extra]),
+  );
 }
 
-/**
- * The result has the new signing secret only when the routine became a webhook routine. With
- * `recovery`, for a host with `routine-recovery-v1`, the host saves `missedPolicy`.
- */
+function listReleasedEventRoutines(
+  request: TeamApiRequest,
+  input: ListEventRoutinesInput,
+  recovery: boolean,
+  runPlaces: boolean,
+  pauseReasons: boolean,
+  endTimes: boolean,
+): Effect.Effect<EventRoutine[], TeamAdminRequestError> {
+  const path = recovery ? ROUTINE_RECOVERY_ROUTES.listRoutines : EVENTS_ROUTES.listRoutines;
+  const routines = adminCall(() => request("POST", path, decodeEventRoutines, eventBody(input)));
+  const { owner } = input;
+  if (owner.kind !== "agent" || (!runPlaces && !pauseReasons && !endTimes)) return routines;
+  const places = runPlaces
+    ? adminCall(() => request("POST", ROUTINE_RUN_PLACE_ROUTES.list, decodeRoutineRunPlaces, { agentId: owner.id }))
+    : Effect.succeed([]);
+  const reasons = pauseReasons ? adminCall(() => listRoutinePauseReasons(request, owner.id)) : Effect.succeed([]);
+  const ends = endTimes
+    ? adminCall(() =>
+        request("POST", ROUTINE_END_TIMES_ROUTES.list, decodeRoutineEndTimes, { agentId: owner.id }),
+      ).pipe(Effect.orElseSucceed(() => []))
+    : Effect.succeed([]);
+  return Effect.all([routines, places, reasons, ends], { concurrency: "unbounded" }).pipe(
+    Effect.map(([list, entries, paused, ended]) =>
+      withRoutineEndTimes(withRoutinePauseReasons(withRoutineRunPlaces(list, entries), paused), ended),
+    ),
+  );
+}
+
+function onceSend(request: TeamApiRequest): RoutinesOncePost {
+  return (path, decode, body) => request("POST", path, decode, body);
+}
+
 export function saveEventRoutine(
   request: TeamApiRequest,
   input: SaveEventRoutineInput,
   recovery = false,
+  runPlaces = false,
+  once = false,
 ): Effect.Effect<SaveEventRoutineResult, TeamAdminRequestError> {
-  const path = recovery ? ROUTINE_RECOVERY_ROUTES.saveRoutine : EVENTS_ROUTES.saveRoutine;
-  return adminCall(() => request("POST", path, decodeSaveEventRoutineResult, eventBody(input)));
+  const released = saveReleasedEventRoutine(request, input, recovery, runPlaces);
+  const schedule = input.trigger.kind === "schedule" ? input.trigger.schedule : undefined;
+  if (!once) {
+    if (isOnceSchedule(schedule)) return Effect.fail(new TeamAdminRequestError({ cause: routinesOnceUnsupported() }));
+    return released;
+  }
+  return adminCall(() => saveOnceEventRoutine(onceSend(request), input)).pipe(
+    Effect.flatMap((saved) => (saved === null ? released : Effect.succeed(saved))),
+  );
 }
 
-/** A routine's newest runs with its missed occurrences. Only a host with `routine-recovery-v1` answers it. */
+function saveReleasedEventRoutine(
+  request: TeamApiRequest,
+  input: SaveEventRoutineInput,
+  recovery: boolean,
+  runPlaces: boolean,
+): Effect.Effect<SaveEventRoutineResult, TeamAdminRequestError> {
+  const path = recovery ? ROUTINE_RECOVERY_ROUTES.saveRoutine : EVENTS_ROUTES.saveRoutine;
+  const saved = adminCall(() => request("POST", path, decodeSaveEventRoutineResult, eventBody(input)));
+  const { owner, runIn } = input;
+  if (!runPlaces || owner.kind !== "agent" || runIn === undefined) return saved;
+  return Effect.gen(function* () {
+    const result = yield* saved;
+    const placed = adminCall(() =>
+      request("POST", ROUTINE_RUN_PLACE_ROUTES.set, decodeRoutineRunPlace, {
+        agentId: owner.id,
+        routineId: result.routine.id,
+        runIn,
+      }),
+    );
+    const place =
+      input.id === undefined
+        ? yield* placed.pipe(Effect.orElseSucceed(() => ({ runIn: "chat" as const })))
+        : yield* placed;
+    return { ...result, routine: { ...result.routine, runIn: place.runIn } };
+  });
+}
+
 export function listEventRoutineRuns(
   request: TeamApiRequest,
   input: ListEventRoutineRunsInput,
@@ -496,7 +867,33 @@ export function rotateEventRoutineSecret(
   return adminCall(() => request("POST", EVENTS_ROUTES.rotateSecret, decodeWebhookSecret, eventBody(input)));
 }
 
-/** Asks the host to send one signed test event to the routine. Only a host with `webhook-tests-v1` answers it. */
+export function setEventRoutineSecret(
+  request: TeamApiRequest,
+  input: SetWebhookSecretInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WEBHOOK_SENDER_SECRET_ROUTES.set, ignoreResponse, eventBody(input)));
+}
+
+export function giveEventRoutineSecretToAgent(
+  request: TeamApiRequest,
+  input: EventRoutineRef,
+): Effect.Effect<AgentWebhookSecret, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WEBHOOK_AGENT_SECRET_ROUTES.give, decodeAgentWebhookSecret, eventBody(input)));
+}
+
+export function getWebhookDomain(request: TeamApiRequest): Effect.Effect<WebhookDomainSettings, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WEBHOOK_DOMAIN_ROUTES.settings, decodeWebhookDomainSettings, {}));
+}
+
+export function setWebhookDomain(
+  request: TeamApiRequest,
+  input: WebhookDomainSettings,
+): Effect.Effect<WebhookDomainSettings, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", WEBHOOK_DOMAIN_ROUTES.update, decodeWebhookDomainSettings, { domain: input.domain }),
+  );
+}
+
 export function sendEventRoutineTestEvent(
   request: TeamApiRequest,
   input: EventRoutineRef,
@@ -511,7 +908,6 @@ export function listEventActivity(
   return adminCall(() => request("POST", EVENTS_ROUTES.listActivity, decodeEventActivity, eventBody(input)));
 }
 
-/** An absent field stays unchanged; a `null` logo removes it. */
 export function updateHostIdentity(
   request: TeamApiRequest,
   input: UpdateHostIdentityInput,
@@ -521,6 +917,17 @@ export function updateHostIdentity(
   if (input.logo !== undefined)
     body.logo = input.logo ? { mimeType: input.logo.mimeType, data: bytesToBase64(input.logo.bytes) } : null;
   return adminCall(() => request("POST", HOST_ADMIN_ROUTES.identity, ignoreResponse, body));
+}
+
+export function setHostAppearance(
+  request: TeamApiRequest,
+  appearance: ServerAppearance | null,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", HOST_APPEARANCE_ROUTES.appearance, ignoreResponse, {
+      appearance: appearance ? { shape: appearance.shape, color: appearance.color } : null,
+    }),
+  );
 }
 
 export function getHostUpdateStatus(
@@ -537,7 +944,6 @@ export function getHostUpdateStatus(
   );
 }
 
-/** The host starts the check and answers at once; read the status again for the outcome. */
 export function checkHostForUpdate(
   request: TeamApiRequest,
   memberAccess = false,
@@ -552,7 +958,6 @@ export function checkHostForUpdate(
   );
 }
 
-/** A second start replaces the restart mode of the first, which is how an admin skips the wait. */
 export function startHostUpdate(
   request: TeamApiRequest,
   restart: UpdateRestartMode,
@@ -579,11 +984,25 @@ export function setHostUpdateSettings(
   return adminCall(() => request("POST", HOST_UPDATE_ROUTES.settings, decodeHostUpdateStatus, settings));
 }
 
+export function getHostUpdateEarlyAccess(
+  request: TeamApiRequest,
+): Effect.Effect<HostUpdateEarlyAccess, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_UPDATE_EARLY_ACCESS_ROUTES.read, decodeHostUpdateEarlyAccess, {}));
+}
+
+export function setHostUpdateEarlyAccess(
+  request: TeamApiRequest,
+  earlyAccess: boolean,
+): Effect.Effect<HostUpdateEarlyAccess, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", HOST_UPDATE_EARLY_ACCESS_ROUTES.set, decodeHostUpdateEarlyAccess, { earlyAccess }),
+  );
+}
+
 export function getHostTimezone(request: TeamApiRequest): Effect.Effect<HostTimezoneSettings, TeamAdminRequestError> {
   return adminCall(() => request("POST", HOST_TIMEZONE_ROUTES.settings, decodeHostTimezoneSettings, {}));
 }
 
-/** `null` returns the server to the system zone of its computer. */
 export function setHostTimezone(
   request: TeamApiRequest,
   timezone: string | null,
@@ -591,11 +1010,96 @@ export function setHostTimezone(
   return adminCall(() => request("POST", HOST_TIMEZONE_ROUTES.update, decodeHostTimezoneSettings, { timezone }));
 }
 
-/**
- * Asks the host to change its key (`host-key-rotation-v1`). Only the owner can. Resolves with the new
- * public key after the account service accepted the signed handover. The caller still trusts the key
- * only through the handover that the server list carries.
- */
+export function getHostTurnLimits(request: TeamApiRequest): Effect.Effect<HostTurnLimits, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_TURN_LIMITS_ROUTES.settings, decodeHostTurnLimits, {}));
+}
+
+export function setHostTurnLimits(
+  request: TeamApiRequest,
+  { turnLimit, agentTaskLimit }: HostTurnLimitsInput,
+): Effect.Effect<HostTurnLimits, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", HOST_TURN_LIMITS_ROUTES.update, decodeHostTurnLimits, { turnLimit, agentTaskLimit }),
+  );
+}
+
+export function getHostAgentLimit(request: TeamApiRequest): Effect.Effect<HostAgentLimit, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_AGENT_LIMIT_ROUTES.settings, decodeHostAgentLimit, {}));
+}
+
+export function setHostAgentLimit(
+  request: TeamApiRequest,
+  { limit }: HostAgentLimitInput,
+): Effect.Effect<HostAgentLimit, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_AGENT_LIMIT_ROUTES.update, decodeHostAgentLimit, { limit }));
+}
+
+export function meetModelSettings(request: TeamApiRequest, input: MeetModelRequest) {
+  return adminCall(() => request("POST", MEET_MODEL_ROUTE, decodeMeetModelSettings, { ...input }));
+}
+
+export function getHostVoiceModel(request: TeamApiRequest): Effect.Effect<HostVoiceModel, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_VOICE_MODEL_ROUTES.settings, decodeHostVoiceModel, {}));
+}
+
+export function getHostSignalHome(
+  request: TeamApiRequest,
+): Effect.Effect<HostSignalHomeSettings, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_SIGNAL_HOME_ROUTES.settings, decodeHostSignalHomeSettings, {}));
+}
+
+export function setHostSignalHome(
+  request: TeamApiRequest,
+  home: string | null,
+): Effect.Effect<HostSignalHomeSettings, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_SIGNAL_HOME_ROUTES.update, decodeHostSignalHomeSettings, { home }));
+}
+
+export function changeHostVoiceModel(
+  request: TeamApiRequest,
+  { action, modelId }: HostVoiceModelChange,
+): Effect.Effect<HostVoiceModel, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_VOICE_MODEL_ROUTES.change, decodeHostVoiceModel, { action, modelId }));
+}
+
+export function requestHostRestart(request: TeamApiRequest): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_RESTART_ROUTES.restart, ignoreResponse, {}));
+}
+
+export function getHostPersonality(request: TeamApiRequest): Effect.Effect<HostPersonality, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_PERSONALITY_ROUTES.settings, decodeHostPersonality, {}));
+}
+
+export function setHostPersonality(
+  request: TeamApiRequest,
+  personality: HostPersonality,
+): Effect.Effect<HostPersonality, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", HOST_PERSONALITY_ROUTES.update, decodeHostPersonality, {
+      responseStyle: personality.responseStyle,
+    }),
+  );
+}
+
+export function getHostSharedInstructions(
+  request: TeamApiRequest,
+): Effect.Effect<HostSharedInstructions, TeamAdminRequestError> {
+  return adminCall(() => request("POST", HOST_SHARED_INSTRUCTIONS_ROUTES.settings, decodeHostSharedInstructions, {}));
+}
+
+export function setHostSharedInstructions(
+  request: TeamApiRequest,
+  instructions: HostSharedInstructions,
+): Effect.Effect<HostSharedInstructions, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", HOST_SHARED_INSTRUCTIONS_ROUTES.update, decodeHostSharedInstructions, {
+      enabled: instructions.enabled,
+      aboutUser: instructions.aboutUser,
+      rules: instructions.rules,
+    }),
+  );
+}
+
 export function rotateHostKey(request: TeamApiRequest): Effect.Effect<{ publicKey: string }, TeamAdminRequestError> {
   return adminCall(() =>
     request(
@@ -607,14 +1111,61 @@ export function rotateHostKey(request: TeamApiRequest): Effect.Effect<{ publicKe
   );
 }
 
-/** The host's enabled messaging connections with their places. Only a host with `routine-results-v1` answers it. */
+export interface HostLocalServer {
+  serverId: string;
+  name: string;
+  published: boolean;
+}
+
+export interface HostLocalServerList {
+  servers: HostLocalServer[];
+  limit: number;
+}
+
+function decodeHostLocalServer(value: unknown): HostLocalServer {
+  const record = decodeRecord(value, "local server");
+  return {
+    serverId: requiredString(record, "serverId"),
+    name: requiredString(record, "name"),
+    published: requiredBoolean(record, "published"),
+  };
+}
+
+function decodeHostLocalServerList(value: unknown): HostLocalServerList {
+  const record = decodeRecord(value, "local servers");
+  const { servers, limit } = record;
+  if (!Array.isArray(servers)) throw new Error("Invalid local server list.");
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0)
+    throw new Error("Invalid local server limit.");
+  return { servers: servers.map(decodeHostLocalServer), limit };
+}
+
+export function listHostLocalServers(
+  request: TeamApiRequest,
+): Effect.Effect<HostLocalServerList, TeamAdminRequestError> {
+  return adminCall(() => request("POST", LOCAL_SERVERS_ROUTES.list, decodeHostLocalServerList, {}));
+}
+
+export function createHostLocalServer(
+  request: TeamApiRequest,
+  name: string,
+): Effect.Effect<HostLocalServer, TeamAdminRequestError> {
+  return adminCall(() => request("POST", LOCAL_SERVERS_ROUTES.create, decodeHostLocalServer, { name }));
+}
+
+export function deleteHostLocalServer(
+  request: TeamApiRequest,
+  serverId: string,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", LOCAL_SERVERS_ROUTES.delete, () => undefined, { serverId }));
+}
+
 export function listRoutineResultOptions(
   request: TeamApiRequest,
 ): Effect.Effect<RoutineResultConnectionOption[], TeamAdminRequestError> {
   return adminCall(() => request("POST", ROUTINE_RESULTS_ROUTES.options, decodeRoutineResultConnectionOptions, {}));
 }
 
-/** The place where an agent routine sends its answers, or null when it sends none. */
 export function getRoutineResultDestination(
   request: TeamApiRequest,
   input: RoutineResultRoutineInput,
@@ -624,7 +1175,6 @@ export function getRoutineResultDestination(
   );
 }
 
-/** Null `destination` stops sending. */
 export function setRoutineResultDestination(
   request: TeamApiRequest,
   input: SetRoutineResultDestinationInput,
@@ -640,7 +1190,6 @@ export function getHostAgentMemoryLimit(
   return adminCall(() => request("POST", AGENT_MEMORY_LIMIT_ROUTES.settings, decodeHostAgentMemoryLimit, {}));
 }
 
-/** The host refuses a value that its snapshot does not list in `choices`. */
 export function setHostAgentMemoryLimit(
   request: TeamApiRequest,
   limit: number,
@@ -648,11 +1197,28 @@ export function setHostAgentMemoryLimit(
   return adminCall(() => request("POST", AGENT_MEMORY_LIMIT_ROUTES.update, decodeHostAgentMemoryLimit, { limit }));
 }
 
+export function getHostRetention(request: TeamApiRequest): Effect.Effect<RetentionPolicy, TeamAdminRequestError> {
+  return adminCall(() => request("POST", RETENTION_ROUTES.settings, decodeRetentionPolicy, {}));
+}
+
+export function setHostRetention(
+  request: TeamApiRequest,
+  policy: RetentionPolicy,
+): Effect.Effect<RetentionPolicy, TeamAdminRequestError> {
+  return adminCall(() => request("POST", RETENTION_ROUTES.update, decodeRetentionPolicy, { ...policy }));
+}
+
+export function previewHostRetention(
+  request: TeamApiRequest,
+  policy: RetentionPolicy,
+): Effect.Effect<RetentionPreview, TeamAdminRequestError> {
+  return adminCall(() => request("POST", RETENTION_ROUTES.preview, decodeRetentionPreview, { ...policy }));
+}
+
 export function getHostMemoryReview(request: TeamApiRequest): Effect.Effect<HostMemoryReview, TeamAdminRequestError> {
   return adminCall(() => request("POST", MEMORY_REVIEW_ROUTES.settings, decodeHostMemoryReview, {}));
 }
 
-/** `0` turns the review off. The host refuses a value that its snapshot does not list in `choices`. */
 export function setHostMemoryReview(
   request: TeamApiRequest,
   interval: number,
@@ -660,17 +1226,63 @@ export function setHostMemoryReview(
   return adminCall(() => request("POST", MEMORY_REVIEW_ROUTES.update, decodeHostMemoryReview, { interval }));
 }
 
-/** The roles of the host (`agent-access-v1`). A member reads only `mine`. */
+export function getHostSkillLearning(request: TeamApiRequest): Effect.Effect<HostSkillLearning, TeamAdminRequestError> {
+  return adminCall(() => request("POST", SKILL_LEARNING_ROUTES.settings, decodeHostSkillLearning, {}));
+}
+
+export function setHostSkillLearning(
+  request: TeamApiRequest,
+  mode: string,
+): Effect.Effect<HostSkillLearning, TeamAdminRequestError> {
+  return adminCall(() => request("POST", SKILL_LEARNING_ROUTES.update, decodeHostSkillLearning, { mode }));
+}
+
+export function saveSkillSuggestion(
+  request: TeamApiRequest,
+  input: SaveSkillSuggestionInput,
+): Effect.Effect<SaveSkillSuggestionResult, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", SKILL_LEARNING_ROUTES.save, decodeSaveSkillSuggestionResult, {
+      agentId: input.agentId,
+      messageId: input.messageId,
+    }),
+  );
+}
+
+export function getHostBrowsingMemory(
+  request: TeamApiRequest,
+): Effect.Effect<HostBrowsingMemory, TeamAdminRequestError> {
+  return adminCall(() => request("POST", BROWSING_MEMORY_ROUTES.settings, decodeHostBrowsingMemory, {}));
+}
+
+export function setHostBrowsingMemory(
+  request: TeamApiRequest,
+  enabled: boolean,
+): Effect.Effect<HostBrowsingMemory, TeamAdminRequestError> {
+  return adminCall(() => request("POST", BROWSING_MEMORY_ROUTES.update, decodeHostBrowsingMemory, { enabled }));
+}
+
+export function getHostRemoteChatContent(
+  request: TeamApiRequest,
+): Effect.Effect<HostRemoteChatContent, TeamAdminRequestError> {
+  return adminCall(() => request("POST", REMOTE_CHAT_CONTENT_ROUTES.settings, decodeHostRemoteChatContent, {}));
+}
+
+export function setHostRemoteChatContent(
+  request: TeamApiRequest,
+  enabled: boolean,
+): Effect.Effect<HostRemoteChatContent, TeamAdminRequestError> {
+  return adminCall(() => request("POST", REMOTE_CHAT_CONTENT_ROUTES.update, decodeHostRemoteChatContent, { enabled }));
+}
+
 export function getHostAgentAccess(request: TeamApiRequest): Effect.Effect<AgentAccessSnapshot, TeamAdminRequestError> {
   return adminCall(() => request("POST", AGENT_ACCESS_ROUTES.read, decodeAgentAccessSnapshot, {}));
 }
 
-/** The changes to the access of the host, newest first (`server-audit-v1`). Owners and admins only. */
 export function getHostAuditLog(request: TeamApiRequest): Effect.Effect<ServerAuditLog, TeamAdminRequestError> {
   return adminCall(() => request("POST", SERVER_AUDIT_ROUTES.read, decodeServerAuditLog, {}));
 }
 
-/** Replaces the roles. The host answers 409 when another admin saved after `change.revision`. */
 export function setHostAgentAccess(
   request: TeamApiRequest,
   change: AgentAccessChange,
@@ -701,7 +1313,191 @@ export function setHostPromptCacheTtl(
   return adminCall(() => request("POST", PROMPT_CACHE_TTL_ROUTES.update, decodePromptCacheTtlSetting, { ttl }));
 }
 
-/** `provider-default-v1`: the provider that a new agent of the host starts on. A newer host can name a provider this build does not know. */
+export function getHostCacheExpiryCompaction(
+  request: TeamApiRequest,
+): Effect.Effect<CacheExpiryCompactionSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", CACHE_EXPIRY_COMPACTION_ROUTES.settings, decodeCacheExpiryCompactionResponse, {}),
+  );
+}
+
+export function setHostCacheExpiryCompaction(
+  request: TeamApiRequest,
+  enabled: boolean,
+): Effect.Effect<CacheExpiryCompactionSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", CACHE_EXPIRY_COMPACTION_ROUTES.update, decodeCacheExpiryCompactionResponse, { enabled }),
+  );
+}
+
+export function getHostBackgroundCompaction(
+  request: TeamApiRequest,
+): Effect.Effect<BackgroundCompactionSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", BACKGROUND_COMPACTION_ROUTES.settings, decodeBackgroundCompactionResponse, {}),
+  );
+}
+
+export function setHostBackgroundCompaction(
+  request: TeamApiRequest,
+  enabled: boolean,
+): Effect.Effect<BackgroundCompactionSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", BACKGROUND_COMPACTION_ROUTES.update, decodeBackgroundCompactionResponse, { enabled }),
+  );
+}
+
+export function getHostPromptSuggestions(
+  request: TeamApiRequest,
+): Effect.Effect<PromptSuggestionsSetting, TeamAdminRequestError> {
+  return adminCall(() => request("POST", PROMPT_SUGGESTION_ROUTES.settings, decodePromptSuggestionsResponse, {}));
+}
+
+export function setHostPromptSuggestions(
+  request: TeamApiRequest,
+  enabled: boolean,
+): Effect.Effect<PromptSuggestionsSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", PROMPT_SUGGESTION_ROUTES.update, decodePromptSuggestionsResponse, { enabled }),
+  );
+}
+
+export function getHostVoiceAudio(request: TeamApiRequest): Effect.Effect<VoiceAudioSetting, TeamAdminRequestError> {
+  return adminCall(() => request("POST", VOICE_MESSAGE_AUDIO_ROUTES.settings, decodeVoiceAudioSetting, {}));
+}
+
+export function setHostVoiceAudio(
+  request: TeamApiRequest,
+  change: SetVoiceAudioInput,
+): Effect.Effect<VoiceAudioSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", VOICE_MESSAGE_AUDIO_ROUTES.update, decodeVoiceAudioSetting, {
+      provider: change.provider,
+      enabled: change.enabled,
+    }),
+  );
+}
+
+export function getHostMediaApprovalCredits(
+  request: TeamApiRequest,
+): Effect.Effect<MediaApprovalCreditsSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", MEDIA_APPROVAL_CREDITS_ROUTES.settings, decodeMediaApprovalCreditsResponse, {}),
+  );
+}
+
+export function setHostMediaApprovalCredits(
+  request: TeamApiRequest,
+  update: MediaApprovalCreditsUpdate,
+): Effect.Effect<MediaApprovalCreditsSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", MEDIA_APPROVAL_CREDITS_ROUTES.update, decodeMediaApprovalCreditsResponse, update),
+  );
+}
+
+export function getHostGoogleAppsUsage(request: TeamApiRequest): Effect.Effect<GoogleAppsUsage, TeamAdminRequestError> {
+  return adminCall(() => request("POST", GOOGLE_APPS_USAGE_ROUTES.usage, decodeGoogleAppsUsageResponse, {}));
+}
+
+export function setHostGoogleAppsLimit(
+  request: TeamApiRequest,
+  update: GoogleAppsLimitUpdate,
+): Effect.Effect<GoogleAppsUsage, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", GOOGLE_APPS_USAGE_ROUTES.limit, decodeGoogleAppsUsageResponse, {
+      limitCredits: update.limitCredits,
+    }),
+  );
+}
+
+export function getHostClaudeCompactWindow(
+  request: TeamApiRequest,
+): Effect.Effect<ClaudeCompactWindowSetting, TeamAdminRequestError> {
+  return adminCall(() => request("POST", CLAUDE_COMPACT_WINDOW_ROUTES.settings, decodeClaudeCompactWindowResponse, {}));
+}
+
+export function setHostClaudeCompactWindow(
+  request: TeamApiRequest,
+  tokens: number | null,
+): Effect.Effect<ClaudeCompactWindowSetting, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", CLAUDE_COMPACT_WINDOW_ROUTES.update, decodeClaudeCompactWindowResponse, { tokens }),
+  );
+}
+
+function claudeOnlySizes(setting: ClaudeCompactWindowSetting): ContextCompactionSizes {
+  return { sizes: [{ provider: "claude", tokens: setting.tokens }] };
+}
+
+export function getHostContextCompactionSizes(
+  request: TeamApiRequest,
+  perProvider: boolean,
+): Effect.Effect<ContextCompactionSizes, TeamAdminRequestError> {
+  if (!perProvider) return getHostClaudeCompactWindow(request).pipe(Effect.map(claudeOnlySizes));
+  return adminCall(() => request("POST", CONTEXT_COMPACTION_SIZES_ROUTES.settings, decodeContextCompactionSizes, {}));
+}
+
+export function setHostContextCompactionSize(
+  request: TeamApiRequest,
+  update: ContextCompactionSizeUpdate,
+  perProvider: boolean,
+): Effect.Effect<ContextCompactionSizes, TeamAdminRequestError> {
+  if (perProvider)
+    return adminCall(() =>
+      request("POST", CONTEXT_COMPACTION_SIZES_ROUTES.update, decodeContextCompactionSizes, {
+        provider: update.provider,
+        tokens: update.tokens,
+      }),
+    );
+  if (update.provider !== "claude")
+    return Effect.fail(
+      new TeamAdminRequestError({ cause: new Error(sourceText("error.team.contextCompactionSizesUnsupported")) }),
+    );
+  return setHostClaudeCompactWindow(request, update.tokens).pipe(Effect.map(claudeOnlySizes));
+}
+
+export function getHostProviderEnvironment(
+  request: TeamApiRequest,
+  provider: ProviderEnvironmentProvider,
+): Effect.Effect<ProviderEnvironment, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", PROVIDER_ENVIRONMENT_ROUTES.settings, decodeProviderEnvironmentResponse, { provider }),
+  );
+}
+
+export function setHostProviderEnvironment(
+  request: TeamApiRequest,
+  update: ProviderEnvironmentUpdate,
+): Effect.Effect<ProviderEnvironment, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", PROVIDER_ENVIRONMENT_ROUTES.update, decodeProviderEnvironmentResponse, {
+      provider: update.provider,
+      variables: update.variables.map(({ name, value, sensitive }) => ({ name, value, sensitive })),
+    }),
+  );
+}
+
+export function getHostModelVisibility(
+  request: TeamApiRequest,
+  provider: AgentProviderRef,
+): Effect.Effect<ProviderModelVisibility, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", MODEL_VISIBILITY_ROUTES.settings, decodeProviderModelVisibility, { provider }),
+  );
+}
+
+export function setHostModelVisibility(
+  request: TeamApiRequest,
+  change: ProviderModelVisibilityChange,
+): Effect.Effect<ProviderModelVisibility, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", MODEL_VISIBILITY_ROUTES.update, decodeProviderModelVisibility, {
+      provider: change.provider,
+      shown: change.shown,
+    }),
+  );
+}
+
 export interface HostProviderDefault {
   provider: AgentProviderRef | null;
   model: AgentModelId | null;
@@ -721,7 +1517,6 @@ export function getHostProviderDefault(
   return adminCall(() => request("POST", PROVIDER_DEFAULT_ROUTES.settings, decodeHostProviderDefault, {}));
 }
 
-/** A null model is the provider's own default model. */
 export function setHostProviderDefault(
   request: TeamApiRequest,
   provider: AgentProviderId,
@@ -732,7 +1527,10 @@ export function setHostProviderDefault(
   );
 }
 
-/** The one MCP read route, and the only one the host answers to a GET. */
+export function findT3Code(request: TeamApiRequest): Effect.Effect<T3CodeRuntime | null, TeamAdminRequestError> {
+  return adminCall(() => request("POST", T3_CODE_ROUTES.find, decodeT3CodeFindResponse, {}));
+}
+
 export function listMcpServers(request: TeamApiRequest): Effect.Effect<McpServerConfig[], TeamAdminRequestError> {
   return adminCall(() => request("GET", MCP_ROUTES.list, decodeMcpServerConfigs));
 }
@@ -758,14 +1556,36 @@ export function setMcpServerEnabled(
   return adminCall(() => request("POST", MCP_ROUTES.toggle, decodeMcpServerConfigs, { ...input }));
 }
 
-/** The host makes the connection with its own stored credentials, and opens no browser. */
+export function manageOpenBotMcp(
+  request: TeamApiRequest,
+  input: McpManagementInput,
+): Effect.Effect<McpManagementState, TeamAdminRequestError> {
+  return adminCall(() => request("POST", OPENBOT_MCP_ROUTE, decodeMcpManagementState, input));
+}
+
+export function getHostMcpAccess(request: TeamApiRequest): Effect.Effect<McpAccessSnapshot, TeamAdminRequestError> {
+  return adminCall(() => request("POST", MCP_ACCESS_ROUTES.read, decodeMcpAccessSnapshot, {}));
+}
+
+export function setHostMcpAccess(
+  request: TeamApiRequest,
+  input: SetMcpAccessInput,
+): Effect.Effect<McpAccessSnapshot, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", MCP_ACCESS_ROUTES.set, decodeMcpAccessSnapshot, {
+      revision: input.revision,
+      mcpServerId: input.mcpServerId,
+      access: { agents: input.access.agents, everyone: input.access.everyone, roles: { ...input.access.roles } },
+    }),
+  );
+}
+
 export function testMcpServer(
   request: TeamApiRequest,
   input: TestMcpServerInput,
 ): Effect.Effect<McpTestResult, TeamAdminRequestError> {
   return adminCall(() => request("POST", MCP_ROUTES.test, decodeMcpTestResult, { config: mcpConfig(input.config) }));
 }
-/** The host opens the sign-in page in its own browser and answers at once; `mcpSignInStatus` follows it. */
 export function startMcpSignIn(
   request: TeamApiRequest,
   input: TestMcpServerInput,
@@ -789,10 +1609,6 @@ export function cancelMcpSignIn(
   return adminCall(() => request("POST", MCP_SIGN_IN_ROUTES.cancel, ignoreResponse, { url: input.url }));
 }
 
-/**
- * A relayed sign-in (`sign-in-relay-v1`): the host starts it and opens no page. The client opens the
- * page in the user's own browser and sends the query of the callback back with `completeSignInRelay`.
- */
 export function startMcpSignInRelay(
   request: TeamApiRequest,
   input: TestMcpServerInput,
@@ -802,15 +1618,27 @@ export function startMcpSignInRelay(
   );
 }
 
-/** A relayed sign-in of a provider's CLI on the host (`sign-in-relay-v1`). */
-export function startProviderSignInRelay(
+export function startMcpSignInRelayWithReturn(
   request: TeamApiRequest,
-  provider: (typeof SIGN_IN_RELAY_PROVIDERS)[number],
+  input: TestMcpServerInput,
+  client: McpSignInReturnClient,
 ): Effect.Effect<{ flowId: string }, TeamAdminRequestError> {
-  return adminCall(() => request("POST", SIGN_IN_RELAY_ROUTES.providerStart, decodeSignInRelayFlow, { provider }));
+  return adminCall(() =>
+    request("POST", SIGN_IN_RELAY_RETURN_ROUTES.mcpStart, decodeSignInRelayFlow, {
+      config: mcpConfig(input.config),
+      client,
+    }),
+  );
 }
 
-/** A relayed sign-in of an account after the first, on the route of the host's account relay. */
+export function startProviderSignInRelay(
+  request: TeamApiRequest,
+  relay: ProviderSignInRelay,
+  provider: ProviderSignInRelayProvider,
+): Effect.Effect<{ flowId: string }, TeamAdminRequestError> {
+  return adminCall(() => request("POST", relay.start, decodeSignInRelayFlow, { provider }));
+}
+
 export function startProviderAccountSignInRelay(
   request: TeamApiRequest,
   relay: ProviderAccountRelay,
@@ -819,7 +1647,6 @@ export function startProviderAccountSignInRelay(
   return adminCall(() => request("POST", relay.start, decodeSignInRelayFlow, { ...input }));
 }
 
-/** A relayed sign-in of a link that an agent of the host printed (`sign-in-relay-v1`). */
 export function startLinkSignInRelay(
   request: TeamApiRequest,
   input: { agentId: string; url: string },
@@ -834,7 +1661,6 @@ export function signInRelayStatus(
   return adminCall(() => request("POST", SIGN_IN_RELAY_ROUTES.status, decodeSignInRelayStatus, { flowId }));
 }
 
-/** `query` holds a grant. It goes only to the host, on the encrypted Team channel. */
 export function completeSignInRelay(
   request: TeamApiRequest,
   flowId: string,
@@ -869,7 +1695,6 @@ export function mcpSignInApp(
   );
 }
 
-/** The client secret goes to the host once; the answer says only whether one is saved. */
 export function saveMcpSignInApp(
   request: TeamApiRequest,
   input: SaveMcpSignInAppInput,
@@ -897,7 +1722,15 @@ export const getStorageUsage = Effect.fn("TeamAdmin.getStorageUsage")(function* 
   request: TeamApiRequest,
   input: GetStorageUsageInput,
 ) {
-  const result = yield* adminCall(() => request("POST", STORAGE_ROUTES.usage, decodeStorageUsage, { ...input }));
+  const { channelId, force } = input;
+  const result = yield* adminCall(() =>
+    input.scope === "channel"
+      ? request("POST", STORAGE_CHANNEL_ROUTES.files, decodeChannelStorageUsage, {
+          channelId: channelId ?? "",
+          ...(force === undefined ? {} : { force }),
+        })
+      : request("POST", STORAGE_ROUTES.usage, decodeStorageUsage, { ...input }),
+  );
   return yield* Effect.try({
     try: () => assertStorageUsageScope(result, input),
     catch: (cause) => new TeamAdminRequestError({ cause }),
@@ -918,13 +1751,25 @@ export function clearStorage(
   return adminCall(() => request("POST", STORAGE_ROUTES.clear, ignoreResponse, { ...input }));
 }
 
+export function listHostBackgroundProcesses(
+  request: TeamApiRequest,
+): Effect.Effect<BackgroundProcess[] | null, TeamAdminRequestError> {
+  return adminCall(() => request("POST", BACKGROUND_PROCESSES_ROUTES.list, decodeBackgroundProcessesResponse, {}));
+}
+
+export function stopHostBackgroundProcess(
+  request: TeamApiRequest,
+  id: string,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", BACKGROUND_PROCESSES_ROUTES.stop, ignoreResponse, { id }));
+}
+
 function decodeHostedSiteList(value: unknown): HostedSiteList {
   const list = parseHostedSiteList(value);
   if (!list) throw new Error("The host returned an invalid site list.");
   return list;
 }
 
-/** Any member can read the sites of the server. */
 export function listHostedSites(request: TeamApiRequest): Effect.Effect<HostedSiteList, TeamAdminRequestError> {
   return adminCall(() => request("POST", HOSTED_SITES_ROUTES.list, decodeHostedSiteList, {}));
 }
@@ -933,18 +1778,12 @@ export function deleteHostedSite(request: TeamApiRequest, siteId: string): Effec
   return adminCall(() => request("POST", HOSTED_SITES_ROUTES.remove, ignoreResponse, { siteId }));
 }
 
-/**
- * The sign-in routes of a host: `providers-v4` signs in Codex, Claude, Grok, Cursor and Cline,
- * `providers-v3` Codex, Claude and Grok, and `providers-v1` Codex only. The caller picks by the
- * host's capabilities.
- */
 export type ProviderCodeLoginRoutes =
   | typeof PROVIDERS_V8_ROUTES
   | typeof PROVIDERS_V4_ROUTES
   | typeof PROVIDERS_SIGN_IN_V3_ROUTES
   | typeof PROVIDERS_ADMIN_ROUTES;
 
-/** The verification URL is https, or the reply is refused. */
 export function startProviderCodeLogin(
   request: TeamApiRequest,
   provider: AgentProviderId,
@@ -961,10 +1800,6 @@ const providerChange = Effect.fn("TeamAdmin.providerChange")(function* (
   return yield* adminCall(() => request("GET", TEAM_API_ROUTES.agents.status, decodeAgentStatus));
 });
 
-/**
- * `providers-v3`, `providers-v4` or `providers-v8`. The code is a credential: it goes in the body, and
- * no reply carries it.
- */
 export function submitProviderCodeLogin(
   request: TeamApiRequest,
   input: SubmitProviderCodeLoginInput,
@@ -983,7 +1818,6 @@ export function cancelProviderCodeLogin(
 ): Effect.Effect<AgentStatus, TeamAdminRequestError> {
   return providerChange(request, routes.codeLoginCancel, { provider });
 }
-/** `provider-host-sign-in-v1`: the host opens the sign-in page in its own browser. */
 export function startProviderHostSignIn(
   request: TeamApiRequest,
   provider: AgentProviderId,
@@ -1007,22 +1841,305 @@ export function cancelProviderHostSignIn(
   return providerChange(request, PROVIDER_HOST_SIGN_IN_ROUTES.cancel, { provider });
 }
 
-/**
- * `provider-accounts-v1`: the accounts of the host's providers, and the agents on an account after
- * the first. The host's status, agent list and usage do not carry them.
- */
 export function listProviderAccounts(
   request: TeamApiRequest,
 ): Effect.Effect<HostProviderAccounts, TeamAdminRequestError> {
   return adminCall(() => request("POST", PROVIDER_ACCOUNTS_ROUTES.list, decodeHostProviderAccounts, {}));
 }
 
-/** The readings of the accounts after the first. */
+export interface ProviderAccountPartLoaders<E> {
+  accounts: Effect.Effect<HostProviderAccounts, E>;
+  models: Effect.Effect<HostProviderAccountModels | null, E>;
+  pools: Effect.Effect<NonNullable<HostProviderAccounts["pools"]> | null, E>;
+  poolStrategies: Effect.Effect<ProviderAccountPoolStrategyRow[] | null, E>;
+  liveVoice: Effect.Effect<{ accountId: string | null } | null, E>;
+}
+
+export interface ProviderAccountPartsEntry {
+  parts: HostProviderAccountParts;
+  loadedAt: Readonly<Record<ProviderAccountsPart, number>>;
+  missing: readonly ProviderAccountsPart[];
+}
+
+export interface ProviderAccountPartsStore {
+  current(): ProviderAccountPartsEntry | null;
+  save(entry: ProviderAccountPartsEntry): void;
+}
+
+type ProviderAccountPartResults<E> = {
+  [P in ProviderAccountsPart]: Result.Result<HostProviderAccountParts[P], E> | null;
+};
+
+const PROVIDER_ACCOUNT_PARTS_NEVER_LOADED: Readonly<Record<ProviderAccountsPart, number>> = {
+  accounts: 0,
+  models: 0,
+  pools: 0,
+  poolStrategies: 0,
+  liveVoice: 0,
+};
+
+let providerAccountLoadTicket = 0;
+
+function firstProviderAccountEntry(accounts: HostProviderAccounts): ProviderAccountPartsEntry {
+  return {
+    parts: { accounts, models: null, pools: null, poolStrategies: null, liveVoice: null },
+    loadedAt: PROVIDER_ACCOUNT_PARTS_NEVER_LOADED,
+    missing: [],
+  };
+}
+
+function mergeProviderAccountResults<E>(
+  results: ProviderAccountPartResults<E>,
+  base: ProviderAccountPartsEntry,
+  ticket: number,
+  full: boolean,
+): { entry: ProviderAccountPartsEntry; failures: E[] } {
+  const parts: HostProviderAccountParts = { ...base.parts };
+  const loadedAt = { ...base.loadedAt };
+  const missing = new Set(base.missing);
+  const failures: E[] = [];
+  const apply = <A>(
+    name: ProviderAccountsPart,
+    result: Result.Result<A, E> | null,
+    set: (value: A) => void,
+    clear: (() => void) | null,
+  ) => {
+    if (result === null) return;
+    if (Result.isFailure(result) && !(full && clear)) {
+      if (!missing.has(name)) failures.push(result.failure);
+      return;
+    }
+    if (loadedAt[name] > ticket) return;
+    loadedAt[name] = ticket;
+    if (Result.isSuccess(result)) {
+      set(result.success);
+      missing.delete(name);
+    } else {
+      clear?.();
+      missing.add(name);
+    }
+  };
+  apply(
+    "accounts",
+    results.accounts,
+    (value) => {
+      parts.accounts = value;
+    },
+    null,
+  );
+  apply(
+    "models",
+    results.models,
+    (value) => {
+      parts.models = value;
+    },
+    () => {
+      parts.models = null;
+    },
+  );
+  apply(
+    "pools",
+    results.pools,
+    (value) => {
+      parts.pools = value;
+    },
+    () => {
+      parts.pools = null;
+    },
+  );
+  apply(
+    "poolStrategies",
+    results.poolStrategies,
+    (value) => {
+      parts.poolStrategies = value;
+    },
+    () => {
+      parts.poolStrategies = null;
+    },
+  );
+  apply(
+    "liveVoice",
+    results.liveVoice,
+    (value) => {
+      parts.liveVoice = value;
+    },
+    () => {
+      parts.liveVoice = null;
+    },
+  );
+  return { entry: { parts, loadedAt, missing: [...missing] }, failures };
+}
+
+export function loadProviderAccountParts<E>(
+  loaders: ProviderAccountPartLoaders<E>,
+  reload: ProviderAccountsReload,
+  store: ProviderAccountPartsStore,
+): Effect.Effect<HostProviderAccounts, E> {
+  return Effect.suspend(() => {
+    const ticket = ++providerAccountLoadTicket;
+    const previous = store.current();
+    const finish = (results: ProviderAccountPartResults<E>, base: ProviderAccountPartsEntry, full: boolean) => {
+      const { entry, failures } = mergeProviderAccountResults(results, base, ticket, full);
+      store.save(entry);
+      const [failure] = failures;
+      return failures.length > 0 && failure !== undefined
+        ? Effect.fail(failure)
+        : Effect.succeed(mergeHostProviderAccountParts(entry.parts));
+    };
+    if (previous === null || reload === "all")
+      return Effect.all(
+        {
+          accounts: loaders.accounts,
+          models: Effect.result(loaders.models),
+          pools: Effect.result(loaders.pools),
+          poolStrategies: Effect.result(loaders.poolStrategies),
+          liveVoice: Effect.result(loaders.liveVoice),
+        },
+        { concurrency: "unbounded" },
+      ).pipe(
+        Effect.flatMap(({ accounts, ...optional }) =>
+          finish(
+            { accounts: Result.succeed(accounts), ...optional },
+            store.current() ?? firstProviderAccountEntry(accounts),
+            true,
+          ),
+        ),
+      );
+    const load = new Set<ProviderAccountsPart>([...reload, ...previous.missing]);
+    const part = <A>(name: ProviderAccountsPart, effect: Effect.Effect<A, E>) =>
+      load.has(name) ? Effect.result(effect) : Effect.succeed(null);
+    return Effect.all(
+      {
+        accounts: part("accounts", loaders.accounts),
+        models: part("models", loaders.models),
+        pools: part("pools", loaders.pools),
+        poolStrategies: part("poolStrategies", loaders.poolStrategies),
+        liveVoice: part("liveVoice", loaders.liveVoice),
+      },
+      { concurrency: "unbounded" },
+    ).pipe(Effect.flatMap((results) => finish(results, store.current() ?? previous, false)));
+  });
+}
+
+export interface ProviderAccountsSupport {
+  models: boolean;
+  pools: boolean;
+  liveVoice: boolean;
+  poolStrategy: boolean;
+}
+
+export function providerAccountPartLoaders(
+  request: TeamApiRequest,
+  support: ProviderAccountsSupport,
+): ProviderAccountPartLoaders<TeamAdminRequestError> {
+  return {
+    accounts: listProviderAccounts(request),
+    models: support.models
+      ? adminCall(() => request("POST", PROVIDER_ACCOUNT_MODELS_ROUTES.list, decodeHostProviderAccountModels, {}))
+      : Effect.succeed(null),
+    pools: support.pools
+      ? adminCall(() => request("POST", PROVIDER_ACCOUNT_POOL_ROUTES.list, decodeHostProviderAccountPools, {}))
+      : Effect.succeed(null),
+    liveVoice: support.liveVoice
+      ? adminCall(() => request("POST", LIVE_VOICE_ACCOUNT_ROUTES.settings, decodeLiveVoiceAccount, {})).pipe(
+          Effect.map((accountId) => ({ accountId })),
+        )
+      : Effect.succeed(null),
+    poolStrategies:
+      support.pools && support.poolStrategy
+        ? adminCall(() =>
+            request("POST", PROVIDER_ACCOUNT_POOL_STRATEGY_ROUTES.list, decodeProviderAccountPoolStrategies, {}),
+          )
+        : Effect.succeed(null),
+  };
+}
+
+export function listProviderAccountsWithModels(
+  request: TeamApiRequest,
+  withModels: boolean,
+  withPools: boolean,
+  withLiveVoice = false,
+  withPoolStrategy = false,
+): Effect.Effect<HostProviderAccounts, TeamAdminRequestError> {
+  if (!withModels && !withPools && !withLiveVoice) return listProviderAccounts(request);
+  const loaders = providerAccountPartLoaders(request, {
+    models: withModels,
+    pools: withPools,
+    liveVoice: withLiveVoice,
+    poolStrategy: withPoolStrategy,
+  });
+  return loadProviderAccountParts(loaders, "all", { current: () => null, save: () => {} });
+}
+
+export function connectProviderAccountKey(
+  request: TeamApiRequest,
+  input: ConnectProviderAccountKeyInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", PROVIDER_ACCOUNT_KEYS_ROUTES.connect, ignoreResponse, { ...input }));
+}
+
+export function startProviderAccountCodeLogin(
+  request: TeamApiRequest,
+  input: ConnectProviderAccountInput,
+): Effect.Effect<ProviderAccountCodeLoginStart, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", PROVIDER_ACCOUNT_CODE_ROUTES.start, decodeProviderAccountCodeLoginStart, { ...input }),
+  );
+}
+
+export function submitProviderAccountCodeLogin(
+  request: TeamApiRequest,
+  input: SubmitProviderAccountCodeLoginInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", PROVIDER_ACCOUNT_CODE_ROUTES.submit, ignoreResponse, { ...input }));
+}
+
+export function providerAccountCodeLoginStatus(
+  request: TeamApiRequest,
+  input: RemoveProviderAccountInput,
+): Effect.Effect<ProviderAccountCodeLoginStatus, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", PROVIDER_ACCOUNT_CODE_ROUTES.status, decodeProviderAccountCodeLoginStatus, { ...input }),
+  );
+}
+
+export function cancelProviderAccountCodeLogin(
+  request: TeamApiRequest,
+  input: RemoveProviderAccountInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", PROVIDER_ACCOUNT_CODE_ROUTES.cancel, ignoreResponse, { ...input }));
+}
+
+export function setProviderAccountPool(
+  request: TeamApiRequest,
+  { strategy, ...input }: SetProviderAccountPoolInput,
+  withStrategy = false,
+): Effect.Effect<void, TeamAdminRequestError> {
+  const update = adminCall(() => request("POST", PROVIDER_ACCOUNT_POOL_ROUTES.update, ignoreResponse, { ...input }));
+  if (!strategy || !withStrategy || !input.enabled) return update;
+  return update.pipe(
+    Effect.andThen(
+      adminCall(() =>
+        request("POST", PROVIDER_ACCOUNT_POOL_STRATEGY_ROUTES.update, ignoreResponse, {
+          provider: input.provider,
+          strategy,
+        }),
+      ),
+    ),
+  );
+}
+
+export function setLiveVoiceAccount(
+  request: TeamApiRequest,
+  input: SetLiveVoiceAccountInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", LIVE_VOICE_ACCOUNT_ROUTES.update, ignoreResponse, { ...input }));
+}
+
 export function providerAccountUsage(request: TeamApiRequest): Effect.Effect<AccountUsage, TeamAdminRequestError> {
   return adminCall(() => request("POST", PROVIDER_ACCOUNTS_ROUTES.usage, decodeHostProviderAccountUsage, {}));
 }
 
-/** Opens the account's sign-in page in the host's browser, as `startProviderHostSignIn` does. */
 export function startProviderAccountSignIn(
   request: TeamApiRequest,
   input: ConnectProviderAccountInput,
@@ -1060,7 +2177,6 @@ export function removeProviderAccount(
   return adminCall(() => request("POST", PROVIDER_ACCOUNTS_ROUTES.remove, ignoreResponse, { ...input }));
 }
 
-/** `provider-usage-reset-v1`: the usage reset credits of each connected account of a provider on the host. */
 export function providerUsageResets(
   request: TeamApiRequest,
   provider: AgentProviderId,
@@ -1075,7 +2191,6 @@ export function providerUsageResets(
   );
 }
 
-/** Spends one usage reset credit of an account on the host. */
 export function resetProviderUsage(
   request: TeamApiRequest,
   input: ResetProviderUsageInput,
@@ -1090,7 +2205,6 @@ export function resetProviderUsage(
   );
 }
 
-/** `provider-sign-out-v1`: signs the host's own sign-in of a provider out. */
 export function signOutProvider(
   request: TeamApiRequest,
   provider: AgentProviderId,
@@ -1098,7 +2212,18 @@ export function signOutProvider(
   return adminCall(() => request("POST", PROVIDER_SIGN_OUT_ROUTES.signOut, ignoreResponse, { provider }));
 }
 
-/** Moves the agent to an account of its provider; null is the provider's own sign-in. */
+export function getProviderUse(request: TeamApiRequest): Effect.Effect<AgentProviderId[], TeamAdminRequestError> {
+  return adminCall(() => request("POST", PROVIDER_USE_ROUTES.list, decodeProviderUseResponse, {}));
+}
+
+export function setProviderUse(
+  request: TeamApiRequest,
+  provider: AgentProviderId,
+  on: boolean,
+): Effect.Effect<AgentProviderId[], TeamAdminRequestError> {
+  return adminCall(() => request("POST", PROVIDER_USE_ROUTES.set, decodeProviderUseResponse, { provider, on }));
+}
+
 export function setAgentProviderAccount(
   request: TeamApiRequest,
   input: SetAgentProviderAccountInput,
@@ -1106,7 +2231,6 @@ export function setAgentProviderAccount(
   return adminCall(() => request("POST", PROVIDER_ACCOUNTS_ROUTES.agent, ignoreResponse, { ...input }));
 }
 
-/** Ends a relayed provider sign-in on the host, and answers the host's status after it. */
 export function cancelProviderSignInRelay(
   request: TeamApiRequest,
   flowId: string,
@@ -1140,11 +2264,6 @@ export function clearProviderApiKey(
   return providerChange(request, routes.apiKeyClear, { provider });
 }
 
-/**
- * The runtime routes of a host: `providers-v8` lists every runtime as a row, `providers-v4` includes
- * Cursor and Cline, `providers-v2` Gemini, and `providers-v1` none of them. The caller picks by the
- * host's capabilities.
- */
 export type ProviderRuntimeRoutes =
   | typeof PROVIDERS_V8_ROUTES
   | typeof PROVIDERS_V5_ROUTES
@@ -1152,7 +2271,6 @@ export type ProviderRuntimeRoutes =
   | typeof PROVIDERS_RUNTIMES_V2_ROUTES
   | typeof PROVIDERS_ADMIN_ROUTES;
 
-/** `providers-v8` lists the runtimes as rows; the older route sets give the IPC record. */
 function runtimeDecoder(routes: ProviderRuntimeRoutes) {
   return routes === PROVIDERS_V8_ROUTES ? decodeProviderRuntimeSnapshotV8 : decodeProviderRuntimeSnapshot;
 }
@@ -1166,7 +2284,7 @@ export function getProviderRuntimes(
 
 export function downloadProviderRuntime(
   request: TeamApiRequest,
-  provider: ManagedProviderId,
+  provider: DownloadableProviderId,
   routes: ProviderRuntimeRoutes = PROVIDERS_ADMIN_ROUTES,
 ): Effect.Effect<ProviderRuntimeSnapshot, TeamAdminRequestError> {
   return adminCall(() => request("POST", routes.runtimesDownload, runtimeDecoder(routes), { provider }));
@@ -1174,7 +2292,7 @@ export function downloadProviderRuntime(
 
 export function cancelProviderRuntime(
   request: TeamApiRequest,
-  provider: ManagedProviderId,
+  provider: DownloadableProviderId,
   routes: ProviderRuntimeRoutes = PROVIDERS_ADMIN_ROUTES,
 ): Effect.Effect<ProviderRuntimeSnapshot, TeamAdminRequestError> {
   return adminCall(() => request("POST", routes.runtimesCancel, runtimeDecoder(routes), { provider }));
@@ -1187,17 +2305,18 @@ export function checkProviderRuntimeUpdates(
   return adminCall(() => request("POST", routes.runtimesCheck, runtimeDecoder(routes), {}));
 }
 
-/**
- * The custom endpoint routes of a host: `custom-provider-harness-v1` names the harness of each
- * endpoint, and `providers-v1` does not. The caller picks by the host's capabilities.
- */
-export type CustomProviderRoutes = typeof CUSTOM_PROVIDER_HARNESS_ROUTES | typeof PROVIDERS_ADMIN_ROUTES;
+export type CustomProviderRoutes =
+  | typeof CUSTOM_PROVIDER_MODEL_SETTINGS_ROUTES
+  | typeof CUSTOM_PROVIDER_HARNESS_CHOICE_ROUTES
+  | typeof CUSTOM_PROVIDER_EDIT_ROUTES
+  | typeof CUSTOM_PROVIDER_HARNESS_ROUTES
+  | typeof PROVIDERS_ADMIN_ROUTES;
 
 export function listCustomProviders(
   request: TeamApiRequest,
   routes: CustomProviderRoutes = PROVIDERS_ADMIN_ROUTES,
 ): Effect.Effect<CustomProviderSummary[], TeamAdminRequestError> {
-  return adminCall(() => request("POST", routes.customList, decodeCustomProviderSummaries, {}));
+  return adminCall(() => request("POST", routes.customList, customSummariesDecoder(routes), {}));
 }
 
 export function saveCustomProvider(
@@ -1205,12 +2324,65 @@ export function saveCustomProvider(
   input: SaveCustomProviderInput,
   routes: CustomProviderRoutes = PROVIDERS_ADMIN_ROUTES,
 ): Effect.Effect<CustomProviderResult, TeamAdminRequestError> {
+  const modelSettings = routes === CUSTOM_PROVIDER_MODEL_SETTINGS_ROUTES;
   return adminCall(() =>
-    request("POST", routes.customSave, decodeCustomProviderResult, {
+    request("POST", routes.customSave, customResultDecoder(routes), {
       ...input,
-      models: input.models.map(({ id, name }) => ({ id, name })),
+      models: input.models.map((model) =>
+        modelSettings ? customProviderModelSettingsBody(model) : { id: model.id, name: model.name },
+      ),
       headers: input.headers.map(({ name, value }) => ({ name, value })),
+      ...(modelSettings || routes === CUSTOM_PROVIDER_HARNESS_CHOICE_ROUTES
+        ? { harness: input.harness ?? DEFAULT_CUSTOM_PROVIDER_HARNESS }
+        : {}),
     }),
+  );
+}
+
+function customSummariesDecoder(routes: CustomProviderRoutes): (value: unknown) => CustomProviderSummary[] {
+  return routes === CUSTOM_PROVIDER_MODEL_SETTINGS_ROUTES
+    ? decodeCustomProviderModelSettingsSummaries
+    : decodeCustomProviderSummaries;
+}
+
+function customResultDecoder(routes: CustomProviderRoutes): (value: unknown) => CustomProviderResult {
+  return routes === CUSTOM_PROVIDER_MODEL_SETTINGS_ROUTES
+    ? decodeCustomProviderModelSettingsResult
+    : decodeCustomProviderResult;
+}
+
+export function updateCustomProvider(
+  request: TeamApiRequest,
+  input: UpdateCustomProviderInput,
+  routes:
+    | typeof CUSTOM_PROVIDER_MODEL_SETTINGS_ROUTES
+    | typeof CUSTOM_PROVIDER_HARNESS_CHOICE_ROUTES
+    | typeof CUSTOM_PROVIDER_EDIT_ROUTES,
+): Effect.Effect<CustomProviderResult, TeamAdminRequestError> {
+  if (routes === CUSTOM_PROVIDER_MODEL_SETTINGS_ROUTES)
+    return adminCall(() =>
+      request("POST", routes.customUpdate, decodeCustomProviderModelSettingsResult, {
+        id: input.id,
+        name: input.name,
+        baseUrl: input.baseUrl,
+        models: input.models.map(customProviderModelSettingsBody),
+        ...(input.apiKey !== undefined ? { apiKey: input.apiKey } : {}),
+        ...(input.headers !== undefined ? { headers: input.headers.map(({ name, value }) => ({ name, value })) } : {}),
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
+      }),
+    );
+  const body = {
+    id: input.id,
+    name: input.name,
+    baseUrl: input.baseUrl,
+    models: input.models.map(({ id, name }) => ({ id, name })),
+    ...(input.apiKey !== undefined ? { apiKey: input.apiKey } : {}),
+    ...(input.headers !== undefined ? { headers: input.headers.map(({ name, value }) => ({ name, value })) } : {}),
+  };
+  return adminCall(() =>
+    routes === CUSTOM_PROVIDER_HARNESS_CHOICE_ROUTES && input.harness !== undefined
+      ? request("POST", routes.customUpdate, decodeCustomProviderResult, { ...body, harness: input.harness })
+      : request("POST", CUSTOM_PROVIDER_EDIT_ROUTES.customUpdate, decodeCustomProviderResult, body),
   );
 }
 
@@ -1219,13 +2391,26 @@ export function deleteCustomProvider(
   input: DeleteCustomProviderInput,
   routes: CustomProviderRoutes = PROVIDERS_ADMIN_ROUTES,
 ): Effect.Effect<CustomProviderResult, TeamAdminRequestError> {
-  return adminCall(() => request("POST", routes.customDelete, decodeCustomProviderResult, { id: input.id }));
+  return adminCall(() => request("POST", routes.customDelete, customResultDecoder(routes), { id: input.id }));
 }
 
-/**
- * `custom-agents-v1`: the custom ACP agents of a host. An environment value goes only in a save body,
- * and `value: null` keeps the value that the host holds.
- */
+export function listUnreadableCustomProviders(
+  request: TeamApiRequest,
+): Effect.Effect<UnreadableCustomProvider[], TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", CUSTOM_PROVIDER_UNREADABLE_ROUTES.unreadableList, decodeUnreadableCustomProviders, {}),
+  );
+}
+
+export function removeUnreadableCustomProvider(
+  request: TeamApiRequest,
+  { key }: RemoveUnreadableCustomProviderInput,
+): Effect.Effect<UnreadableCustomProvider[], TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", CUSTOM_PROVIDER_UNREADABLE_ROUTES.unreadableRemove, decodeUnreadableCustomProviders, { key }),
+  );
+}
+
 export function listCustomAgents(request: TeamApiRequest): Effect.Effect<CustomAgentSummary[], TeamAdminRequestError> {
   return adminCall(() => request("POST", CUSTOM_AGENTS_ROUTES.list, decodeCustomAgentSummaries, {}));
 }
@@ -1284,7 +2469,23 @@ export function resetAgentSessionSetting(
   return adminCall(() => request("POST", AGENT_SESSION_SETTINGS_ROUTES.reset, decodeSessionSettings, { ...input }));
 }
 
-/** The folders of one agent, on a host that advertises `agent-folders-v1`. Owners and admins only. */
+export function readAgentMemorySource(
+  request: TeamApiRequest,
+  agentId: string,
+): Effect.Effect<AgentMemorySourceSettings, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", AGENT_MEMORY_SOURCE_ROUTES.settings, decodeAgentMemorySourceSettings, { agentId }),
+  );
+}
+export function updateAgentMemorySource(
+  request: TeamApiRequest,
+  input: UpdateAgentMemorySourceInput,
+): Effect.Effect<AgentMemorySourceSettings, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", AGENT_MEMORY_SOURCE_ROUTES.update, decodeAgentMemorySourceSettings, { ...input }),
+  );
+}
+
 export function readAgentFolders(
   request: TeamApiRequest,
   agentId: string,
@@ -1319,7 +2520,6 @@ export function includeAgentFolder(
     request("POST", AGENT_FOLDERS_ROUTES.include, decodeAgentExclusionChangeFromMain, { ...input }),
   );
 }
-/** The folders in one folder of the host computer, to pick a folder from. */
 export function browseAgentFolders(
   request: TeamApiRequest,
   input: BrowseAgentFoldersInput,
@@ -1327,11 +2527,37 @@ export function browseAgentFolders(
   return adminCall(() => request("POST", AGENT_FOLDERS_ROUTES.browse, decodeAgentFolderBrowse, { ...input }));
 }
 
+export function readChannelFolders(
+  request: TeamApiRequest,
+  channelId: string,
+): Effect.Effect<ChannelFolderList, TeamAdminRequestError> {
+  return adminCall(() => request("POST", CHANNEL_FOLDERS_ROUTES.read, decodeChannelFolderListFromMain, { channelId }));
+}
+export function addChannelFolder(
+  request: TeamApiRequest,
+  input: ChannelFolderInput,
+): Effect.Effect<ChannelFolderChange, TeamAdminRequestError> {
+  return adminCall(() => request("POST", CHANNEL_FOLDERS_ROUTES.add, decodeChannelFolderChangeFromMain, { ...input }));
+}
+export function removeChannelFolder(
+  request: TeamApiRequest,
+  input: ChannelFolderInput,
+): Effect.Effect<ChannelFolderChange, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", CHANNEL_FOLDERS_ROUTES.remove, decodeChannelFolderChangeFromMain, { ...input }),
+  );
+}
+export function browseChannelFolders(
+  request: TeamApiRequest,
+  input: BrowseChannelFoldersInput,
+): Effect.Effect<AgentFolderBrowse, TeamAdminRequestError> {
+  return adminCall(() => request("POST", CHANNEL_FOLDERS_ROUTES.browse, decodeAgentFolderBrowse, { ...input }));
+}
+
 function decodeHiddenAgents(value: unknown): HiddenAgentsSnapshot {
   if (!isHiddenAgentsSnapshot(value)) throw new Error("Invalid hidden agents response.");
   return value;
 }
-/** Any member may read and change the hidden agents of a host that advertises `agent-hidden-v1`. */
 export function listHiddenAgents(request: TeamApiRequest): Effect.Effect<HiddenAgentsSnapshot, TeamAdminRequestError> {
   return adminCall(() => request("POST", AGENT_HIDDEN_ROUTES.read, decodeHiddenAgents, {}));
 }
@@ -1344,11 +2570,56 @@ export function setAgentHidden(
   );
 }
 
+function decodeAgentColors(value: unknown): AgentColors {
+  if (!isAgentColors(value)) throw new Error("Invalid agent colors response.");
+  return value;
+}
+export function readAgentColors(request: TeamApiRequest): Effect.Effect<AgentColors, TeamAdminRequestError> {
+  return adminCall(() => request("POST", AGENT_COLORS_ROUTES.read, decodeAgentColors, {}));
+}
+export function setAgentColor(
+  request: TeamApiRequest,
+  input: SetAgentColorInput,
+): Effect.Effect<AgentColors, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", AGENT_COLORS_ROUTES.set, decodeAgentColors, { agentId: input.agentId, color: input.color }),
+  );
+}
+
+export function readAgentVoices(request: TeamApiRequest): Effect.Effect<AgentVoices, TeamAdminRequestError> {
+  return adminCall(() => request("POST", AGENT_VOICES_ROUTES.read, decodeAgentVoicesSnapshot, {}));
+}
+export function setAgentVoices(
+  request: TeamApiRequest,
+  input: AgentVoiceChanges,
+): Effect.Effect<AgentVoices, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", AGENT_VOICES_ROUTES.set, decodeAgentVoicesSnapshot, {
+      agents: input.agents.map(agentVoiceChangeBody),
+    }),
+  );
+}
+
+function decodeChatColors(value: unknown): ChatColors {
+  if (!isChatColors(value)) throw new Error("Invalid chat colors response.");
+  return value;
+}
+export function readChatColors(request: TeamApiRequest): Effect.Effect<ChatColors, TeamAdminRequestError> {
+  return adminCall(() => request("POST", CHAT_COLORS_ROUTES.read, decodeChatColors, {}));
+}
+export function setAgentChatColor(
+  request: TeamApiRequest,
+  input: SetAgentChatColorInput,
+): Effect.Effect<ChatColors, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", CHAT_COLORS_ROUTES.set, decodeChatColors, { agentId: input.agentId, color: input.color }),
+  );
+}
+
 function decodeAgentNotificationLevels(value: unknown): AgentNotificationLevelsSnapshot {
   if (!isAgentNotificationLevelsSnapshot(value)) throw new Error("Invalid agent notification levels response.");
   return value;
 }
-/** The member's own level for each agent, on a host that advertises `agent-notification-levels-v1`. */
 export function listAgentNotificationLevels(
   request: TeamApiRequest,
 ): Effect.Effect<AgentNotificationLevelsSnapshot, TeamAdminRequestError> {
@@ -1366,7 +2637,6 @@ export function setAgentNotificationLevel(
   );
 }
 
-/** The member's own level of the whole server, for all of their devices. `null` gives each device its own level. */
 export function setOwnServerNotificationLevel(
   request: TeamApiRequest,
   level: SetOwnServerNotificationLevelInput["level"],
@@ -1376,48 +2646,102 @@ export function setOwnServerNotificationLevel(
   );
 }
 
+function decodeNotificationRules(value: unknown): NotificationRules {
+  if (!isNotificationRules(value)) throw new Error("Invalid notification rules response.");
+  return value;
+}
+export function readNotificationRules(
+  request: TeamApiRequest,
+): Effect.Effect<NotificationRules, TeamAdminRequestError> {
+  return adminCall(() => request("POST", NOTIFICATION_RULES_ROUTES.read, decodeNotificationRules, {}));
+}
+export function setNotificationDefaults(
+  request: TeamApiRequest,
+  input: SetNotificationDefaultsInput,
+): Effect.Effect<NotificationRules, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", NOTIFICATION_RULES_ROUTES.defaults, decodeNotificationRules, {
+      defaults: { ...input.defaults, kinds: [...input.defaults.kinds] },
+    }),
+  );
+}
+export function setNotificationException(
+  request: TeamApiRequest,
+  input: SetNotificationExceptionInput,
+): Effect.Effect<NotificationRules, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", NOTIFICATION_RULES_ROUTES.exception, decodeNotificationRules, {
+      exception: {
+        ...input.exception,
+        kinds: [...input.exception.kinds],
+        devices: { ...input.exception.devices },
+        mute: input.exception.mute && { ...input.exception.mute },
+      },
+    }),
+  );
+}
+export function removeNotificationException(
+  request: TeamApiRequest,
+  input: RemoveNotificationExceptionInput,
+): Effect.Effect<NotificationRules, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", NOTIFICATION_RULES_ROUTES.removeException, decodeNotificationRules, {
+      scope: input.scope,
+      id: input.id,
+    }),
+  );
+}
+
 function decodeSidebarPins(value: unknown): SidebarPinsSnapshot {
   if (!isSidebarPinsSnapshot(value)) throw new Error("Invalid pinned chats response.");
   return value;
 }
-/** The member's own pinned chats, on a host that advertises `sidebar-pins-v1`. */
+function sidebarPinsBody(
+  items: readonly SidebarPin[],
+  folderItems: readonly SidebarPin[] | undefined,
+): Record<string, { kind: SidebarPin["kind"]; id: string }[]> {
+  const pins = (list: readonly SidebarPin[]) => list.map(({ kind, id }) => ({ kind, id }));
+  if (folderItems === undefined) return { items: pins(items) };
+  return { items: pins(items), folderItems: pins(folderItems) };
+}
 export function readSidebarPins(request: TeamApiRequest): Effect.Effect<SidebarPinsSnapshot, TeamAdminRequestError> {
   return adminCall(() => request("POST", SIDEBAR_PINS_ROUTES.read, decodeSidebarPins, {}));
 }
-/** Replaces the member's own pinned chats, for all of their devices. */
 export function setSidebarPins(
   request: TeamApiRequest,
   items: readonly SidebarPin[],
+  folderItems?: readonly SidebarPin[],
 ): Effect.Effect<SidebarPinsSnapshot, TeamAdminRequestError> {
   return adminCall(() =>
-    request("POST", SIDEBAR_PINS_ROUTES.set, decodeSidebarPins, {
-      items: items.map(({ kind, id }) => ({ kind, id })),
-    }),
+    request("POST", SIDEBAR_PINS_ROUTES.set, decodeSidebarPins, sidebarPinsBody(items, folderItems)),
   );
 }
-/** Saves the pins of this device when the member has none on the host yet, and returns the host's list. */
 export function seedSidebarPins(
   request: TeamApiRequest,
   items: readonly SidebarPin[],
+  folderItems?: readonly SidebarPin[],
 ): Effect.Effect<SidebarPinsSnapshot, TeamAdminRequestError> {
   return adminCall(() =>
-    request("POST", SIDEBAR_PINS_ROUTES.seed, decodeSidebarPins, {
-      items: items.map(({ kind, id }) => ({ kind, id })),
-    }),
+    request("POST", SIDEBAR_PINS_ROUTES.seed, decodeSidebarPins, sidebarPinsBody(items, folderItems)),
   );
 }
 
 type GitHubConnectorStatusRoute = Exclude<keyof typeof CONNECTORS_ROUTES, "githubRepositories">;
 
-/**
- * The host's GitHub connection (`connectors-v1`): read it, connect, cancel or disconnect. The host
- * opens no page; the answer names the pages that the client opens.
- */
 export function githubConnectorRequest(
   request: TeamApiRequest,
   route: GitHubConnectorStatusRoute,
 ): Effect.Effect<HostGitHubConnectorStatus, TeamAdminRequestError> {
   return adminCall(() => request("POST", CONNECTORS_ROUTES[route], decodeHostGitHubConnectorStatus, {}));
+}
+
+export function githubConnectorDisconnectAccount(
+  request: TeamApiRequest,
+  login: string,
+): Effect.Effect<HostGitHubConnectorStatus, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", GITHUB_ACCOUNTS_ROUTES.githubDisconnectAccount, decodeHostGitHubConnectorStatus, { login }),
+  );
 }
 
 export function githubConnectorRepositories(
@@ -1428,10 +2752,6 @@ export function githubConnectorRepositories(
   );
 }
 
-/**
- * The host's 1Password connection (`onepassword-connector-v1`): read it, connect with a service
- * account token, or disconnect. No answer carries the token.
- */
 export function onePasswordConnectorRequest(
   request: TeamApiRequest,
   route: keyof typeof ONEPASSWORD_CONNECTOR_ROUTES,
@@ -1442,10 +2762,6 @@ export function onePasswordConnectorRequest(
   );
 }
 
-/**
- * The host's Bitwarden connection (`bitwarden-connector-v1`): read it, connect with an API key and
- * the master password, or disconnect. No answer carries them.
- */
 export function bitwardenConnectorRequest(
   request: TeamApiRequest,
   route: keyof typeof BITWARDEN_CONNECTOR_ROUTES,
@@ -1456,46 +2772,94 @@ export function bitwardenConnectorRequest(
   );
 }
 
-/** The routes of `vault-v2` when the host serves it, else of `vault-v1`, which has no API keys. */
-function vaultRoutes(v2: boolean) {
-  return v2 ? VAULT_V2_ROUTES : VAULT_ROUTES;
+export function listPasswordManagers(
+  request: TeamApiRequest,
+): Effect.Effect<PasswordManagerStatus[], TeamAdminRequestError> {
+  return adminCall(() => request("POST", PASSWORD_MANAGERS_ROUTES.list, decodeHostPasswordManagerList, {}));
 }
 
-/**
- * The host's Vault (`vault-v2`, or `vault-v1` without API keys). No list item carries a password, a
- * card number, a security code or an API key.
- */
-export function listHostVault(request: TeamApiRequest, v2: boolean): Effect.Effect<VaultState, TeamAdminRequestError> {
-  return adminCall(() => request("POST", vaultRoutes(v2).list, decodeHostVaultState, {}));
+export function connectPasswordManager(
+  request: TeamApiRequest,
+  input: PasswordManagerConnectInput,
+): Effect.Effect<PasswordManagerStatus, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", PASSWORD_MANAGERS_ROUTES.connect, decodeHostPasswordManagerStatus, {
+      manager: input.manager,
+      method: { ...input.method },
+    }),
+  );
 }
 
-/** Adds or changes one item of the host's Vault. A null secret keeps the saved one; a new one goes to the host once. */
+export function passwordManagerRequest(
+  request: TeamApiRequest,
+  route: "cancel" | "disconnect",
+  manager: PasswordManagerId,
+): Effect.Effect<PasswordManagerStatus, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", PASSWORD_MANAGERS_ROUTES[route], decodeHostPasswordManagerStatus, { manager }),
+  );
+}
+
+export type HostVaultVersion = 1 | 2 | 3 | 4 | 5;
+
+const HOST_VAULT_ROUTES = {
+  1: VAULT_ROUTES,
+  2: VAULT_V2_ROUTES,
+  3: VAULT_V3_ROUTES,
+  4: VAULT_V4_ROUTES,
+  5: VAULT_V5_ROUTES,
+} as const;
+
+function vaultRoutes(version: HostVaultVersion) {
+  return HOST_VAULT_ROUTES[version];
+}
+
+function hostVaultState(version: HostVaultVersion) {
+  return (value: unknown) => decodeHostVaultState(value, version >= 4, version >= 5);
+}
+
+export function listHostVault(
+  request: TeamApiRequest,
+  version: HostVaultVersion,
+): Effect.Effect<VaultState, TeamAdminRequestError> {
+  return adminCall(() => request("POST", vaultRoutes(version).list, hostVaultState(version), {}));
+}
+
+export function listHostVaultCodes(request: TeamApiRequest): Effect.Effect<VaultTwoStepCodes, TeamAdminRequestError> {
+  return adminCall(() => request("POST", VAULT_V3_ROUTES.codes, decodeHostVaultCodes, {}));
+}
+
 export function saveHostVaultItem(
   request: TeamApiRequest,
   input: VaultSaveInput,
-  v2: boolean,
+  version: HostVaultVersion,
 ): Effect.Effect<VaultState, TeamAdminRequestError> {
-  // Only a card has approved sites, and an absent list keeps them all.
-  const { fillSites, ...item } = { fillSites: undefined, ...input };
+  const { fillSites, twoStepKey, agents, limit, ...item } = {
+    fillSites: undefined,
+    twoStepKey: undefined,
+    agents: undefined,
+    limit: undefined,
+    ...input,
+  };
   return adminCall(() =>
-    request(
-      "POST",
-      vaultRoutes(v2).save,
-      decodeHostVaultState,
-      fillSites === undefined ? item : { ...item, fillSites },
-    ),
+    request("POST", vaultRoutes(version).save, hostVaultState(version), {
+      ...item,
+      ...(fillSites === undefined ? {} : { fillSites }),
+      ...(twoStepKey === undefined ? {} : { twoStepKey }),
+      ...(agents === undefined || version < 4 ? {} : { agents }),
+      ...(limit === undefined || version < 5 ? {} : { limit: limit && { ...limit } }),
+    }),
   );
 }
 
 export function deleteHostVaultItem(
   request: TeamApiRequest,
   id: string,
-  v2: boolean,
+  version: HostVaultVersion,
 ): Effect.Effect<VaultState, TeamAdminRequestError> {
-  return adminCall(() => request("POST", vaultRoutes(v2).delete, decodeHostVaultState, { id }));
+  return adminCall(() => request("POST", vaultRoutes(version).delete, hostVaultState(version), { id }));
 }
 
-/** Adds the logins of a CSV password export (`vault-import-v1`). The answer has only the counts. */
 export function importHostVaultCsv(
   request: TeamApiRequest,
   csv: string,
@@ -1503,7 +2867,6 @@ export function importHostVaultCsv(
   return adminCall(() => request("POST", VAULT_IMPORT_ROUTES.import, decodeHostVaultImport, { csv }));
 }
 
-/** The named browser profiles of the host, and the agents of its shared profile (`browser-profiles-v1`). */
 export function listHostBrowserProfiles(
   request: TeamApiRequest,
 ): Effect.Effect<BrowserProfileList, TeamAdminRequestError> {
@@ -1517,7 +2880,6 @@ export function createHostBrowserProfile(
   return adminCall(() => request("POST", BROWSER_PROFILES_ROUTES.create, decodeBrowserProfileSummary, { name }));
 }
 
-/** A new name, a new color, or both. Sign-ins and tabs stay. */
 export function updateHostBrowserProfile(
   request: TeamApiRequest,
   input: UpdateBrowserProfileInput,
@@ -1525,7 +2887,6 @@ export function updateHostBrowserProfile(
   return adminCall(() => request("POST", BROWSER_PROFILES_ROUTES.update, decodeBrowserProfileSummary, { ...input }));
 }
 
-/** Closes the tabs of the profile or the agent session and signs it out of every site. */
 export function clearHostBrowserData(
   request: TeamApiRequest,
   input: ClearBrowserDataInput,
@@ -1533,7 +2894,6 @@ export function clearHostBrowserData(
   return adminCall(() => request("POST", BROWSER_PROFILES_ROUTES.clear, ignoreResponse, { ...input }));
 }
 
-/** Deletes the profile and its data. Its agents change to the shared profile. */
 export function deleteHostBrowserProfile(
   request: TeamApiRequest,
   profileId: string,
@@ -1548,7 +2908,6 @@ export function getHostAgentBrowserProfile(
   return adminCall(() => request("POST", BROWSER_PROFILES_ROUTES.agent, decodeAgentBrowserProfile, { agentId }));
 }
 
-/** The host closes the open tabs of the agent. */
 export function updateHostAgentBrowserProfile(
   request: TeamApiRequest,
   input: UpdateAgentBrowserProfileInput,
@@ -1561,7 +2920,38 @@ export function updateHostAgentBrowserProfile(
   );
 }
 
-/** The host's Slack workspaces, Discord servers or Telegram chats (`connectors-v1`). */
+export function listHostBrowserProxies(
+  request: TeamApiRequest,
+): Effect.Effect<BrowserProxyList, TeamAdminRequestError> {
+  return adminCall(() => request("POST", BROWSER_PROXIES_ROUTES.list, decodeBrowserProxyList, {}));
+}
+
+export function saveHostBrowserProxy(
+  request: TeamApiRequest,
+  input: SaveBrowserProxyInput,
+): Effect.Effect<BrowserProxySummary, TeamAdminRequestError> {
+  return adminCall(() => request("POST", BROWSER_PROXIES_ROUTES.save, decodeBrowserProxySummary, { ...input }));
+}
+
+export function deleteHostBrowserProxy(
+  request: TeamApiRequest,
+  input: DeleteBrowserProxyInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", BROWSER_PROXIES_ROUTES.delete, ignoreResponse, {
+      proxyId: input.proxyId,
+      profileIds: [...input.profileIds],
+    }),
+  );
+}
+
+export function setHostBrowserProfileProxy(
+  request: TeamApiRequest,
+  input: SetBrowserProfileProxyInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", BROWSER_PROXIES_ROUTES.profile, ignoreResponse, { ...input }));
+}
+
 export function messagingConnectorOverview(
   request: TeamApiRequest,
   input: HostMessagingPlatformInput,
@@ -1571,7 +2961,6 @@ export function messagingConnectorOverview(
   );
 }
 
-/** The platform's page that the client opens. `url` is null when a reconnect needs no page. */
 export interface MessagingConnectorPage {
   url: string | null;
   nonce: string | null;
@@ -1593,7 +2982,6 @@ export function messagingConnectorReconnect(
   return adminCall(() => request("POST", CONNECTORS_ROUTES.messagingReconnect, decodeMessagingPage, { ...input }));
 }
 
-/** Sends the sealed grant of a Slack or Discord install to the host that started it. */
 export function messagingConnectorComplete(
   request: TeamApiRequest,
   input: { platform: "slack" | "discord"; nonce: string; grant: string },
@@ -1624,7 +3012,6 @@ function decodeMessagingOrchestrator(value: unknown): AddMessagingOrchestratorRe
   if (!isAddMessagingOrchestratorResult(value)) throw new Error("Invalid messaging orchestrator response.");
   return value;
 }
-/** The orchestrator starts on the host's default provider and model. */
 export function messagingConnectorAddOrchestrator(
   request: TeamApiRequest,
   input: HostAddMessagingOrchestratorInput,
@@ -1639,7 +3026,6 @@ function decodeDiscordAccess(value: unknown): DiscordAccess {
   return value;
 }
 
-/** Which roles can use OpenBot in one Discord server of the host (`discord-access-v1`). */
 export function discordAccess(
   request: TeamApiRequest,
   input: HostDiscordAccessInput,
@@ -1647,7 +3033,6 @@ export function discordAccess(
   return adminCall(() => request("POST", DISCORD_ACCESS_ROUTES.access, decodeDiscordAccess, { ...input }));
 }
 
-/** The roles of one Discord server of the host, to choose from. The host reads them from Discord. */
 export function discordRoles(
   request: TeamApiRequest,
   input: HostDiscordAccessInput,
@@ -1675,4 +3060,250 @@ export function setDiscordAccess(
       allowedRoles: input.allowedRoles.map((role) => ({ id: role.id, name: role.name })),
     }),
   );
+}
+
+export function whatsappConnectorOverview(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppOverview, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.overview, decodeHostWhatsAppOverview, {}));
+}
+
+export function whatsappConnectorStartLink(
+  request: TeamApiRequest,
+  input: StartWhatsAppLinkInput,
+): Effect.Effect<WhatsAppLinkState, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", WHATSAPP_CONNECTOR_ROUTES.linkStart, decodeHostWhatsAppLinkState, { ...input }),
+  );
+}
+
+export function whatsappConnectorLinkState(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppLinkState, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.linkState, decodeHostWhatsAppLinkState, {}));
+}
+
+export function whatsappConnectorCancelLink(request: TeamApiRequest): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.linkCancel, ignoreResponse, {}));
+}
+
+export function whatsappConnectorDisconnect(
+  request: TeamApiRequest,
+  input: MessagingWorkspaceInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.disconnect, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorReconnect(
+  request: TeamApiRequest,
+  input: MessagingWorkspaceInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.reconnect, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorSetEnabled(
+  request: TeamApiRequest,
+  input: SetMessagingEnabledInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.enabled, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorAddOrchestrator(
+  request: TeamApiRequest,
+): Effect.Effect<AddMessagingOrchestratorResult, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.orchestrator, decodeMessagingOrchestrator, {}));
+}
+
+export function whatsappConnectorGroups(
+  request: TeamApiRequest,
+  input: MessagingWorkspaceInput,
+): Effect.Effect<WhatsAppGroupList, TeamAdminRequestError> {
+  return adminCall(() =>
+    request(
+      "POST",
+      WHATSAPP_CONNECTOR_ROUTES.groups,
+      (value) => {
+        if (!isWhatsAppGroupList(value)) throw new Error("Invalid WhatsApp groups response.");
+        return value;
+      },
+      { ...input },
+    ),
+  );
+}
+
+export function whatsappConnectorAddSender(
+  request: TeamApiRequest,
+  input: WhatsAppSenderInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", WHATSAPP_CONNECTOR_ROUTES.senderAdd, ignoreResponse, {
+      workspaceId: input.workspaceId,
+      sender: { id: input.sender.id, kind: input.sender.kind, name: input.sender.name },
+    }),
+  );
+}
+
+export function whatsappConnectorRemoveSender(
+  request: TeamApiRequest,
+  input: RemoveWhatsAppSenderInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.senderRemove, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorAnswerRequest(
+  request: TeamApiRequest,
+  input: AnswerWhatsAppRequestInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.requestAnswer, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorSetOwnNumber(
+  request: TeamApiRequest,
+  input: SetWhatsAppOwnNumberInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_CONNECTOR_ROUTES.ownNumber, ignoreResponse, { ...input }));
+}
+
+export function messagingStatusMessages(
+  request: TeamApiRequest,
+  input: MessagingStatusInput,
+): Effect.Effect<MessagingStatusSettings, TeamAdminRequestError> {
+  return adminCall(() => request("POST", MESSAGING_STATUS_ROUTE, decodeMessagingStatusSettings, { ...input }));
+}
+
+export function whatsappConnectorWorkingMessages(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppWorkingMessageList, TeamAdminRequestError> {
+  return adminCall(() =>
+    request(
+      "POST",
+      WHATSAPP_WORKING_MESSAGE_ROUTES.list,
+      (value) => {
+        if (!isWhatsAppWorkingMessageList(value)) throw new Error("Invalid WhatsApp working message response.");
+        return value;
+      },
+      {},
+    ),
+  );
+}
+
+export function whatsappConnectorSetWorkingMessage(
+  request: TeamApiRequest,
+  input: SetWhatsAppWorkingMessageInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_WORKING_MESSAGE_ROUTES.update, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorStatusReactions(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppStatusReactionsList, TeamAdminRequestError> {
+  return adminCall(() =>
+    request(
+      "POST",
+      WHATSAPP_STATUS_REACTIONS_ROUTES.list,
+      (value) => {
+        if (!isWhatsAppStatusReactionsList(value)) throw new Error("Invalid WhatsApp status reactions response.");
+        return value;
+      },
+      {},
+    ),
+  );
+}
+
+export function whatsappConnectorSetStatusReactions(
+  request: TeamApiRequest,
+  input: SetWhatsAppStatusReactionsInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_STATUS_REACTIONS_ROUTES.update, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorSetFailureNotices(
+  request: TeamApiRequest,
+  input: SetWhatsAppFailureNoticesInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_FAILURE_NOTICES_ROUTES.update, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorFailureNotices(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppFailureNoticesList, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_FAILURE_NOTICES_ROUTES.list, decodeHostWhatsAppFailureNotices, {}));
+}
+
+export function whatsappConnectorReadOnly(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppReadOnlyList, TeamAdminRequestError> {
+  return adminCall(() =>
+    request(
+      "POST",
+      WHATSAPP_READ_ONLY_ROUTES.list,
+      (value) => {
+        if (!isWhatsAppReadOnlyList(value)) throw new Error("Invalid WhatsApp read-only response.");
+        return value;
+      },
+      {},
+    ),
+  );
+}
+
+export function whatsappConnectorSetSenderReadOnly(
+  request: TeamApiRequest,
+  input: SetWhatsAppSenderReadOnlyInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_READ_ONLY_ROUTES.update, ignoreResponse, { ...input }));
+}
+
+export function whatsappConnectorEveryMessage(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppEveryMessageList, TeamAdminRequestError> {
+  return adminCall(() =>
+    request(
+      "POST",
+      WHATSAPP_EVERY_MESSAGE_ROUTES.list,
+      (value) => {
+        if (!isWhatsAppEveryMessageList(value)) throw new Error("Invalid WhatsApp every message response.");
+        return value;
+      },
+      {},
+    ),
+  );
+}
+
+export function whatsappConnectorSetGroupEveryMessage(
+  request: TeamApiRequest,
+  input: SetWhatsAppGroupEveryMessageInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_EVERY_MESSAGE_ROUTES.update, ignoreResponse, { ...input }));
+}
+
+export function whatsappAgentConnectorOverview(
+  request: TeamApiRequest,
+): Effect.Effect<WhatsAppAgentOverview, TeamAdminRequestError> {
+  return adminCall(() =>
+    request("POST", WHATSAPP_AGENT_CONNECTOR_ROUTES.overview, decodeHostWhatsAppAgentOverview, {}),
+  );
+}
+
+export function whatsappAgentConnectorConnect(
+  request: TeamApiRequest,
+  input: ConnectWhatsAppAgentInput,
+): Effect.Effect<ConnectWhatsAppAgentResult, TeamAdminRequestError> {
+  return adminCall(() =>
+    request(
+      "POST",
+      WHATSAPP_AGENT_CONNECTOR_ROUTES.connect,
+      (value) => {
+        if (!isConnectWhatsAppAgentResult(value)) throw new Error("Invalid WhatsApp agent connect response.");
+        return value;
+      },
+      { ...input },
+    ),
+  );
+}
+
+export function whatsappAgentConnectorDisconnect(
+  request: TeamApiRequest,
+  input: WhatsAppAgentWorkspaceInput,
+): Effect.Effect<void, TeamAdminRequestError> {
+  return adminCall(() => request("POST", WHATSAPP_AGENT_CONNECTOR_ROUTES.disconnect, ignoreResponse, { ...input }));
 }

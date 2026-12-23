@@ -32,3 +32,11 @@
 .reachable-family-hover {
   opacity: 1;
 }
+
+.openbot-icon-defined-glyph > * {
+  fill: none;
+}
+
+.openbot-icon-undefined-glyph > * {
+  fill: none;
+}

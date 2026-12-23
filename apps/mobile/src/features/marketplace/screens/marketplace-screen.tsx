@@ -1,55 +1,76 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { Button, Spinner, Typography } from "heroui-native";
-import { type ReactNode, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { type ReactNode, useRef, useState } from "react";
+import { View, type ViewInstance } from "react-native";
+import { ScrollView } from "react-native-gesture-handler";
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { SettingsNote, SettingsSection } from "@/features/settings/components/settings-content";
+import { useAppDrawer } from "@/features/servers/components/app-drawer-shell";
+import { SettingsNote, SettingsRow, SettingsSection } from "@/features/settings/components/settings-content";
+import { RowIcon } from "@/features/settings/components/settings-row-icon";
 import { useMobileWorkspaceSelector } from "@/features/workspace/context/mobile-workspace-context";
+import { AndroidBlurTarget } from "@/shared/components/android-header-blur";
 import { GLASS_CAPSULE_HEIGHT } from "@/shared/components/glass-capsule";
 import { LargeTitle, LargeTitleBar, useLargeTitleScroll } from "@/shared/components/large-title";
+import { InlineAction, RetryLine } from "@/shared/components/states/state-views";
 import { haptics } from "@/shared/lib/haptics";
 import { useText } from "@/shared/lib/text";
 import { typeScale } from "@/shared/lib/type-scale";
+import { Plus } from "@/shared/ui/icons";
 import { AgentCard, AppTile, FeaturedAgent, ListingRow } from "../components/marketplace-parts";
 import { MarketplaceSearchBar } from "../components/marketplace-search-bar";
 import {
   byPopularity,
-  CATEGORY_LABELS,
+  installsOf,
   isMarketplaceFiltered,
-  KIND_LABELS,
   type MarketplaceFilter,
   type MarketplaceKind,
   type MarketplaceListing,
+  marketplaceFilterTokens,
   matchesFilter,
   NO_MARKETPLACE_FILTER,
 } from "../model/marketplace-listings";
-import { type MarketplaceInstalled, useMarketplaceCatalog, useMarketplaceInstalled } from "../model/use-marketplace";
+import {
+  type MarketplaceCatalog,
+  type MarketplaceInstalled,
+  useMarketplaceCatalog,
+  useMarketplaceInstalled,
+} from "../model/use-marketplace";
 
-/** The agents of the shelf and the skills of the list on the overview. */
 const OVERVIEW_ROWS = 8;
-/** The apps of the grid on the overview: two rows of four. */
 const OVERVIEW_APPS = 8;
+const LIBRARY_ROWS = 6;
 
-/**
- * The Marketplace of one server, from the drawer. The overview shows a featured agent, the popular
- * agents, the apps and the popular skills. The field at the bottom searches, and its filter menu
- * narrows the page to one kind, one category, or what the server already has.
- */
 export function MarketplaceScreen() {
   const { t } = useText();
   const { serverId } = useLocalSearchParams<{ serverId: string }>();
   const server = useMobileWorkspaceSelector((workspace) => workspace.servers.find((item) => item.id === serverId));
+  const canManageMcp = useMobileWorkspaceSelector((workspace) => workspace.canManageMcpServers(serverId));
   const scroll = useLargeTitleScroll();
+  const blurTarget = useRef<ViewInstance>(null);
   const insets = useSafeAreaInsets();
   const [filter, setFilter] = useState<MarketplaceFilter>(NO_MARKETPLACE_FILTER);
   const [query, setQuery] = useState("");
   const [focused, setFocused] = useState(false);
-  const catalog = useMarketplaceCatalog({ query, filter });
+  const catalog = useMarketplaceCatalog({ serverId, query, filter });
   const installed = useMarketplaceInstalled(serverId);
   const title = t("mobile.app.route.marketplace");
   const listing = (item: MarketplaceListing) => {
-    // The name goes along, so the sheet has its title before the listing loads.
+    if (item.kind === "app" && item.source === "connector") {
+      router.push({ pathname: "/server-settings/connector", params: { serverId, id: item.connector } });
+      return;
+    }
+    if (item.kind === "app" && item.source === "custom") {
+      router.push({ pathname: "/server-settings/mcp-server", params: { serverId, mcpServerId: item.server.id } });
+      return;
+    }
+    if (item.kind === "skill" && item.source === "library") {
+      router.push({
+        pathname: "/marketplace-listing/agents",
+        params: { serverId, skillId: item.id, source: "library" },
+      });
+      return;
+    }
     router.push({
       pathname: "/marketplace-listing",
       params: { serverId, kind: item.kind, id: item.id, name: item.name },
@@ -61,16 +82,14 @@ export function MarketplaceScreen() {
   };
   const listMode = isMarketplaceFiltered(filter) || catalog.search.length > 0;
 
-  // The agents and skills did not load. The bundled apps still show under it, with a way to retry.
   const loadFailed =
     server && catalog.failed ? (
-      <View className="items-center gap-3 px-6 py-4">
-        <Typography.Paragraph align="center" className="text-grouped-secondary">
-          {t("mobile.marketplace.loadFailed")}
-        </Typography.Paragraph>
-        <Button variant="secondary" onPress={() => void catalog.refetch()}>
-          <Button.Label>{t("common.tryAgain")}</Button.Label>
-        </Button>
+      <View className="px-5">
+        <RetryLine
+          message={t("mobile.marketplace.loadFailed")}
+          retrying={catalog.retrying}
+          onRetry={() => void catalog.refetch()}
+        />
       </View>
     ) : null;
   let content: ReactNode;
@@ -79,10 +98,20 @@ export function MarketplaceScreen() {
     content = (
       <FilteredList
         listings={catalog.listings.filter((item) => matchesFilter(item, filter, installed.installed))}
+        librarySkills={catalog.librarySkills.filter((item) => matchesFilter(item, filter, installed.installed))}
         filter={filter}
         pending={catalog.pending}
+        more={catalog}
         installed={installed}
         onOpen={listing}
+        onAddCustom={
+          canManageMcp
+            ? () => {
+                void haptics.selection();
+                router.push({ pathname: "/server-settings/mcp-server", params: { serverId } });
+              }
+            : undefined
+        }
         onClear={() => {
           void haptics.selection();
           setFilter(NO_MARKETPLACE_FILTER);
@@ -103,30 +132,29 @@ export function MarketplaceScreen() {
 
   return (
     <View className="flex-1 bg-sheet">
-      <Animated.ScrollView
-        className="flex-1"
-        // The side insets go outside the scroll view, as in `LargeTitleScrollView`.
-        style={{ marginLeft: insets.left, marginRight: insets.right }}
-        contentInsetAdjustmentBehavior={scroll.ownsInset ? "never" : "always"}
-        // Android has no content inset, so the content starts below the transparent header. The bottom
-        // keeps the last row above the field.
-        contentContainerStyle={{
-          paddingTop: scroll.ownsInset ? scroll.headerHeight : 0,
-          paddingBottom: insets.bottom + GLASS_CAPSULE_HEIGHT + 32,
-        }}
-        keyboardDismissMode="on-drag"
-        keyboardShouldPersistTaps="handled"
-        scrollEventThrottle={16}
-        showsVerticalScrollIndicator={false}
-        onScroll={scroll.onScroll}
-      >
-        <LargeTitle scroll={scroll} title={title} caption={server?.name} />
-        <View className="gap-7 pt-3">
-          {loadFailed}
-          {content}
-        </View>
-      </Animated.ScrollView>
-      <LargeTitleBar scroll={scroll} title={title} surface="sheet" />
+      <AndroidBlurTarget target={blurTarget} surface="sheet">
+        <Animated.ScrollView
+          className="flex-1"
+          style={{ marginLeft: insets.left, marginRight: insets.right }}
+          contentInsetAdjustmentBehavior={scroll.ownsInset ? "never" : "always"}
+          contentContainerStyle={{
+            paddingTop: scroll.ownsInset ? scroll.headerHeight : 0,
+            paddingBottom: insets.bottom + GLASS_CAPSULE_HEIGHT + 32,
+          }}
+          keyboardDismissMode="on-drag"
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          showsVerticalScrollIndicator={false}
+          onScroll={scroll.onScroll}
+        >
+          <LargeTitle scroll={scroll} title={title} />
+          <View className="gap-7 pt-3">
+            {loadFailed}
+            {content}
+          </View>
+        </Animated.ScrollView>
+      </AndroidBlurTarget>
+      <LargeTitleBar scroll={scroll} title={title} surface="sheet" blurTarget={blurTarget} />
       {server ? (
         <MarketplaceSearchBar
           query={query}
@@ -144,28 +172,17 @@ export function MarketplaceScreen() {
 function SectionHeader({ title, onShowAll }: { title: string; onShowAll?: () => void }) {
   const { t } = useText();
   return (
-    <View className="flex-row items-baseline justify-between px-5">
+    <View className="flex-row items-center justify-between px-5">
       <Typography.Heading type="h4">{title}</Typography.Heading>
       {onShowAll ? (
-        <Pressable
-          accessibilityRole="button"
+        <InlineAction
+          label={t("mobile.marketplace.overview.seeAll")}
           accessibilityLabel={t("mobile.marketplace.overview.seeAllOf", { name: title })}
-          hitSlop={8}
-          style={({ pressed }) => ({ opacity: pressed ? 0.55 : 1 })}
           onPress={onShowAll}
-        >
-          <Typography.Paragraph className="text-accent-text" style={typeScale.preview}>
-            {t("mobile.marketplace.overview.seeAll")}
-          </Typography.Paragraph>
-        </Pressable>
+        />
       ) : null}
     </View>
   );
-}
-
-/** A listing's installs. Apps have no install count. */
-function installsOf(listing: MarketplaceListing): number {
-  return listing.kind === "app" ? 0 : listing.installs;
 }
 
 function Overview({
@@ -181,12 +198,11 @@ function Overview({
   onOpen: (listing: MarketplaceListing) => void;
   onShowAll: (kind: MarketplaceKind) => void;
 }) {
+  const { openingGesture } = useAppDrawer();
   const { t } = useText();
   const agents = listings.filter((item) => item.kind === "agent").sort(byPopularity);
   const apps = listings.filter((item) => item.kind === "app").sort(byPopularity);
   const skills = listings.filter((item) => item.kind === "skill").sort(byPopularity);
-  // The banner shows the agent with the most installs, so it follows the catalog as installs change.
-  // The catalog page is sorted by installs, so its first page holds the top agent.
   const featured = agents.reduce<MarketplaceListing | undefined>(
     (top, item) => (top === undefined || installsOf(item) > installsOf(top) ? item : top),
     undefined,
@@ -206,7 +222,12 @@ function Overview({
       {shelf.length > 0 ? (
         <View className="gap-3">
           <SectionHeader title={t("mobile.marketplace.overview.agents")} onShowAll={() => onShowAll("agent")} />
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerClassName="gap-3 px-4">
+          <ScrollView
+            horizontal
+            block={openingGesture}
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: 12, paddingHorizontal: 16 }}
+          >
             {shelf.slice(0, OVERVIEW_ROWS).map((item) => (
               <AgentCard
                 key={item.id}
@@ -249,31 +270,74 @@ function Overview({
   );
 }
 
+function LibrarySkills({
+  listings,
+  installed,
+  showKind,
+  onOpen,
+}: {
+  listings: MarketplaceListing[];
+  installed: MarketplaceInstalled;
+  showKind: boolean;
+  onOpen: (listing: MarketplaceListing) => void;
+}) {
+  const { t } = useText();
+  const [expanded, setExpanded] = useState(false);
+  const title = t("mobile.marketplace.library.title");
+  return (
+    <SettingsSection title={title}>
+      {(expanded ? listings : listings.slice(0, LIBRARY_ROWS)).map((item) => (
+        <ListingRow
+          key={item.id}
+          listing={item}
+          installed={installed.installed(item)}
+          showKind={showKind}
+          onPress={() => onOpen(item)}
+        />
+      ))}
+      {!expanded && listings.length > LIBRARY_ROWS ? (
+        <SettingsRow
+          disclosure={false}
+          accessibilityLabel={t("mobile.marketplace.overview.seeAllOf", { name: title })}
+          onPress={() => {
+            void haptics.selection();
+            setExpanded(true);
+          }}
+        >
+          <Typography.Paragraph className="text-accent">{t("mobile.marketplace.overview.seeAll")}</Typography.Paragraph>
+        </SettingsRow>
+      ) : null}
+    </SettingsSection>
+  );
+}
+
 function FilteredList({
   listings,
+  librarySkills,
   filter,
   pending,
+  more,
   installed,
   onOpen,
+  onAddCustom,
   onClear,
 }: {
   listings: MarketplaceListing[];
+  librarySkills: MarketplaceListing[];
   filter: MarketplaceFilter;
   pending: boolean;
+  more: Pick<MarketplaceCatalog, "library" | "hasMore" | "loadingMore" | "loadMoreFailed" | "loadMore">;
   installed: MarketplaceInstalled;
   onOpen: (listing: MarketplaceListing) => void;
+  onAddCustom?: () => void;
   onClear: () => void;
 }) {
   const { t } = useText();
-  const parts = [
-    filter.kind ? t(KIND_LABELS[filter.kind]) : null,
-    filter.category ? t(CATEGORY_LABELS[filter.category]) : null,
-    filter.installed ? t("mobile.marketplace.installed") : null,
-  ].filter(Boolean);
+  const parts = marketplaceFilterTokens(filter, t).map((token) => token.label);
   return (
     <View className="gap-3 px-4">
       {parts.length > 0 ? (
-        <View className="flex-row items-baseline justify-between px-1">
+        <View className="flex-row items-center justify-between px-1">
           <Typography.Paragraph
             numberOfLines={1}
             className="min-w-0 flex-1 text-grouped-secondary"
@@ -281,15 +345,28 @@ function FilteredList({
           >
             {parts.join(" · ")}
           </Typography.Paragraph>
-          <Pressable accessibilityRole="button" hitSlop={8} onPress={onClear}>
-            <Typography.Paragraph className="text-accent-text" style={typeScale.preview}>
-              {t("mobile.marketplace.filter.clear")}
-            </Typography.Paragraph>
-          </Pressable>
+          <InlineAction label={t("mobile.marketplace.filter.clear")} onPress={onClear} />
         </View>
       ) : null}
-      {listings.length > 0 ? (
+      {filter.kind === "app" && onAddCustom ? (
         <SettingsSection>
+          <SettingsRow disclosure={false} leading={<RowIcon icon={Plus} tone="accent" />} onPress={onAddCustom}>
+            <Typography.Paragraph className="text-accent">{t("mobile.marketplace.app.addCustom")}</Typography.Paragraph>
+          </SettingsRow>
+        </SettingsSection>
+      ) : null}
+      {librarySkills.length > 0 ? (
+        <LibrarySkills listings={librarySkills} installed={installed} showKind={filter.kind === null} onOpen={onOpen} />
+      ) : null}
+      {more.library.failed ? (
+        <RetryLine
+          message={t("mobile.marketplace.library.loadFailed")}
+          retrying={more.library.retrying}
+          onRetry={() => void more.library.refetch()}
+        />
+      ) : null}
+      {listings.length > 0 ? (
+        <SettingsSection title={librarySkills.length > 0 ? t("mobile.app.route.marketplace") : undefined}>
           {listings.map((item) => (
             <ListingRow
               key={`${item.kind}:${item.id}`}
@@ -302,9 +379,27 @@ function FilteredList({
         </SettingsSection>
       ) : pending ? (
         <Spinner className="self-center" />
-      ) : (
-        <SettingsNote>{t("mobile.marketplace.empty")}</SettingsNote>
-      )}
+      ) : librarySkills.length === 0 && !more.library.failed ? (
+        <SettingsNote>
+          {t(isMarketplaceFiltered(filter) ? "mobile.marketplace.empty" : "mobile.marketplace.emptySearch")}
+        </SettingsNote>
+      ) : null}
+      {more.loadMoreFailed ? (
+        <RetryLine
+          message={t("mobile.marketplace.loadFailed")}
+          retrying={more.loadingMore}
+          onRetry={() => void more.loadMore()}
+        />
+      ) : more.hasMore ? (
+        <Button
+          variant="secondary"
+          className="self-center"
+          isDisabled={more.loadingMore}
+          onPress={() => void more.loadMore()}
+        >
+          <Button.Label>{t("mobile.marketplace.loadMore")}</Button.Label>
+        </Button>
+      ) : null}
     </View>
   );
 }

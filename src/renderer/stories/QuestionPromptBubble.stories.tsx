@@ -1,4 +1,5 @@
 import type { AgentPromptQuestion } from "@openbot/contracts/ipc";
+import { Pencil, Search, Sparkles } from "@openbot/ui";
 import { QuestionPromptBubble } from "@openbot/ui/components/QuestionPromptBubble";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
@@ -23,6 +24,7 @@ const multipleQuestions: AgentPromptQuestion[] = [
     id: "approach",
     header: "Approach",
     question: "Which auth approach should we use?",
+    detail: "Sign-in for the desktop app and the web client.",
     isSecret: false,
     options: [
       { label: "Session cookies", description: "Best fit for the desktop session." },
@@ -97,8 +99,8 @@ const meta = {
   args: {
     questions: singleQuestion,
     onSubmit: fn(async () => false),
+    onOpenLink: fn(),
   },
-  // The bubble alone on a canvas. "In chat" sets `stage: false`, because the real chat fills the window.
   decorators: [
     (Story, context) =>
       context.parameters.stage === false ? (
@@ -115,7 +117,6 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The real chat with a pending prompt: the timeline, the header and the composer of the app. */
 export const InChat: Story = {
   name: "In chat",
   args: { questions: multipleQuestions, onSubmit: fn(async () => true) },
@@ -153,12 +154,38 @@ export const InChat: Story = {
 
 export const SingleQuestion: Story = {};
 
+export const ChoicesOnly: Story = {
+  args: { questions: singleQuestion, allowCustomAnswer: false },
+};
+
+export const RepeatableChoices: Story = {
+  args: {
+    questions: customQuestion,
+    allowCustomAnswer: false,
+    plainText: true,
+    resetOnSubmit: true,
+    onSubmit: fn(async () => true),
+  },
+};
+
 export const MultipleQuestions: Story = {
   args: { questions: multipleQuestions },
 };
 
+export const AnswersSent: Story = {
+  args: { questions: multipleQuestions, onSubmit: fn(async () => true) },
+};
+
 export const CustomAnswer: Story = {
   args: { questions: customQuestion },
+};
+
+export const OptionIcons: Story = {
+  args: {
+    questions: customQuestion,
+    optionIcon: (label: string) => (label === "Implementation plan" ? <Search /> : <Sparkles />),
+    customIcon: () => <Pencil />,
+  },
 };
 
 export const MultiSelect: Story = {
@@ -199,6 +226,36 @@ export const PersistedAnswered: Story = {
         rollout: { status: "skipped" },
       },
     },
+  },
+};
+
+export const PersistedMultiSelect: Story = {
+  args: {
+    questions: multiSelectQuestion,
+    resolution: {
+      status: "answered",
+      responses: { checks: { status: "answered", answers: ["Unit tests", "Smoke test", "Lint the changed files"] } },
+    },
+  },
+};
+
+export const PersistedCancelled: Story = {
+  args: { questions: multipleQuestions, resolution: { status: "cancelled" } },
+};
+
+export const PersistedClosedByMessage: Story = {
+  args: { questions: multipleQuestions, resolution: { status: "cancelled", closedBy: "message" } },
+};
+
+export const PersistedUnsentAnswers: Story = {
+  args: {
+    questions: multipleQuestions,
+    resolution: { status: "cancelled" },
+    drafts: Object.fromEntries(
+      multipleQuestions
+        .slice(0, 2)
+        .map((question) => [question.id, "Use the staging server first, then tell the team."]),
+    ),
   },
 };
 

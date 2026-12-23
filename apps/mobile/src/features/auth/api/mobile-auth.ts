@@ -1,7 +1,9 @@
 import { type AvatarMimeType, isValidAvatarImage } from "@openbot/contracts/avatar-images";
+import { companySignInErrorKey, MOBILE_COMPANY_SIGN_IN_RETURN } from "@openbot/contracts/company-sign-in";
+import { decodeFollowUpPreferences, type FollowUpPreferences } from "@openbot/contracts/follow-up-preferences";
 import { AVATAR_IMAGE_LIMITS } from "@openbot/contracts/input-limits";
 import { OPENBOT_CONTROL_PLANE_ORIGIN } from "@openbot/contracts/invite-links";
-import type { CentralAuthUser } from "@openbot/contracts/ipc";
+import { type AvatarColor, type CentralAuthUser, isAvatarColor } from "@openbot/contracts/ipc";
 import {
   isMobileConnectDevelopmentHost,
   isMobileConnectHostBinding,
@@ -12,25 +14,30 @@ import {
 import { type DynamicRecord, isBoolean, isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
 import { normalizeEmailAddress, normalizeOneTimeCode, validateProfileName } from "@openbot/contracts/validation";
 import type { MobileTextKey } from "@openbot/i18n/mobile";
+import { sourceText as englishSourceText } from "@openbot/i18n/source-english";
+import { accountBookmarkHeaders, rememberAccountBookmark } from "@openbot/team-client/account-bookmark";
+import { bytesToBase64Url } from "@openbot/team-client/base64";
 import * as Crypto from "expo-crypto";
 import * as Device from "expo-device";
 import * as SecureStore from "expo-secure-store";
+import { openAuthSessionAsync } from "expo-web-browser";
 import { z } from "zod";
 import { isAndroid, isIOS } from "@/shared/lib/platform";
 import { currentText } from "@/shared/lib/text";
 import * as LockedKeychain from "../../../shared/lib/locked-keychain";
-// Relative: the Node test project resolves no `@/` path that the test does not mock.
 import { fetch } from "../../support/model/logged-fetch";
+import { companySignInReturnParams } from "../model/company-sign-in-return";
+import { fetchMobileAccount, forgetMobileAccountAccess } from "./account-fetch";
 
 const MOBILE_SESSION_KEY = "openbot.mobile.session.v1";
 const MOBILE_REVOCATIONS_KEY = "openbot.mobile.pending-revocations.v1";
 const MOBILE_DEVICE_ID_KEY = "openbot.mobile.device-id.v1";
 const MOBILE_AUTH_REQUEST_TIMEOUT_MS = 10_000;
-// The account server can try to send a code for up to 25 s. Desktop waits 35 s too.
 const MOBILE_EMAIL_CODE_REQUEST_TIMEOUT_MS = 35_000;
+const MOBILE_COMPANY_START_TIMEOUT_MS = 20_000;
 
-let mobileSessionStorageTail = Promise.resolve();
-let mobileProfileTail = Promise.resolve();
+const serializeMobileSessionStorage = serialQueue();
+const serializeMobileProfile = serialQueue();
 let mobileConnectInFlight = false;
 
 export class MobileSessionExpiredError extends Error {
@@ -39,26 +46,35 @@ export class MobileSessionExpiredError extends Error {
   }
 }
 
+export class MobileAccountRequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export interface MobileSession {
   apiUrl: string;
   sessionToken: string;
   user: CentralAuthUser;
-  /** The desktop whose QR code signed the phone in. An email sign-in has no host. */
   host?: MobileConnectHostBinding;
-  /**
-   * Set when an email code signed the phone in. A stored session with no host and no marker is a
-   * legacy QR session, which is revoked and never restored.
-   */
-  signIn?: "email";
+  signIn?: AccountSignIn;
 }
 
+type AccountSignIn = "email" | "company";
 type MobileCredential = Pick<MobileSession, "apiUrl" | "sessionToken">;
 
-export async function redeemMobileConnectUrl(value: string): Promise<MobileSession> {
+export function redeemMobileConnectUrl(value: string): Promise<MobileSession> {
+  return exclusiveSignIn(() => redeemMobileConnectSession(value));
+}
+
+async function exclusiveSignIn<T>(operation: () => Promise<T>): Promise<T> {
   if (mobileConnectInFlight) throw new Error(currentText().t("mobile.auth.error.connectionInProgress"));
   mobileConnectInFlight = true;
   try {
-    return await redeemMobileConnectSession(value);
+    return await operation();
   } finally {
     mobileConnectInFlight = false;
   }
@@ -72,11 +88,7 @@ async function redeemMobileConnectSession(value: string): Promise<MobileSession>
   }
   if (!payload.host) throw new Error(currentText().t("mobile.auth.error.codeOutdated"));
 
-  // Do not consume a one-time ticket or overwrite a permanent legacy token before
-  // its revocation is confirmed. Retry cleanup against the OLD account service.
   const current = await serializeMobileSessionStorage(() => readStoredSessionAndRevokeInvalid(true));
-  // A QR screen can still be finishing its animation after credentials are saved.
-  // Protect that handoff too, before its caller updates the React session context.
   if (current) throw new Error(currentText().t("mobile.auth.error.alreadySignedIn"));
 
   let response: Response;
@@ -110,13 +122,12 @@ async function redeemMobileConnectSession(value: string): Promise<MobileSession>
     throw new Error(apiErrorMessage(body) ?? currentText().t("mobile.auth.error.codeExpired"));
   }
 
-  const session = decodeMobileSession(body, payload.apiUrl, false);
+  const session = decodeMobileSession(body, payload.apiUrl, null);
   session.host = validateMobileConnectHostBinding(payload.host, session.host);
   await saveMobileSession(session);
   return session;
 }
 
-/** The account service for email sign-in. A development build can name a local one. */
 function mobileAccountApiUrl(): string {
   const override = process.env.EXPO_PUBLIC_OPENBOT_API_URL;
   return (override && __DEV__ && normalizeAccountApiUrl(override)) || OPENBOT_CONTROL_PLANE_ORIGIN;
@@ -126,22 +137,21 @@ export interface MobileEmailChallenge {
   challengeId: string;
   email: string;
   resendAt: number;
-  /** Only a development account service sends it. */
   developmentCode?: string;
 }
 
-/** A failed email sign-in step. `code` is the account service error code. */
 export class MobileEmailSignInError extends Error {
   constructor(
     message: string,
     readonly code: string,
     readonly retryAfterSeconds?: number,
+    readonly suggestion?: string,
+    readonly humanCheckUrl?: string,
   ) {
     super(message);
   }
 }
 
-/** Sends a sign-in code. Use the same `requestId` again to check the delivery of the same code. */
 export async function startMobileEmailSignIn(email: string, requestId: string): Promise<MobileEmailChallenge> {
   const text = currentText();
   const address = normalizeEmailAddress(email);
@@ -164,11 +174,12 @@ export async function startMobileEmailSignIn(email: string, requestId: string): 
   };
 }
 
-/** Verifies the code and saves the new session. The session is a mobile session with no host. */
-export async function verifyMobileEmailCode(challengeId: string, code: string): Promise<MobileSession> {
-  if (mobileConnectInFlight) throw new Error(currentText().t("mobile.auth.error.connectionInProgress"));
-  mobileConnectInFlight = true;
-  try {
+export function verifyMobileEmailCode(
+  challengeId: string,
+  code: string,
+  referralCode?: string,
+): Promise<MobileSession> {
+  return exclusiveSignIn(async () => {
     const normalized = normalizeOneTimeCode(code);
     if (!normalized) {
       throw new MobileEmailSignInError(
@@ -187,14 +198,79 @@ export async function verifyMobileEmailCode(challengeId: string, code: string): 
       deviceId: device.id,
       deviceName: device.name,
       platform: device.platform,
+      ...(referralCode ? { referralCode } : {}),
     });
     if (!response.ok) throw mobileEmailError(response, body, "mobile.auth.email.error.verifyFailed");
-    const session = decodeMobileSession(body, apiUrl, true);
+    const session = decodeMobileSession(body, apiUrl, "email");
     await saveMobileSession(session);
     return session;
-  } finally {
-    mobileConnectInFlight = false;
-  }
+  });
+}
+
+export function signInMobileWithCompany(email: string): Promise<MobileSession | null> {
+  return exclusiveSignIn(async () => {
+    const address = normalizeEmailAddress(email);
+    if (!address) {
+      throw new MobileEmailSignInError(currentText().t("mobile.auth.email.error.invalidEmail"), "invalid_email");
+    }
+    void retryMobileSessionRevocations();
+    const current = await serializeMobileSessionStorage(() => readStoredSessionAndRevokeInvalid(true));
+    if (current) throw new Error(currentText().t("mobile.auth.error.alreadySignedIn"));
+    const verifier = randomToken();
+    const clientState = randomToken();
+    const challenge = base64Url(
+      await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, verifier, {
+        encoding: Crypto.CryptoEncoding.BASE64,
+      }),
+    );
+    const start = await mobileEmailRequest(
+      "/v1/auth/company/start",
+      { email: address, returnTo: MOBILE_COMPANY_SIGN_IN_RETURN, clientState, clientChallenge: challenge },
+      {},
+      MOBILE_COMPANY_START_TIMEOUT_MS,
+    );
+    if (!start.response.ok) throw companySignInError(errorCode(start.body), start.response);
+    const authorizationUrl = start.body?.authorizationUrl;
+    if (!isString(authorizationUrl) || !/^https?:\/\//u.test(authorizationUrl)) {
+      throw companySignInError("company_sign_in_failed");
+    }
+    const result = await openAuthSessionAsync(authorizationUrl, MOBILE_COMPANY_SIGN_IN_RETURN);
+    if (result.type !== "success") return null;
+    const params = companySignInReturnParams(result.url, clientState);
+    const failure = params?.get("error");
+    if (failure) throw companySignInError(failure);
+    const code = params?.get("code");
+    if (!code) throw companySignInError("company_sign_in_failed");
+    const device = await mobileDeviceIdentity();
+    const apiUrl = mobileAccountApiUrl();
+    const { response, body } = await mobileEmailRequest("/v1/mobile-auth/company/exchange", {
+      code,
+      codeVerifier: verifier,
+      deviceId: device.id,
+      deviceName: device.name,
+      platform: device.platform,
+    });
+    if (!response.ok) throw companySignInError(errorCode(body), response);
+    const session = decodeMobileSession(body, apiUrl, "company");
+    await saveMobileSession(session);
+    return session;
+  });
+}
+
+function randomToken(): string {
+  return bytesToBase64Url(Crypto.getRandomBytes(32));
+}
+
+function base64Url(base64: string): string {
+  return base64.replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
+}
+
+function companySignInError(code: string, response?: Response): MobileEmailSignInError {
+  const text = currentText();
+  if (code === "rate_limited")
+    return new MobileEmailSignInError(text.t("mobile.auth.email.error.wait"), code, retryAfterSeconds(response));
+  if (code === "invalid_email") return new MobileEmailSignInError(text.t("mobile.auth.email.error.invalidEmail"), code);
+  return new MobileEmailSignInError(text.t(companySignInErrorKey(code)), code || "company_sign_in_failed");
 }
 
 async function mobileEmailRequest(
@@ -227,6 +303,7 @@ async function mobileEmailRequest(
 
 const EMAIL_SIGN_IN_ERRORS = new Map<string, MobileTextKey>([
   ["invalid_email", "mobile.auth.email.error.invalidEmail"],
+  ["email_undeliverable", "mobile.auth.email.error.undeliverable"],
   ["code_recently_sent", "mobile.auth.email.error.wait"],
   ["rate_limited", "mobile.auth.email.error.wait"],
   ["email_delivery_rate_limited", "mobile.auth.email.error.wait"],
@@ -238,19 +315,51 @@ const EMAIL_SIGN_IN_ERRORS = new Map<string, MobileTextKey>([
   ["too_many_code_attempts", "mobile.auth.email.error.tooManyAttempts"],
 ]);
 
+function errorCode(body: DynamicRecord | null): string {
+  return isDynamicRecord(body?.error) && isString(body.error.code) ? body.error.code : "";
+}
+
 function mobileEmailError(
   response: Response,
   body: DynamicRecord | null,
   fallback: MobileTextKey,
 ): MobileEmailSignInError {
-  const code = isDynamicRecord(body?.error) && isString(body.error.code) ? body.error.code : "";
-  const key = EMAIL_SIGN_IN_ERRORS.get(code) ?? fallback;
-  const retryAfter = Number(response.headers.get("Retry-After"));
+  const code = errorCode(body);
+  const text = currentText();
+  const message = isNewAddressLimit(code, body)
+    ? text.sourceText(NEW_ADDRESS_LIMIT_TEXT)
+    : text.t(EMAIL_SIGN_IN_ERRORS.get(code) ?? fallback);
   return new MobileEmailSignInError(
-    currentText().t(key),
+    message,
     code,
-    Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+    retryAfterSeconds(response),
+    emailSuggestion(body),
+    humanCheckUrl(body),
   );
+}
+
+const HUMAN_CHECK_TOKEN = /^[A-Za-z0-9_.-]{1,200}$/;
+
+function humanCheckUrl(body: DynamicRecord | null): string | undefined {
+  const token = isDynamicRecord(body?.error) ? body.error.humanCheckToken : undefined;
+  if (!isString(token) || !HUMAN_CHECK_TOKEN.test(token)) return undefined;
+  return `${new URL("/human-check", mobileAccountApiUrl()).toString()}#t=${token}`;
+}
+
+const NEW_ADDRESS_LIMIT_TEXT = englishSourceText("error.team.newAddressSignInLimit");
+
+function isNewAddressLimit(code: string, body: DynamicRecord | null): boolean {
+  return code === "rate_limited" && isDynamicRecord(body?.error) && body.error.message === NEW_ADDRESS_LIMIT_TEXT;
+}
+
+function emailSuggestion(body: DynamicRecord | null): string | undefined {
+  const value = isDynamicRecord(body?.error) ? body.error.suggestion : undefined;
+  return isString(value) ? (normalizeEmailAddress(value) ?? undefined) : undefined;
+}
+
+function retryAfterSeconds(response: Response | undefined): number | undefined {
+  const retryAfter = Number(response?.headers.get("Retry-After"));
+  return Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined;
 }
 
 export async function readMobileSession(): Promise<MobileSession | null> {
@@ -258,14 +367,9 @@ export async function readMobileSession(): Promise<MobileSession | null> {
   return serializeMobileSessionStorage(() => readStoredSessionAndRevokeInvalid(false));
 }
 
-// Called only inside the storage queue. Invalid sessions are never returned to
-// the workspace, even offline. Retain their encrypted credential solely for
-// revocation retries on startup or before the next QR redemption; these tokens
-// deliberately never expire and must not be silently discarded or overwritten.
 async function readStoredSessionAndRevokeInvalid(requireRevocation: boolean): Promise<MobileSession | null> {
   const stored = await LockedKeychain.getItemAsync(MOBILE_SESSION_KEY);
   if (!stored) return null;
-  // A keychain that the lock keeps closed does not make the session invalid. Only the stored data can.
   const storedRevocations = await LockedKeychain.getItemAsync(MOBILE_REVOCATIONS_KEY);
   let credential: MobileCredential | null = null;
   try {
@@ -307,10 +411,12 @@ export function validateMobileSession(
 
 async function refreshMobileProfile(session: MobileSession): Promise<MobileSession | null> {
   const { response, body } = await withMobileAuthRequestTimeout(async (signal) => {
-    const request = await fetch(new URL("/v1/mobile-auth/session", session.apiUrl).toString(), {
-      headers: { Authorization: `Bearer ${session.sessionToken}` },
+    const url = new URL("/v1/mobile-auth/session", session.apiUrl).toString();
+    const request = await fetch(url, {
+      headers: { ...accountBookmarkHeaders(url), Authorization: `Bearer ${session.sessionToken}` },
       signal,
     });
+    rememberAccountBookmark(url, request);
     return { response: request, body: await readResponseBody(request, signal) };
   });
   if (response.status === 401) {
@@ -322,9 +428,8 @@ async function refreshMobileProfile(session: MobileSession): Promise<MobileSessi
   }
   const user = decodeUser(body);
   if (user.id !== session.user.id) throw new Error("The account service returned an invalid user.");
-  const updated = sameUser(user, session.user) ? session : { ...session, user };
-  await saveMobileSessionIfCurrent(updated);
-  return updated;
+  const updated = await saveMobileSessionIfCurrent({ ...session, user });
+  return sameUser(updated.user, session.user) ? session : updated;
 }
 
 const accountSessionSchema = z.object({
@@ -374,11 +479,11 @@ export async function revokeMobileAccountSession(session: MobileSession, target:
 }
 
 type MobileProfileFieldChange = { name: string } | { avatar: { bytes: Uint8Array; mimeType: AvatarMimeType } | null };
-/**
- * `analyticsEnabled` saves the user's analytics answer on the account, so their other devices follow
- * it. `ageMs` is the age of the choice; the account keeps a newer answer from another device.
- */
-export type MobileProfileChange = MobileProfileFieldChange | { analyticsEnabled: boolean; ageMs: number };
+export type MobileProfileChange =
+  | MobileProfileFieldChange
+  | { analyticsEnabled: boolean; ageMs: number }
+  | { followUpPreferences: FollowUpPreferences }
+  | { chatColor: AvatarColor | null };
 
 export function updateMobileProfile(
   session: MobileSession,
@@ -389,7 +494,11 @@ export function updateMobileProfile(
     const updated =
       "analyticsEnabled" in change
         ? await writeMobileAnalytics(session, change.analyticsEnabled, change.ageMs)
-        : await writeMobileProfile(session, change);
+        : "followUpPreferences" in change
+          ? await writeMobileFollowUpPreferences(session, change.followUpPreferences)
+          : "chatColor" in change
+            ? await writeMobileChatColor(session, change.chatColor)
+            : await writeMobileProfile(session, change);
     onUpdated?.(updated);
     return updated;
   });
@@ -397,9 +506,9 @@ export function updateMobileProfile(
 
 async function writeMobileAnalytics(session: MobileSession, enabled: boolean, ageMs: number): Promise<MobileSession> {
   const { response, body } = await withMobileAuthRequestTimeout(async (signal) => {
-    const request = await fetch(new URL("/v1/me/analytics", session.apiUrl).toString(), {
+    const request = await fetchMobileAccount(session, "/v1/me/analytics", {
       method: "PUT",
-      headers: { Authorization: `Bearer ${session.sessionToken}`, "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled, ageMs }),
       signal,
     });
@@ -410,11 +519,59 @@ async function writeMobileAnalytics(session: MobileSession, enabled: boolean, ag
     if (response.status === 429) throw new Error(currentText().t("mobile.auth.error.tooManyChanges"));
     throw new Error(currentText().t("mobile.auth.error.profileSaveFailed"));
   }
-  const user = decodeUser(body);
-  if (user.id !== session.user.id) throw new Error("The account service returned an invalid user.");
-  const updated = { ...session, user };
-  await saveMobileSessionIfCurrent(updated);
-  return updated;
+  return saveUpdatedUser(session, body);
+}
+
+async function writeMobileFollowUpPreferences(
+  session: MobileSession,
+  preferences: FollowUpPreferences,
+): Promise<MobileSession> {
+  const { response, body } = await withMobileAuthRequestTimeout(async (signal) => {
+    const request = await fetchMobileAccount(session, "/v1/me/follow-ups", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preferences }),
+      signal,
+    });
+    return { response: request, body: await readResponseBody(request, signal) };
+  });
+  await checkMobileAuthorization(response, session);
+  if (!response.ok)
+    throw new Error(
+      currentText().t(response.status === 409 ? "error.agent.followUpsStale" : "error.agent.followUpsChange"),
+    );
+  return saveUpdatedUser(session, body);
+}
+
+export async function recordMobileAnalyticsRegion(session: MobileSession): Promise<void> {
+  const response = await withMobileAuthRequestTimeout((signal) =>
+    fetchMobileAccount(session, "/v1/me/analytics", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+      signal,
+    }),
+  );
+  await checkMobileAuthorization(response, session);
+  if (!response.ok) throw new Error(currentText().t("mobile.auth.error.profileSaveFailed"));
+}
+
+async function writeMobileChatColor(session: MobileSession, chatColor: AvatarColor | null): Promise<MobileSession> {
+  const { response, body } = await withMobileAuthRequestTimeout(async (signal) => {
+    const request = await fetchMobileAccount(session, "/v1/me/chat-color", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chatColor }),
+      signal,
+    });
+    return { response: request, body: await readResponseBody(request, signal) };
+  });
+  await checkMobileAuthorization(response, session);
+  if (!response.ok) {
+    if (response.status === 429) throw new Error(currentText().t("mobile.auth.error.tooManyChanges"));
+    throw new Error(currentText().t("mobile.auth.error.profileSaveFailed"));
+  }
+  return saveUpdatedUser(session, body);
 }
 
 async function writeMobileProfile(session: MobileSession, change: MobileProfileFieldChange): Promise<MobileSession> {
@@ -430,10 +587,9 @@ async function writeMobileProfile(session: MobileSession, change: MobileProfileF
   }
   const isName = "name" in change;
   const { response, body } = await withMobileAuthRequestTimeout(async (signal) => {
-    const request = await fetch(new URL(isName ? "/v1/me/profile" : "/v1/me/avatar", session.apiUrl).toString(), {
+    const request = await fetchMobileAccount(session, isName ? "/v1/me/profile" : "/v1/me/avatar", {
       method: isName ? "PATCH" : change.avatar ? "PUT" : "DELETE",
       headers: {
-        Authorization: `Bearer ${session.sessionToken}`,
         ...(isName
           ? { "Content-Type": "application/json" }
           : change.avatar
@@ -455,14 +611,11 @@ async function writeMobileProfile(session: MobileSession, change: MobileProfileF
     if (response.status === 409) throw new Error(currentText().t("mobile.auth.error.photoConflict"));
     throw new Error(currentText().t("mobile.auth.error.profileSaveFailed"));
   }
-  const user = decodeUser(body);
-  if (user.id !== session.user.id) throw new Error("The account service returned an invalid user.");
-  const updated = { ...session, user };
-  await saveMobileSessionIfCurrent(updated);
-  return updated;
+  return saveUpdatedUser(session, body);
 }
 
 export async function logoutMobileSession(session: MobileSession): Promise<void> {
+  forgetMobileAccountAccess(session.sessionToken);
   await serializeMobileSessionStorage(async () => {
     const pending = await readPendingRevocations();
     if (!pending.some((item) => sameCredential(item, session))) {
@@ -478,7 +631,13 @@ export async function logoutMobileSession(session: MobileSession): Promise<void>
   void retryMobileSessionRevocations();
 }
 
-function sameCredential(left: MobileCredential, right: MobileCredential): boolean {
+async function saveUpdatedUser(session: MobileSession, body: DynamicRecord | null): Promise<MobileSession> {
+  const user = decodeUser(body);
+  if (user.id !== session.user.id) throw new Error("The account service returned an invalid user.");
+  return saveMobileSessionIfCurrent({ ...session, user });
+}
+
+export function sameCredential(left: MobileCredential, right: MobileCredential): boolean {
   return left.apiUrl === right.apiUrl && left.sessionToken === right.sessionToken;
 }
 
@@ -494,8 +653,6 @@ function decodePendingRevocations(stored: string | null): MobileCredential[] {
 let revocationRetry: Promise<void> | null = null;
 let revocationRetryRequested = false;
 
-// Pending tokens are never restored as logins. Keep them in Keychain until the
-// account service confirms revocation, without blocking local sign-out or login.
 export function retryMobileSessionRevocations(): Promise<void> {
   if (revocationRetry) return revocationRetry;
   revocationRetry = (async () => {
@@ -519,14 +676,11 @@ export function retryMobileSessionRevocations(): Promise<void> {
                   await LockedKeychain.setItemAsync(MOBILE_REVOCATIONS_KEY, JSON.stringify(remaining));
                 }
               });
-            } catch {
-              // Retry failed credentials only on the next external trigger.
-            }
+            } catch {}
           }),
         );
       } while (revocationRetryRequested);
     } catch {
-      // A storage failure must not produce an unhandled background rejection.
     } finally {
       revocationRetry = null;
     }
@@ -545,9 +699,6 @@ async function revokeMobileCredential(session: MobileCredential): Promise<void> 
       if (!response.ok) throw new Error("The account service did not confirm revocation.");
     });
   } catch {
-    // Revocation may have committed before DELETE timed out, lost its response,
-    // or failed while notifying peers. Check the token instead of treating an
-    // ambiguous transport result as proof that the session is still active.
     try {
       const revoked = await withMobileAuthRequestTimeout(async (signal) => {
         const response = await fetch(new URL("/v1/mobile-auth/session", session.apiUrl).toString(), {
@@ -557,32 +708,27 @@ async function revokeMobileCredential(session: MobileCredential): Promise<void> 
         return response.status === 401;
       });
       if (revoked) return;
-    } catch {
-      // Without confirmation, keep the credential available for another attempt.
-    }
+    } catch {}
     throw new Error(currentText().t("mobile.auth.error.signOutUnconfirmed"));
   }
 }
 
-// Serialize profile reads and writes so a foreground refresh cannot persist an older identity
-// after a successful edit. Credential revocation uses the independent storage queue.
-function serializeMobileProfile<T>(operation: () => Promise<T>): Promise<T> {
-  const result = mobileProfileTail.then(operation, operation);
-  mobileProfileTail = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  return result;
+function serialQueue() {
+  let tail = Promise.resolve();
+  return <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = tail.then(operation, operation);
+    tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
 }
 
-/**
- * One signed-in request to the account server. A 401 ends the session. A failed request throws the
- * account server's message, or `failure`. A body that `decode` refuses throws `failure` too.
- */
 export async function requestMobileAccount<T>(
   session: MobileSession,
   path: string,
-  init: { method?: "GET" | "POST"; body?: string; headers?: Record<string, string> },
+  init: { method?: "GET" | "POST" | "DELETE"; body?: string; headers?: Record<string, string> },
   decode: (value: unknown) => T | null,
   failure: string,
   timeoutMs?: number,
@@ -591,10 +737,9 @@ export async function requestMobileAccount<T>(
     async (signal) => {
       let response: Response;
       try {
-        response = await fetch(new URL(path, session.apiUrl).toString(), {
+        response = await fetchMobileAccount(session, path, {
           method: init.method ?? "GET",
           headers: {
-            Authorization: `Bearer ${session.sessionToken}`,
             ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
             ...init.headers,
           },
@@ -606,7 +751,7 @@ export async function requestMobileAccount<T>(
       }
       await checkMobileAuthorization(response, session);
       const body = await readResponseBody(response, signal).catch(() => null);
-      if (!response.ok) throw new Error(apiErrorMessage(body) ?? failure);
+      if (!response.ok) throw new MobileAccountRequestError(apiErrorMessage(body) ?? failure, response.status);
       const value = decode(body);
       if (value === null) throw new Error(failure);
       return value;
@@ -618,6 +763,7 @@ export async function requestMobileAccount<T>(
 
 async function checkMobileAuthorization(response: Response, session: MobileSession): Promise<void> {
   if (response.status !== 401) return;
+  forgetMobileAccountAccess(session.sessionToken);
   await deleteMobileSessionIfCurrent(session.sessionToken);
   throw new MobileSessionExpiredError();
 }
@@ -654,17 +800,27 @@ async function saveMobileSession(session: MobileSession): Promise<void> {
   await serializeMobileSessionStorage(() => LockedKeychain.setItemAsync(MOBILE_SESSION_KEY, JSON.stringify(session)));
 }
 
-async function saveMobileSessionIfCurrent(session: MobileSession): Promise<void> {
-  await serializeMobileSessionStorage(async () => {
+async function saveMobileSessionIfCurrent(session: MobileSession): Promise<MobileSession> {
+  return serializeMobileSessionStorage(async () => {
     const stored = await LockedKeychain.getItemAsync(MOBILE_SESSION_KEY);
-    if (!stored) return;
+    if (!stored) return session;
+    let saved: MobileSession;
     try {
-      if (decodeStoredMobileSession(JSON.parse(stored)).sessionToken !== session.sessionToken) return;
+      saved = decodeStoredMobileSession(JSON.parse(stored));
     } catch {
-      return;
+      return session;
     }
-    await LockedKeychain.setItemAsync(MOBILE_SESSION_KEY, JSON.stringify(session));
+    if (saved.sessionToken !== session.sessionToken) return session;
+    const updated = { ...session, user: withNewestFollowUpPreferences(session.user, saved.user) };
+    await LockedKeychain.setItemAsync(MOBILE_SESSION_KEY, JSON.stringify(updated));
+    return updated;
   });
+}
+
+function withNewestFollowUpPreferences(user: CentralAuthUser, saved: CentralAuthUser): CentralAuthUser {
+  const known = saved.followUpPreferences;
+  if (!known || user.id !== saved.id || (user.followUpPreferences?.revision ?? 0) >= known.revision) return user;
+  return { ...user, followUpPreferences: known };
 }
 
 async function deleteMobileSessionIfCurrent(sessionToken: string): Promise<void> {
@@ -673,20 +829,9 @@ async function deleteMobileSessionIfCurrent(sessionToken: string): Promise<void>
     if (!stored) return;
     try {
       if (decodeStoredMobileCredential(JSON.parse(stored)).sessionToken !== sessionToken) return;
-    } catch {
-      // Corrupt session data cannot represent a newer valid session while storage operations are serialized.
-    }
+    } catch {}
     await LockedKeychain.deleteItemAsync(MOBILE_SESSION_KEY);
   });
-}
-
-function serializeMobileSessionStorage<T>(operation: () => Promise<T>): Promise<T> {
-  const result = mobileSessionStorageTail.then(operation, operation);
-  mobileSessionStorageTail = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  return result;
 }
 
 async function mobileDeviceIdentity(): Promise<{
@@ -707,15 +852,14 @@ async function mobileDeviceIdentity(): Promise<{
   return { id, name: name || "Mobile device", platform };
 }
 
-/** A QR session must have a valid host. An email session has none. */
-function decodeMobileSession(value: unknown, apiUrl: string, emailSignIn: boolean): MobileSession {
+function decodeMobileSession(value: unknown, apiUrl: string, signIn: AccountSignIn | null): MobileSession {
   if (!isDynamicRecord(value) || !isString(value.sessionToken) || value.sessionToken.length > 512) {
     throw new Error("The account service returned an invalid mobile session.");
   }
   const user = decodeUser(value.user);
-  if (emailSignIn) {
+  if (signIn) {
     if (value.host !== undefined) throw new Error("The mobile session host is invalid.");
-    return { apiUrl, sessionToken: value.sessionToken, user, signIn: "email" };
+    return { apiUrl, sessionToken: value.sessionToken, user, signIn };
   }
   if (!isMobileConnectHostBinding(value.host)) throw new Error("The mobile session host is invalid.");
   return { apiUrl, sessionToken: value.sessionToken, user, host: value.host };
@@ -723,10 +867,11 @@ function decodeMobileSession(value: unknown, apiUrl: string, emailSignIn: boolea
 
 function decodeStoredMobileSession(value: unknown): MobileSession {
   const credential = decodeStoredMobileCredential(value);
-  return decodeMobileSession(value, credential.apiUrl, isDynamicRecord(value) && value.signIn === "email");
+  const signIn =
+    isDynamicRecord(value) && (value.signIn === "email" || value.signIn === "company") ? value.signIn : null;
+  return decodeMobileSession(value, credential.apiUrl, signIn);
 }
 
-// This minimal decoder is only for cleanup, never for restoring authentication.
 function decodeStoredMobileCredential(value: unknown): MobileCredential {
   if (
     !isDynamicRecord(value) ||
@@ -741,7 +886,6 @@ function decodeStoredMobileCredential(value: unknown): MobileCredential {
   return { apiUrl, sessionToken: value.sessionToken };
 }
 
-/** The Mobile Connect rule for an account service origin: HTTPS, or HTTP on a private network. */
 function normalizeAccountApiUrl(value: string): string | null {
   return (
     parseMobileConnectUrl(`openbot://mobile-connect?api=${encodeURIComponent(value)}&ticket=${"x".repeat(32)}`)
@@ -757,12 +901,20 @@ function decodeUser(value: unknown): CentralAuthUser {
   if (value.avatarUrl !== null && !isString(value.avatarUrl)) {
     throw new Error("The account service returned an invalid user.");
   }
-  // An older account service sends no answer; null means the user never answered.
   const analyticsEnabled = value.analyticsEnabled ?? null;
   if (analyticsEnabled !== null && !isBoolean(analyticsEnabled)) {
     throw new Error("The account service returned an invalid user.");
   }
-  return { id: value.id, email: value.email, name: value.name, avatarUrl: value.avatarUrl, analyticsEnabled };
+  const chatColor = isAvatarColor(value.chatColor) ? value.chatColor : null;
+  return {
+    id: value.id,
+    email: value.email,
+    name: value.name,
+    avatarUrl: value.avatarUrl,
+    analyticsEnabled,
+    ...decodeFollowUpPreferences(value.followUpPreferences),
+    chatColor,
+  };
 }
 
 function sameUser(left: CentralAuthUser, right: CentralAuthUser): boolean {
@@ -771,7 +923,9 @@ function sameUser(left: CentralAuthUser, right: CentralAuthUser): boolean {
     left.email === right.email &&
     left.name === right.name &&
     left.avatarUrl === right.avatarUrl &&
-    (left.analyticsEnabled ?? null) === (right.analyticsEnabled ?? null)
+    (left.analyticsEnabled ?? null) === (right.analyticsEnabled ?? null) &&
+    (left.chatColor ?? null) === (right.chatColor ?? null) &&
+    left.followUpPreferences?.revision === right.followUpPreferences?.revision
   );
 }
 

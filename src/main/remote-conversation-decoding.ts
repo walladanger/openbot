@@ -1,6 +1,3 @@
-// Agent conversations and member-to-member direct messages, as a host sends them.
-// See `remote-host-decoding.ts` for why the `FromHost` suffix exists and must not be merged away.
-
 import type {
   ConversationMessage,
   ConversationPage,
@@ -9,7 +6,6 @@ import type {
   ConversationWithReadState,
   DirectConversationPage,
   DirectConversationReadState,
-  DirectConversationSnapshot,
   DirectMessage,
   DirectThreadSummary,
 } from "@openbot/contracts/ipc";
@@ -52,18 +48,6 @@ function decodeDirectThreadSummary(value: unknown): DirectThreadSummary {
 export function decodeDirectThreadSummaries(value: unknown): DirectThreadSummary[] {
   if (!Array.isArray(value)) throw new Error("Invalid direct thread response.");
   return value.map(decodeDirectThreadSummary);
-}
-
-export function decodeDirectConversationSnapshot(value: unknown): DirectConversationSnapshot {
-  const record = decodeRecord(value, "direct conversation");
-  const readState = record.readState;
-  return {
-    threadId: requiredString(record, "threadId"),
-    otherMemberId: requiredString(record, "otherMemberId"),
-    messages: decodeDirectMessages(record.messages),
-    revision: requiredNumber(record, "revision"),
-    ...(readState === undefined ? {} : { readState: decodeDirectConversationReadState(readState) }),
-  };
 }
 
 export function decodeDirectConversationPage(value: unknown): DirectConversationPage {
@@ -171,7 +155,6 @@ function decodePageInfo(value: unknown): ConversationPage["pageInfo"] {
   return {
     hasOlder: requiredBoolean(record, "hasOlder"),
     olderCursor: nullableString(record, "olderCursor"),
-    // history-extent-v1: the host sends the unloaded length only when it was negotiated.
     ...optionalHistoryExtent(record),
   };
 }

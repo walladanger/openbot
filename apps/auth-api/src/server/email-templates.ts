@@ -1,19 +1,7 @@
 import type { BillingCurrency, BillingPlanId } from "@openbot/contracts/billing";
 import { LICENSE_DEVICES_PER_USER, type LicensePlan, type LicenseTier } from "@openbot/contracts/license";
+import { sourceText } from "@openbot/i18n/source-english";
 import { OPENBOT_DOWNLOAD_PAGE_LINKS, OPENBOT_LINKS } from "../lib/landing-links";
-
-// HTML and plain-text bodies for account email. Mail clients render HTML very differently, so the
-// markup keeps to what all of them share:
-// - Tables and inline styles only. Gmail and Outlook drop or limit `<style>`, so that block holds
-//   optional improvements (dark mode, narrow screens) and a client without it still gets the
-//   light layout.
-// - Outlook for Windows renders with Word: it ignores `max-width` and `border-radius` and padding
-//   on links, so `<!--[if mso]>` blocks give it a fixed-width frame and a VML button.
-// - Images are often blocked until the reader allows them, so the logo has styled alt text and no
-//   content is an image.
-// - Clients that force a dark theme (Outlook.com, Gmail apps) rewrite colours on their own; the
-//   `[data-ogsc]` rules answer Outlook.com, and the light palette inverts cleanly elsewhere.
-// Every message also carries the plain-text body, for clients and readers that do not show HTML.
 
 export interface RenderedEmail {
   subject: string;
@@ -34,6 +22,12 @@ export interface TeamInviteEmailInput {
   role: "admin" | "member";
 }
 
+export interface OwnerTransferEmailInput {
+  fromEmail: string;
+  serverName: string;
+  appUrl: string;
+}
+
 export interface ContactMessageEmailInput {
   name: string | null;
   email: string;
@@ -47,35 +41,26 @@ export interface WelcomeEmailInput {
   serverName: string;
 }
 
-/** The first payment of a license. */
 interface LicenseWelcomeEmailInput {
   plan: LicensePlan;
   users: number;
   currency: BillingCurrency;
-  /** The list price of one period, in minor units of `currency`. Null when a discount changes it. */
   amount: number | null;
-  /** The next payment, in milliseconds since the epoch. Null when no payment follows. */
   nextPaymentAt: number | null;
 }
 
-/** A renewal payment of a license that failed. */
 interface LicensePaymentFailedEmailInput {
   plan: LicensePlan;
   users: number;
   currency: BillingCurrency;
-  /** The unpaid amount, in minor units of `currency`. */
   amount: number;
-  /** Stripe's next try, in milliseconds since the epoch. Null when Stripe does not try again. */
   nextAttemptAt: number | null;
-  /** Stripe's page for the unpaid invoice. Null sends the user to the web app. */
   invoiceUrl: string | null;
 }
 
-/** A license that ended. */
 interface LicenseEndedEmailInput {
   plan: LicensePlan;
   users: number;
-  /** `unpaid` after the last failed try; `canceled` for a cancel, a refund, or a dispute. */
   reason: "unpaid" | "canceled";
 }
 
@@ -98,7 +83,6 @@ const FOOTER_LINKS = [
 ] as const;
 const FONT_STACK = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', Roboto, Helvetica, Arial, sans-serif";
 const MONO_STACK = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace";
-// Filler after the preheader, so a client's inbox preview does not continue into the body text.
 const PREHEADER_FILLER = "&#8199;&#65279;&#847; ".repeat(60);
 
 const COLOR = {
@@ -182,8 +166,47 @@ export function renderTeamInviteEmail(input: TeamInviteEmailInput): RenderedEmai
   };
 }
 
-// A message from the contact form on the site, to the team's own mailbox. The visitor wrote every
-// field, so the HTML escapes each one, and a reply goes to the visitor through `Reply-To`.
+export function renderOwnerTransferEmail(input: OwnerTransferEmailInput): RenderedEmail {
+  const serverName = input.serverName.trim();
+  const subject = `Take ownership of ${serverName} on OpenBot`;
+  const preheader = `${input.fromEmail} wants to make you the owner of ${serverName}.`;
+  const footer = "If you did not expect this email, you can ignore it. Nothing changes until you accept.";
+  return {
+    subject,
+    preheader,
+    text: textBody(
+      [
+        `${input.fromEmail} wants to make you the owner of ${serverName} on OpenBot.`,
+        "",
+        "Open OpenBot and sign in with this email address to accept or decline:",
+        input.appUrl,
+        "",
+        "When you accept, the server and its agents, routines and data become yours, and the previous owner loses access. Anyone who can still sign in to the computer that runs the server can use your OpenBot account, so change its passwords and SSH keys. The request expires after 7 days.",
+      ],
+      footer,
+    ),
+    html: renderLayout({
+      title: subject,
+      preheader,
+      body: [
+        heading(`Take ownership of ${escapeHtml(serverName)}`),
+        paragraph(
+          `<strong style="color:${COLOR.text};font-weight:600;">${escapeHtml(input.fromEmail)}</strong> wants to make you the owner of a server on OpenBot.`,
+        ),
+        paragraph(
+          "When you accept, the server and its agents, routines and data become yours, and the previous owner loses access. Anyone who can still sign in to the computer that runs the server can use your OpenBot account, so change its passwords and SSH keys.",
+        ),
+        button("Open OpenBot", input.appUrl),
+        paragraph("Sign in with this email address to accept or decline. The request expires after 7 days.", {
+          muted: true,
+        }),
+        linkFallback(input.appUrl),
+      ].join(""),
+      footer,
+    }),
+  };
+}
+
 export function renderContactMessageEmail(input: ContactMessageEmailInput): RenderedEmail {
   const sender = input.name ? `${input.name} <${input.email}>` : input.email;
   const fullSubject = `${input.topic} from ${input.name ?? input.email}`;
@@ -217,8 +240,61 @@ export function renderContactMessageEmail(input: ContactMessageEmailInput): Rend
   };
 }
 
-// Sent once to an account, when its first plan starts. Kamil signs it, and a reply goes to the
-// sending mailbox.
+const SERVER_READY_STYLES = `
+  .ob-faint, .ob-faint a { color: #68636d !important; }
+  @media (max-width: 520px) {
+    .ob-banner { padding: 26px 18px 26px 22px !important; }
+    .ob-title { font-size: 25px !important; line-height: 29px !important; margin-top: 18px !important; }
+  }
+  @media (prefers-color-scheme: dark) {
+    .ob-banner { background: #352a32 !important; background-image: linear-gradient(115deg,#30273f,#412e25) !important; }
+    .ob-faint, .ob-faint a { color: #aaa5ae !important; }
+  }
+  [data-ogsb] .ob-banner { background: #352a32 !important; }
+  [data-ogsc] .ob-faint, [data-ogsc] .ob-faint a { color: #aaa5ae !important; }
+`;
+
+export function renderServerReadyEmail(serverName: string): RenderedEmail {
+  const subject = sourceText("status.host.readyEmailSubject");
+  const title = sourceText("status.host.readyEmailTitle");
+  const name = serverName.trim();
+  const instructions = sourceText("status.host.readyEmailInstructions", { name });
+  const htmlInstructions = sourceText("status.host.readyEmailInstructions", {
+    name: `<strong dir="auto" style="display:inline-block;max-width:100%;color:${COLOR.text};">${escapeHtml(name)}</strong>`,
+  });
+  const open = sourceText("status.host.readyEmailOpen");
+  const help = sourceText("status.host.readyEmailHelp");
+  const footer = sourceText("status.host.readyEmailFooter");
+  const body = `<tr>
+          <td class="ob-banner" style="background:#fff1df;background-image:linear-gradient(115deg,#f5edff,#fff0e3 60%,#ffebc5);border-radius:20px 20px 0 0;padding:32px 26px 32px 36px;font-family:${FONT_STACK};">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;">
+              <tr>
+                <td valign="middle">
+                  <p class="ob-text" style="font-size:19px;line-height:26px;letter-spacing:-0.6px;font-weight:600;margin:0;color:${COLOR.text};"><img src="${LOGO_URL}" width="26" height="26" alt="" style="border:0;vertical-align:middle;border-radius:7px;">&nbsp;OpenBot</p>
+                  <h1 class="ob-title ob-text" style="font-size:32px;line-height:36px;font-weight:700;letter-spacing:-1px;margin:24px 0 0;color:#231e29;text-wrap:balance;">${escapeHtml(title)}</h1>
+                </td>
+                <td width="46%" align="right" valign="middle">
+                  <img src="${SITE_URL}/email/art-servers.png" width="192" height="142" alt="" style="display:block;width:100%;max-width:192px;height:auto;border:0;">
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td class="ob-card" style="background:${COLOR.card};border-radius:0 0 20px 20px;padding:30px 36px 32px;font-family:${FONT_STACK};word-break:break-word;overflow-wrap:anywhere;">
+            <p class="ob-text" style="margin:0 0 24px;color:#504c56;font-size:16px;line-height:25px;">${htmlInstructions}</p>
+            ${button(`${open} \u00a0→`, WEB_APP_URL)}
+            ${paragraph(escapeHtml(help), { muted: true, last: true })}
+          </td>
+        </tr>`;
+  return {
+    subject,
+    preheader: instructions,
+    text: textBody([subject, "", instructions, "", WEB_APP_URL, "", help], footer),
+    html: renderEmailPage({ title: subject, preheader: instructions, body, footer }, SERVER_READY_STYLES),
+  };
+}
+
 export function renderWelcomeEmail(input: WelcomeEmailInput): RenderedEmail {
   const serverName = input.serverName.trim();
   const planName = PLAN_NAMES[input.plan];
@@ -227,7 +303,7 @@ export function renderWelcomeEmail(input: WelcomeEmailInput): RenderedEmail {
   const reachOut =
     "I just wanted to personally say hello and let you know that if you run into any issues or have any feedback or suggestions - feel free to reach out to me directly by replying to this email.";
   const feedback =
-    "Every piece of feedback is incredibly valuable to us, especially as we’re still at an early stage and continuously improving the product.";
+    "Every piece of feedback is incredibly valuable to us. We ship updates almost every day, and your feedback shapes what comes next.";
   const footer = "You receive this email because you started an OpenBot subscription.";
   return {
     subject,
@@ -272,7 +348,6 @@ export function renderWelcomeEmail(input: WelcomeEmailInput): RenderedEmail {
   };
 }
 
-/** Each license email goes from the license sender, and a reply goes to that mailbox. */
 export function renderLicenseEmail(input: LicenseEmailInput): RenderedEmail {
   switch (input.kind) {
     case "welcome":
@@ -284,8 +359,6 @@ export function renderLicenseEmail(input: LicenseEmailInput): RenderedEmail {
   }
 }
 
-// Sent once for a license, at its first payment: at once for a paid Checkout, at the end of a free
-// trial for a trial. Kamil signs it.
 function renderLicenseWelcome(input: LicenseWelcomeEmailInput): RenderedEmail {
   const tierName = LICENSE_TIER_NAMES[input.plan.tier];
   const seats = `${input.users} seat${input.users === 1 ? "" : "s"}`;
@@ -342,8 +415,6 @@ function renderLicenseWelcome(input: LicenseWelcomeEmailInput): RenderedEmail {
   };
 }
 
-// Sent once for each unpaid renewal invoice, at its first failed try. Stripe tries again by itself, so
-// the license stays active until the last try fails.
 function renderLicensePaymentFailed(input: LicensePaymentFailedEmailInput): RenderedEmail {
   const tierName = LICENSE_TIER_NAMES[input.plan.tier];
   const subject = `Payment failed for your OpenBot ${tierName} license`;
@@ -401,7 +472,6 @@ function renderLicensePaymentFailed(input: LicensePaymentFailedEmailInput): Rend
   };
 }
 
-// Sent once when a license that had a payment ends. A trial that ends before its first payment gets none.
 function renderLicenseEnded(input: LicenseEndedEmailInput): RenderedEmail {
   const tierName = LICENSE_TIER_NAMES[input.plan.tier];
   const subject = `Your OpenBot ${tierName} license has ended`;
@@ -463,12 +533,10 @@ function licenseRows(plan: LicensePlan, users: number): [label: string, value: s
   ];
 }
 
-/** An amount in minor units, for example `€80.00`. */
 function formatAmount(amount: number, currency: BillingCurrency): string {
   return new Intl.NumberFormat("en", { style: "currency", currency: currency.toUpperCase() }).format(amount / 100);
 }
 
-/** A day in UTC, for example `2 Nov 2026`. */
 function formatDate(time: number): string {
   return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" }).format(time);
 }
@@ -495,6 +563,24 @@ interface LayoutInput {
 }
 
 function renderLayout(input: LayoutInput): string {
+  return renderEmailPage({
+    ...input,
+    body: `<tr>
+          <td style="padding:0 4px 20px;">
+            <a href="${SITE_URL}" style="text-decoration:none;">
+              <img src="${LOGO_URL}" width="32" height="32" alt="OpenBot" style="display:block;border:0;outline:none;border-radius:8px;font-family:${FONT_STACK};font-size:15px;font-weight:600;line-height:32px;color:${COLOR.text};">
+            </a>
+          </td>
+        </tr>
+        <tr>
+          <td class="ob-card" style="background:${COLOR.card};border:1px solid ${COLOR.border};border-radius:16px;padding:36px 36px 32px;font-family:${FONT_STACK};word-break:break-word;overflow-wrap:anywhere;">
+            ${input.body}
+          </td>
+        </tr>`,
+  });
+}
+
+function renderEmailPage(input: LayoutInput, styles = ""): string {
   return `<!doctype html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word">
 <head>
@@ -533,7 +619,7 @@ function renderLayout(input: LayoutInput): string {
   [data-ogsb] .ob-page { background: #141414 !important; }
   [data-ogsb] .ob-card { background: #1f1f1f !important; }
   [data-ogsb] .ob-code { background: #2a2433 !important; }
-</style>
+${styles}</style>
 </head>
 <body style="margin:0;padding:0;width:100%;background:${COLOR.page};-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
 <div style="display:none;max-height:0;max-width:0;overflow:hidden;opacity:0;mso-hide:all;font-size:1px;line-height:1px;">${escapeHtml(input.preheader)}${PREHEADER_FILLER}</div>
@@ -543,18 +629,7 @@ function renderLayout(input: LayoutInput): string {
     <td class="ob-outer" align="center" style="padding:48px 16px;">
       <!--[if mso]><table role="presentation" width="480" align="center" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;margin:0 auto;">
-        <tr>
-          <td style="padding:0 4px 20px;">
-            <a href="${SITE_URL}" style="text-decoration:none;">
-              <img src="${LOGO_URL}" width="32" height="32" alt="OpenBot" style="display:block;border:0;outline:none;border-radius:8px;font-family:${FONT_STACK};font-size:15px;font-weight:600;line-height:32px;color:${COLOR.text};">
-            </a>
-          </td>
-        </tr>
-        <tr>
-          <td class="ob-card" style="background:${COLOR.card};border:1px solid ${COLOR.border};border-radius:16px;padding:36px 36px 32px;font-family:${FONT_STACK};word-break:break-word;overflow-wrap:anywhere;">
-            ${input.body}
-          </td>
-        </tr>
+        ${input.body}
         <tr>
           <td class="ob-faint" style="padding:20px 4px 0;font-family:${FONT_STACK};font-size:12px;line-height:18px;color:${COLOR.faint};">
             <p style="margin:0 0 12px;">${escapeHtml(input.footer)}</p>
@@ -630,7 +705,7 @@ function linkFallback(url: string): string {
   return `<p class="ob-faint" style="margin:0;font-size:12px;line-height:18px;color:${COLOR.faint};">Button not working? Paste this link into your browser:<br><a href="${escapeHtml(url)}" style="color:${COLOR.faint};word-break:break-all;">${escapeHtml(url)}</a></p>`;
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")

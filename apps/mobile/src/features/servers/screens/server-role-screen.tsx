@@ -1,12 +1,16 @@
-import { AGENT_ACCESS_LEVELS, AGENT_ACCESS_ROLE_NAME_LIMIT, type AgentAccessLevel } from "@openbot/contracts/ipc";
-import type { MobileTextKey } from "@openbot/i18n/mobile";
-import { router, useLocalSearchParams } from "expo-router";
-import { usePreventRemove } from "expo-router/react-navigation";
+import { AGENT_ACCESS_LEVELS, type AgentAccessLevel, agentAccessRank } from "@openbot/contracts/ipc";
+import { router, Stack, useLocalSearchParams } from "expo-router";
 import { Typography } from "heroui-native";
-import { useRef, useState } from "react";
-import { Alert } from "react-native";
-import { useUniwind } from "uniwind";
+import { useState } from "react";
+import { I18nManager, Pressable, View } from "react-native";
+import { useCSSVariable, useUniwind } from "uniwind";
 import { BloubAvatar } from "@/features/agents/components/bloub-avatar";
+import { AccessLevelMenu } from "@/features/servers/components/access-level-menu";
+import { RoleHeaderActions } from "@/features/servers/components/role-header-actions";
+import { ServerLoadFailedView } from "@/features/servers/components/server-load-failed-view";
+import { ServerUnavailablePage } from "@/features/servers/components/server-unavailable-page";
+import { roleFolderGroups } from "@/features/servers/model/role-folders";
+import { AGENT_ACCESS_LEVEL_KEYS } from "@/features/servers/model/server-role";
 import { everyoneLevel, roleLevel, useServerRoles } from "@/features/servers/model/use-server-roles";
 import {
   SettingsContent,
@@ -14,25 +18,55 @@ import {
   SettingsRow,
   SettingsSection,
 } from "@/features/settings/components/settings-content";
-import { SettingsPicker } from "@/features/settings/components/settings-controls";
-import { SheetFormField } from "@/shared/components/sheet-form-field";
-import { SheetSaveAction } from "@/shared/components/sheet-save-action";
+import { useMobileWorkspaceSelector } from "@/features/workspace/context/mobile-workspace-context";
+import type { MobileAgent } from "@/features/workspace/model/workspace-types";
 import { haptics } from "@/shared/lib/haptics";
+import { showConfirmSheet } from "@/shared/lib/state-feedback";
 import { useText } from "@/shared/lib/text";
+import { ChevronDown, Folder } from "@/shared/ui/icons";
 
-const LEVEL_KEYS = {
-  none: "mobile.server.roles.level.none",
-  view: "mobile.server.roles.level.view",
-  chat: "mobile.server.roles.level.chat",
-  manage: "mobile.server.roles.level.manage",
-} as const satisfies Record<AgentAccessLevel, MobileTextKey>;
+const ROLE_LEVELS = AGENT_ACCESS_LEVELS.filter((level) => level !== "none");
 
-/**
- * Server sheet > Server settings > Roles > one role, or Everyone: the access that it gives to each agent.
- * Each level saves at once. A role also has its name, which saves with the header action, and Delete.
- */
+function FolderHeader({
+  name,
+  count,
+  open,
+  onToggle,
+}: {
+  name: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const { t } = useText();
+  const muted = String(useCSSVariable("--openbot-text-grouped-secondary"));
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={t("mobile.server.roles.folderLabel", { name, count })}
+      accessibilityState={{ expanded: open }}
+      className="min-h-8 flex-row items-center gap-1.5 self-start px-4"
+      hitSlop={8}
+      onPress={() => {
+        void haptics.selection();
+        onToggle();
+      }}
+    >
+      <Folder size={14} color={muted} />
+      <Typography type="body-xs" className="shrink text-grouped-secondary" numberOfLines={1}>
+        {t("mobile.server.roles.folder", { name, count })}
+      </Typography>
+      <ChevronDown
+        size={14}
+        color={muted}
+        style={{ transform: [{ rotate: open ? "0deg" : I18nManager.isRTL ? "90deg" : "-90deg" }] }}
+      />
+    </Pressable>
+  );
+}
+
 export function ServerRoleScreen() {
-  const { t, errorMessage } = useText();
+  const { t } = useText();
   const { theme } = useUniwind();
   const {
     serverId,
@@ -44,56 +78,43 @@ export function ServerRoleScreen() {
     everyone?: string;
   }>();
   const { available, roles, action, everyone, list, agents, save } = useServerRoles(serverId);
+  const layout = useMobileWorkspaceSelector(({ sidebarByServer }) => sidebarByServer[serverId]?.layout);
+  const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   const role = roleId ? list?.find((candidate) => candidate.id === roleId) : undefined;
-  const [draftName, setDraftName] = useState<string | undefined>();
-  const name = draftName ?? role?.name ?? "";
-  const trimmed = name.trim();
-  const dirty = Boolean(role) && draftName !== undefined && trimmed !== role?.name;
-  /** True after Delete: the page leaves without the question about the name. */
-  const leaving = useRef(false);
 
-  // Discard turns prevention off before it repeats the action, so the hook does not warn.
-  const [discarding, setDiscarding] = useState(false);
-  usePreventRemove(!discarding && dirty, ({ repeat }) => {
-    if (leaving.current) {
-      setDiscarding(true);
-      repeat();
-      return;
-    }
-    void haptics.notification("warning");
-    Alert.alert(t("mobile.agent.discard.title"), t("mobile.agent.discard.body"), [
-      { text: t("mobile.agent.discard.keepEditing"), style: "cancel" },
-      {
-        text: t("mobile.agent.discard.discard"),
-        style: "destructive",
-        onPress: () => {
-          setDiscarding(true);
-          repeat();
-        },
-      },
-    ]);
-  });
-
-  if (!available || !everyone || !list || !(role || everyonePage))
+  if (!available)
+    return <ServerUnavailablePage serverId={serverId} permits={(checks) => checks.canManageServerRoles(serverId)} />;
+  if ((!everyone || !list) && roles.isError)
+    return (
+      <SettingsContent>
+        <ServerLoadFailedView
+          title={t("mobile.server.roles.loadFailed")}
+          error={roles.error}
+          retrying={roles.isFetching}
+          onRetry={() => void roles.refetch()}
+        />
+      </SettingsContent>
+    );
+  if (!everyone || !list || !(role || everyonePage))
     return (
       <SettingsContent>
         <SettingsNote>
-          {!available
-            ? t("mobile.server.roles.unavailable")
-            : roles.isError
-              ? errorMessage(roles.error, t("mobile.server.roles.loadFailed"))
-              : !everyone || !list
-                ? t("mobile.server.roles.loading")
-                : t("mobile.server.roles.gone")}
+          {!everyone || !list ? t("mobile.server.roles.loading") : t("mobile.server.roles.gone")}
         </SettingsNote>
       </SettingsContent>
     );
 
   const title = role ? role.name : t("mobile.server.roles.everyone");
   const level = (agentId: string) => (role ? roleLevel(role, agentId) : everyoneLevel(everyone, agentId));
-  const setLevel = (agentId: string, next: AgentAccessLevel) => {
+  const assigned = agents.filter((agent) =>
+    role ? roleLevel(role, agent.id) !== "none" : everyoneLevel(everyone, agent.id) !== "manage",
+  );
+  const shownIds = new Set(assigned.map((agent) => agent.id));
+  const canAdd = agents.some(
+    (agent) => !shownIds.has(agent.id) && (!role || everyoneLevel(everyone, agent.id) !== "manage"),
+  );
+  const give = (agentId: string, next: AgentAccessLevel) => {
     if (next === level(agentId)) return;
-    void haptics.selection();
     void save((change) => {
       if (!role) {
         change.everyone[agentId] = next;
@@ -103,109 +124,150 @@ export function ServerRoleScreen() {
       if (target) target.agents[agentId] = next;
     });
   };
+  const groups = roleFolderGroups(assigned, layout);
+  const summary = t("mobile.server.roles.summary", {
+    members: role
+      ? t("mobile.server.roles.memberCount", { count: role.memberIds.length })
+      : t("mobile.server.roles.allMembers"),
+    agents: t("mobile.server.roles.agentCount", { count: assigned.length }),
+  });
+
+  const agentRow = (agent: MobileAgent) => {
+    const floor = role ? everyoneLevel(everyone, agent.id) : undefined;
+    const levels = role ? ROLE_LEVELS : AGENT_ACCESS_LEVELS;
+    return (
+      <SettingsRow
+        key={agent.id}
+        disclosure={false}
+        supportingText={
+          floor && floor !== "none"
+            ? t("mobile.server.roles.everyoneLevel", { level: t(AGENT_ACCESS_LEVEL_KEYS[floor]) })
+            : undefined
+        }
+        leading={
+          <BloubAvatar
+            agentId={agent.id}
+            serverId={agent.serverId}
+            hue={agent.avatarHue}
+            color={agent.avatarColor}
+            seed={agent.avatarSeed}
+            size={36}
+            animateIdle={false}
+          />
+        }
+        trailing={
+          <AccessLevelMenu
+            value={level(agent.id)}
+            options={levels.map((option) => ({
+              value: option,
+              label: t(AGENT_ACCESS_LEVEL_KEYS[option]),
+              disabled: floor !== undefined && agentAccessRank(option) <= agentAccessRank(floor),
+            }))}
+            enabled={!action.isPending}
+            dark={theme === "dark"}
+            label={t("mobile.server.roles.agentLevel", { role: title, agent: agent.name })}
+            extra={
+              role
+                ? {
+                    label: t("mobile.server.roles.removeAgent", { role: role.name }),
+                    onPress: () => give(agent.id, "none"),
+                  }
+                : undefined
+            }
+            onChange={(next) => give(agent.id, next)}
+          />
+        }
+      >
+        <Typography.Paragraph numberOfLines={1}>{agent.name}</Typography.Paragraph>
+      </SettingsRow>
+    );
+  };
 
   return (
     <SettingsContent>
-      {role ? (
-        <>
-          <SheetFormField
-            label={t("mobile.server.roles.name")}
-            autoCapitalize="words"
-            maxLength={AGENT_ACCESS_ROLE_NAME_LIMIT}
-            value={name}
-            editable={!action.isPending}
-            onChangeText={setDraftName}
-          />
-          <SheetSaveAction
-            dirty={dirty}
-            canSave={trimmed.length > 0}
-            pending={action.isPending}
-            onSave={() =>
-              void save((change) => {
-                const target = change.roles.find((candidate) => candidate.id === role.id);
-                if (target) target.name = trimmed;
-              }).then((saved) => {
-                if (saved) setDraftName(undefined);
-              })
-            }
-          />
-        </>
-      ) : null}
-      <SettingsSection
-        title={t("mobile.server.roles.agents")}
-        footer={
-          action.error
-            ? errorMessage(action.error, t("mobile.server.roles.saveFailed"))
-            : t(role ? "mobile.server.roles.roleHint" : "mobile.server.roles.everyoneHint")
+      <Stack.Screen options={{ title }} />
+      <RoleHeaderActions
+        canAdd={canAdd}
+        disabled={action.isPending}
+        onAdd={() =>
+          router.push({
+            pathname: "/server-settings/role-agents",
+            params: role ? { serverId, roleId: role.id } : { serverId, everyone: "1" },
+          })
         }
-      >
-        {agents.length === 0 ? (
-          <SettingsRow disclosure={false}>
-            <Typography.Paragraph className="text-grouped-secondary">
-              {t("mobile.server.roles.noAgents")}
+        menu={
+          role
+            ? {
+                roleName: role.name,
+                onRename: () =>
+                  router.push({ pathname: "/server-settings/role-name", params: { serverId, roleId: role.id } }),
+                onDelete: () =>
+                  showConfirmSheet(
+                    t("mobile.server.roles.deleteTitle", { name: role.name }),
+                    t("mobile.server.roles.deleteBody"),
+                    [
+                      { text: t("common.cancel"), style: "cancel" },
+                      {
+                        text: t("mobile.server.roles.delete"),
+                        style: "destructive",
+                        onPress: () =>
+                          void save((change) => {
+                            change.roles = change.roles.filter((candidate) => candidate.id !== role.id);
+                          }).then((deleted) => {
+                            if (deleted) router.back();
+                          }),
+                      },
+                    ],
+                  ),
+              }
+            : null
+        }
+      />
+      <SettingsNote>{summary}</SettingsNote>
+      {role ? null : (
+        <SettingsSection footer={t("mobile.server.roles.everyoneHint")}>
+          <SettingsRow disclosure={false} value={t(AGENT_ACCESS_LEVEL_KEYS.manage)}>
+            <Typography.Paragraph>
+              {t("mobile.server.roles.otherAgents", { count: agents.length - assigned.length })}
             </Typography.Paragraph>
           </SettingsRow>
-        ) : null}
-        {agents.map((agent) => (
-          <SettingsRow
-            key={agent.id}
-            disclosure={false}
-            leading={
-              <BloubAvatar
-                agentId={agent.id}
-                serverId={agent.serverId}
-                hue={agent.avatarHue}
-                seed={agent.avatarSeed}
-                size={36}
-                animateIdle={false}
-              />
-            }
-            trailing={
-              <SettingsPicker
-                value={level(agent.id)}
-                options={AGENT_ACCESS_LEVELS.map((value) => ({ value, label: t(LEVEL_KEYS[value]) }))}
-                enabled={!action.isPending}
-                dark={theme === "dark"}
-                label={t("mobile.server.roles.agentLevel", { role: title, agent: agent.name })}
-                onChange={(next) => setLevel(agent.id, next)}
-              />
-            }
-          >
-            <Typography.Paragraph numberOfLines={1}>{agent.name}</Typography.Paragraph>
-          </SettingsRow>
-        ))}
-      </SettingsSection>
-      {role ? (
-        <SettingsSection>
-          <SettingsRow
-            disclosure={false}
-            disabled={action.isPending}
-            onPress={() =>
-              Alert.alert(
-                t("mobile.server.roles.deleteTitle", { name: role.name }),
-                t("mobile.server.roles.deleteBody"),
-                [
-                  { text: t("common.cancel"), style: "cancel" },
-                  {
-                    text: t("mobile.server.roles.delete"),
-                    style: "destructive",
-                    onPress: () =>
-                      void save((change) => {
-                        change.roles = change.roles.filter((candidate) => candidate.id !== role.id);
-                      }).then((deleted) => {
-                        if (!deleted) return;
-                        leaving.current = true;
-                        router.back();
-                      }),
-                  },
-                ],
-              )
-            }
-          >
-            <Typography.Paragraph className="text-danger-text">{t("mobile.server.roles.delete")}</Typography.Paragraph>
+        </SettingsSection>
+      )}
+      {groups.length === 0 ? (
+        <SettingsSection title={t("mobile.server.roles.agents")}>
+          <SettingsRow disclosure={false}>
+            <Typography.Paragraph className="text-grouped-secondary">
+              {t(role ? "mobile.server.roles.noRoleAgents" : "mobile.server.roles.noEveryoneAgents")}
+            </Typography.Paragraph>
           </SettingsRow>
         </SettingsSection>
       ) : null}
+      {groups.map((group) => {
+        if (group.name === null)
+          return (
+            <SettingsSection key={group.id} title={t("mobile.server.roles.agents")}>
+              {group.agents.map(agentRow)}
+            </SettingsSection>
+          );
+        const open = !closed.has(group.id);
+        return (
+          <View key={group.id} className="gap-2">
+            <FolderHeader
+              name={group.name}
+              count={group.agents.length}
+              open={open}
+              onToggle={() => {
+                const next = new Set(closed);
+                if (open) next.add(group.id);
+                else next.delete(group.id);
+                setClosed(next);
+              }}
+            />
+            {open ? <SettingsSection>{group.agents.map(agentRow)}</SettingsSection> : null}
+          </View>
+        );
+      })}
+      {role ? <SettingsNote>{t("mobile.server.roles.memberHint")}</SettingsNote> : null}
     </SettingsContent>
   );
 }

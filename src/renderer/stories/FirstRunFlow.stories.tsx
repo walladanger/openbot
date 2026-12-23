@@ -1,23 +1,31 @@
-import type { AgentProviderId, AppSetupState } from "@openbot/contracts/ipc";
+import { type AgentProviderId, type AppSetupState, LOCAL_SERVER_ID } from "@openbot/contracts/ipc";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { accountPort } from "../src/features/account/account-port";
+import { FirstRunChat } from "../src/features/onboarding/FirstRunChat";
 import { FirstRunFlow, type FirstRunFlowProps } from "../src/features/onboarding/FirstRunFlow";
 import { FakeProviderDownloads, lazyProviderAgentStatus, MockedOnboardingApi } from "./onboarding-fixture";
 
 const setupState: AppSetupState = { completed: false, preferredProvider: null, preferredModel: null };
+const mobileConnect = {
+  onCreateMobileConnect: () => accountPort().auth.createMobileConnect(),
+  onCancelMobileConnect: () => accountPort().auth.cancelMobileConnect(),
+  onListMobileConnectedDevices: () => accountPort().auth.listMobileConnectedDevices(LOCAL_SERVER_ID),
+};
 
-/**
- * A new computer: nothing is downloaded. OpenCode downloads when first run opens, and "Start free"
- * starts it while the user reads the next step. A plan provider downloads and then opens its
- * sign-in. The computer step asks for both permissions.
- */
-function NewComputerFirstRun(props: { args: FirstRunFlowProps; downloaded?: boolean; tickMs?: number }) {
+function NewComputerFirstRun(props: {
+  args: FirstRunFlowProps;
+  downloaded?: boolean;
+  failOnce?: AgentProviderId;
+  tickMs?: number;
+}) {
   return (
     <FakeProviderDownloads
       downloaded={props.downloaded}
+      failOnce={props.failOnce}
       tickMs={props.tickMs}
       render={(fake) => (
-        <MockedOnboardingApi permissions>
+        <MockedOnboardingApi>
           <FirstRunFlow {...props.args} {...fake} />
         </MockedOnboardingApi>
       )}
@@ -28,9 +36,11 @@ function NewComputerFirstRun(props: { args: FirstRunFlowProps; downloaded?: bool
 const args: FirstRunFlowProps = {
   state: setupState,
   agentStatus: lazyProviderAgentStatus,
-  platform: "darwin",
+  crmAvailable: true,
+  routinesAvailable: true,
   onSave: fn(async (_provider: AgentProviderId) => undefined),
   onAnalyticsChoice: fn(),
+  mobileConnect,
   onAddCustomProvider: fn(async () => "restarted" as const),
   customProviders: [],
 };
@@ -56,42 +66,73 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** One question: start free now, or connect a plan. */
-export const Choice: Story = {};
+export const SubscriptionQuestion: Story = {};
 
-export const ChoiceNarrow: Story = {
+export const MeetOpenBot: Story = {
+  render: () => (
+    <MockedOnboardingApi>
+      <FirstRunChat
+        initialName=""
+        mobileConnect={mobileConnect}
+        emailAvailable
+        crmAvailable
+        routinesAvailable
+        busy={false}
+        error=""
+        reference={null}
+        onBack={fn()}
+        onFinish={fn()}
+      />
+    </MockedOnboardingApi>
+  ),
+};
+
+export const SubscriptionQuestionNarrow: Story = {
   globals: { viewport: "onboardingNarrow" },
 };
 
-/**
- * Not macOS, so there is no computer step. "Start free" waits on the first screen until OpenCode
- * is ready, then opens the app.
- */
-export const ChoiceWithoutComputerStep: Story = {
-  args: { platform: "linux" },
+export const LimitedAccess: Story = {
+  args: { crmAvailable: false, routinesAvailable: false },
 };
 
-/**
- * "Use your … plan": ChatGPT, Claude and Grok are downloaded, so the plan step only connects.
- * OpenCode is not in the list; "Start free instead" leaves the plan step.
- */
 export const SubscriptionPath: Story = {
   render: (storyArgs) => <NewComputerFirstRun args={storyArgs} downloaded />,
 };
 
-/**
- * OpenCode downloads slowly. Press "Start free", then "Open OpenBot" at once: the button waits,
- * says why, and opens the app when OpenCode is ready.
- */
 export const FreeStillDownloading: Story = {
   render: (storyArgs) => <NewComputerFirstRun args={storyArgs} tickMs={600} />,
 };
 
-/** Setup cannot be saved, so the last step shows the error and keeps the button. */
+export const FreeDownloadFails: Story = {
+  render: (storyArgs) => <NewComputerFirstRun args={storyArgs} failOnce="opencode" />,
+};
+
 export const FinishFails: Story = {
   args: {
     onSave: fn(async () => {
       throw new Error("The settings file is read-only.");
+    }),
+  },
+};
+
+const ACCOUNT_SERVERS: NonNullable<FirstRunFlowProps["existingServers"]> = [
+  { id: "host-7f3a91c2", name: "MacBook-Pro", state: "online", logoUrl: null },
+  { id: "host-0b6d44e8", name: "MacBook-Air", state: "offline", logoUrl: null },
+  { id: "host-52c9e0aa", name: "Research server on a Hetzner VPS in Falkenstein", state: "connecting", logoUrl: null },
+];
+
+export const ExistingServers: Story = {
+  args: {
+    existingServers: ACCOUNT_SERVERS,
+    onOpenServer: fn(async () => new Promise<boolean>(() => undefined)),
+  },
+};
+
+export const ExistingServerOpenFails: Story = {
+  args: {
+    existingServers: ACCOUNT_SERVERS,
+    onOpenServer: fn(async () => {
+      throw new Error("The server did not answer.");
     }),
   },
 };

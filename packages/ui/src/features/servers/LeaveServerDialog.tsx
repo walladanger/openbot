@@ -27,23 +27,16 @@ const LEAVE_TEXT = {
   },
 } as const;
 
-/**
- * Asks before the user leaves a joined server, or deletes a server on this computer. A failed leave
- * stays in the dialog. The dialog closes when `onLeave` resolves.
- */
 export function LeaveServerDialog(props: {
-  server: Pick<ServerSummary, "name"> | null;
+  server: (Pick<ServerSummary, "name"> & Partial<Pick<ServerSummary, "kind">>) | null;
   onClose: () => void;
   removeOwned?: boolean;
-  /** A server on this computer: the action deletes it and moves its data to the trash. */
   deleteLocal?: boolean;
   onLeave: () => Promise<void>;
-  /** The element that opened the dialog. A menu item is gone when the dialog closes. */
   restoreFocusTarget?: HTMLElement | null | undefined;
 }) {
   const { t, errorMessage } = useText();
   const [error, setError] = createSignal<string | null>(null);
-  // The server can leave the list while the dialog is open, so the next open starts without an error.
   createEffect(
     () => props.server !== null,
     (open) => {
@@ -61,15 +54,20 @@ export function LeaveServerDialog(props: {
       initialFocus="cancel"
       restoreFocusTarget={props.restoreFocusTarget}
       title={t(LEAVE_TEXT[mode()].title, { name: props.server?.name ?? "" })}
-      description={t(LEAVE_TEXT[mode()].description)}
+      description={
+        props.deleteLocal && props.server?.kind === "local"
+          ? t("server.local.deleteDefaultDescription")
+          : t(LEAVE_TEXT[mode()].description)
+      }
       confirmLabel={t(LEAVE_TEXT[mode()].confirm)}
       pendingLabel={t(LEAVE_TEXT[mode()].pending)}
       error={error() ?? undefined}
       onCancel={close}
       onConfirm={async () => {
-        // Read now: a successful leave takes the server out of the list.
         const name = props.server?.name ?? "";
+        const restarting = props.deleteLocal && props.server?.kind === "local";
         const done = LEAVE_TEXT[mode()].done;
+        const removed = mode() === "remove";
         setError(null);
         try {
           await props.onLeave();
@@ -78,7 +76,8 @@ export function LeaveServerDialog(props: {
           return;
         }
         close();
-        toast.success(t(done, { name }));
+        if (!restarting)
+          toast.success(t(done, { name }), removed ? { description: t("server.settings.removedDescription") } : {});
       }}
     />
   );

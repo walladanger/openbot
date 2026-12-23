@@ -1,15 +1,3 @@
-// End-to-end check of `openbot-instance backup`, `verify`, `restore` and `backups`
-// (docs/docker.md#backups). It runs the real script as root in a privileged Docker-in-Docker
-// container, with a loop-mounted ext4 data disk, as on a host of `docker/instances`. The instance is
-// a small stand-in container with the release label of an OpenBot image, not the OpenBot image: the
-// check is of the script, its archive and its failure paths. The data has an `openbot.db` of the
-// latest schema and a shared tables database, which the verification opens with sqlite3.
-//
-//   bun scripts/instance-backup-e2e.ts
-//
-// It needs Docker and network access for the images and the Alpine packages. The report is
-// `.openbot-build/instance-backup-e2e/report.json`.
-
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -36,7 +24,6 @@ function run(command: string, args: string[], input?: string): Run {
   return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
 
-/** A shell command as root in the Docker-in-Docker container. */
 function shell(command: string): Run {
   return run("docker", ["exec", "--interactive", dind, "bash", "-euo", "pipefail", "-c", command]);
 }
@@ -69,7 +56,6 @@ function summary(result: Run): string {
   return `exit ${result.status}: ${(result.stderr || result.stdout).trim().split("\n").slice(-4).join(" | ")}`;
 }
 
-/** The data of one instance: the database, shared tables, keyring, a workspace and an attachment. */
 async function writeFixture(root: string): Promise<void> {
   const config = join(root, ".config/OpenBot");
   const shared = join(root, "OpenBot/Shared/Data");
@@ -80,39 +66,48 @@ async function writeFixture(root: string): Promise<void> {
   await mkdir(join(root, "OpenBot/Agents/E2E"), { recursive: true });
 
   const now = new Date().toISOString();
-  const db = new DatabaseSync(join(config, "openbot.db"));
-  try {
+  const prepare = (filename: string, seed: (connection: DatabaseSync) => void) => {
+    const connection = new DatabaseSync(filename);
+    try {
+      seed(connection);
+      const row = connection.prepare("PRAGMA quick_check").get();
+      if (row?.quick_check !== "ok") throw new Error("The backup fixture is not a valid database.");
+    } finally {
+      connection.close();
+    }
+  };
+  prepare(join(config, "openbot.db"), (db) => {
     migrateOpenBotDatabase(db);
-    db.prepare(
-      "INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, sort_order, agent_json, last_event_sequence) VALUES (?, ?, 'test', ?, 0, ?, 1)",
-    ).run(agentId, "thread-e2e-1", now, JSON.stringify({ id: agentId, name: "E2E" }));
-    db.prepare(
-      "INSERT INTO projection_threads (thread_id, agent_id, title, created_at, updated_at, last_event_sequence) VALUES ('thread-e2e-1', ?, 'E2E', ?, ?, 1)",
-    ).run(agentId, now, now);
-    db.prepare(
-      "INSERT INTO projection_thread_messages (thread_id, message_id, author, status, created_at, ordinal, message_json, last_event_sequence) VALUES ('thread-e2e-1', 'message-1', 'user', 'complete', ?, 0, '{}', 1)",
-    ).run(now);
-    db.prepare(
-      "INSERT INTO projection_agent_memories (memory_id, agent_id, text, normalized_text, origin, created_at, updated_at, last_event_sequence) VALUES ('memory-1', ?, 'The user likes tea.', 'the user likes tea.', 'manual', ?, ?, 1)",
-    ).run(agentId, now, now);
-  } finally {
-    db.close();
-  }
-
-  const tables = new DatabaseSync(join(shared, "agent-data.db"));
-  try {
-    tables.exec(
-      "CREATE TABLE openbot_metadata (table_name TEXT PRIMARY KEY, owner_agent_id TEXT NOT NULL, created_at TEXT NOT NULL)",
-    );
-    tables.exec("CREATE TABLE contacts (name TEXT, email TEXT)");
-    tables.exec("INSERT INTO contacts VALUES ('Ada', 'ada@example.com')");
-    tables.exec("CREATE TABLE tasks (title TEXT)");
-    tables.prepare("INSERT INTO openbot_metadata VALUES ('contacts', ?, ?)").run(agentId, now);
-    // An owner that is not an agent: verification reports it as a warning.
-    tables.prepare("INSERT INTO openbot_metadata VALUES ('tasks', 'agent-removed', ?)").run(now);
-  } finally {
-    tables.close();
-  }
+    const thread = "check-restore";
+    const memory = "Use metric units.";
+    db.prepare(`INSERT INTO projection_agents
+      (agent_id, agent_json, model, sort_order, updated_at, thread_id, last_event_sequence)
+      VALUES (?, ?, 'test', 0, ?, ?, 1)`).run(agentId, JSON.stringify({ name: "E2E", id: agentId }), now, thread);
+    db.prepare(`INSERT INTO projection_threads
+      (agent_id,thread_id,created_at,updated_at,title,last_event_sequence)
+      VALUES (?,?,?,?,'E2E',1)`).run(agentId, thread, now, now);
+    db.prepare(`INSERT INTO projection_thread_messages
+      (thread_id,created_at,author,message_id,message_json,status,ordinal,last_event_sequence)
+      VALUES (?,?,'user','backup-request','{}','complete',0,1)`).run(thread, now);
+    db.prepare(`INSERT INTO projection_agent_memories
+      (agent_id,memory_id,created_at,updated_at,origin,text,normalized_text,last_event_sequence)
+      VALUES (?,'metric',?,?,'manual',?,?,1)`).run(agentId, now, now, memory, memory.toLowerCase());
+  });
+  prepare(join(shared, "agent-data.db"), (db) => {
+    db.exec(`
+      CREATE TABLE openbot_metadata (
+        table_name TEXT PRIMARY KEY,
+        owner_agent_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE tasks (title TEXT);
+      CREATE TABLE contacts (name TEXT, email TEXT);
+      INSERT INTO contacts (name,email) VALUES ('Robin','robin@example.org');
+    `);
+    const register = db.prepare("INSERT INTO openbot_metadata(table_name,created_at,owner_agent_id) VALUES (?,?,?)");
+    register.run("contacts", now, agentId);
+    register.run("tasks", now, "agent-removed");
+  });
 
   await writeFile(join(root, ".local/share/keyrings/login.keyring"), randomBytes(512));
   await writeFile(join(root, ".config/openbot-container/keyring-password"), randomBytes(32).toString("hex"), {
@@ -122,14 +117,95 @@ async function writeFixture(root: string): Promise<void> {
   await writeFile(join(root, "OpenBot/Agents/E2E/attachment.bin"), randomBytes(256 * 1024));
 }
 
-// The stand-in for the OpenBot image: it has the release label, runs as UID 1000, and writes a file
-// when it gets the stop signal, as OpenBot closes its database.
 const standIn = `FROM alpine:3.22
 LABEL org.opencontainers.image.version=0.40.0
 RUN printf '#!/bin/sh\\ntrap "date > /data/.e2e-clean-stop; exit 0" TERM\\ndate >> /data/.e2e-starts\\nwhile true; do sleep 1 & wait $!; done\\n' >/app && chmod 0755 /app
 USER 1000:1000
 ENTRYPOINT ["/app"]
 `;
+
+function liveFiles() {
+  const paths = [
+    ".config/OpenBot/openbot.db",
+    "OpenBot/Shared/Data/agent-data.db",
+    "OpenBot/Agents/E2E/notes.md",
+    "OpenBot/Agents/E2E/attachment.bin",
+    ".local/share/keyrings/login.keyring",
+    ".config/openbot-container/keyring-password",
+    ".e2e-starts",
+    ".e2e-clean-stop",
+  ];
+  const output = must(`cd ${data} && sha256sum ${paths.join(" ")}`);
+  if (output.split("\n").length !== paths.length) throw new Error("The file list is incomplete.");
+  return createHash("sha256").update(output).digest("hex");
+}
+
+function checkDamagedDatabase(path: string, reason: RegExp) {
+  const previous = completeBackups();
+  const verification = () => must("sha256sum /srv/openbot/main/backup-status/verify-success.json");
+  const success = verification();
+  const file = `${data}/${path}`;
+  const healthy = "/root/original.sqlite";
+  must(`cp -p ${file} ${healthy}`);
+  let backup: Run;
+  try {
+    must(`printf 'broken sqlite header' > ${file}`);
+    backup = instance("backup", "main");
+  } finally {
+    must(`mv ${healthy} ${file}`);
+  }
+  const copies = completeBackups();
+  const [id] = copies.filter((name) => !previous.includes(name));
+  if (!id || !/^[a-zA-Z0-9._-]+Z$/u.test(id)) throw new Error("The test backup is missing.");
+  const folder = `/backups/main/${id}`;
+  const sealed = shell(`cd ${folder} && test ! -e verified.json && sha256sum --strict --quiet --check SHA256SUMS`);
+  check(
+    `Back up ${path} with valid checksums before verification`,
+    backup.status === 0 && sealed.status === 0 && copies.length === previous.length + 1,
+    summary(backup),
+  );
+  const before = liveFiles();
+  const active = running();
+  const refusal = instance("restore", "main", id, "--replace");
+  check(
+    `Reject ${path} before the stop command`,
+    refusal.status > 0 && reason.test(refusal.stderr) && !refusal.stdout.includes("Stopping openbot-main"),
+    summary(refusal),
+  );
+  const after = liveFiles();
+  const stillActive = running();
+  check(
+    `Keep all live files after refusing ${path}`,
+    active && stillActive && before === after,
+    JSON.stringify({ before, after, active, stillActive }),
+  );
+  const residue = [
+    must(`find ${data} -maxdepth 1 -name '.openbot-restore*' -print`),
+    must(`find ${data} -maxdepth 1 -name '.openbot-replaced*' -print`),
+    must("find /var/tmp -maxdepth 1 -name 'openbot-verify.*' -print"),
+  ].filter(Boolean);
+  const remaining = completeBackups();
+  check(
+    `Keep the rejected backup of ${path} and clear the scratch directories`,
+    residue.length === 0 && remaining.length === copies.length && copies.every((copy) => remaining.includes(copy)),
+    JSON.stringify({ left: residue.length, backups: remaining.length }),
+  );
+  const recorded = instance("backups", "main", "--json");
+  const status = JSON.parse(recorded.stdout);
+  const attempt = status["verify-attempt"];
+  const preserved = success === verification();
+  check(
+    `Record the verification failure for ${path} and retain the prior success`,
+    recorded.status === 1 &&
+      status.lastVerify === "failed" &&
+      attempt?.result === "failed" &&
+      reason.test(attempt.error ?? "") &&
+      status["verify-success"]?.result === "ok" &&
+      preserved,
+    JSON.stringify({ lastVerify: status.lastVerify, preserved }),
+  );
+  must(`rm -rf ${folder}`);
+}
 
 async function main(): Promise<void> {
   await mkdir(reportRoot, { recursive: true });
@@ -138,8 +214,6 @@ async function main(): Promise<void> {
     await writeFixture(fixture);
     const started = run("docker", ["run", "--detach", "--privileged", "--name", dind, "docker:28-dind"]);
     if (started.status !== 0) throw new Error(`Docker-in-Docker did not start: ${started.stderr}`);
-    // The daemon in the container is ready when `docker info` answers.
-    // Alpine has no bash before the packages are installed.
     const ready = run("docker", [
       "exec",
       dind,
@@ -165,21 +239,24 @@ async function main(): Promise<void> {
       "gzip",
     ]);
     if (packages.status !== 0) throw new Error(`The packages did not install: ${packages.stderr}`);
-    const scriptsCopied = run("docker", ["cp", resolve("docker"), `${dind}:/opt/openbot-docker`]);
-    if (scriptsCopied.status !== 0) throw new Error(`The instance scripts did not copy: ${scriptsCopied.stderr}`);
-    const fixtureCopied = run("docker", ["cp", `${fixture}/.`, `${dind}:/fixture`]);
-    if (fixtureCopied.status !== 0) throw new Error(`The instance fixture did not copy: ${fixtureCopied.stderr}`);
+    const inputs = new Map([
+      [resolve("docker"), "/opt/openbot-docker"],
+      [`${fixture}/.`, "/fixture"],
+    ]);
+    for (const [source, target] of inputs) {
+      const transfer = run("docker", ["cp", source, `${dind}:${target}`]);
+      if (transfer.status) throw new Error(`Cannot copy the input to ${target}. ${transfer.stderr}`);
+    }
     must(`mkdir -p /stand-in && cat >/stand-in/Dockerfile <<'EOF'\n${standIn}EOF`);
-    must("docker build --quiet --tag ghcr.io/nightly-labs/openbot:latest /stand-in >/dev/null");
+    must("docker build --quiet --tag ghcr.io/openbot-hub/openbot:latest /stand-in >/dev/null");
 
-    // The layout of `openbot-instance create`, without systemd: an ext4 image mounted as /data.
     must(`mkdir -p /srv/openbot/main/data /backups
       fallocate --length 256M /srv/openbot/main/data.img
       mkfs.ext4 -q -m 0 /srv/openbot/main/data.img
       mount -o loop /srv/openbot/main/data.img ${data}
       cp -a /fixture/. ${data}/ && chown -R 1000:1000 ${data} && chmod 0700 ${data}
       printf 'OPENBOT_NAME=main\\nOPENBOT_CPUS=1\\nOPENBOT_MEM=1g\\nOPENBOT_DISK=256M\\nOPENBOT_BACKUP_DIR=/backups\\nOPENBOT_BACKUP_KEEP=2\\nOPENBOT_BACKUP_MAX_AGE=24\\n' >/opt/openbot-docker/instances/main.env
-      docker run --detach --name openbot-main --stop-timeout 20 -v ${data}:/data ghcr.io/nightly-labs/openbot:latest >/dev/null`);
+      docker run --detach --name openbot-main --stop-timeout 20 -v ${data}:/data ghcr.io/openbot-hub/openbot:latest >/dev/null`);
     const dataHash = must(`sha256sum ${data}/.config/OpenBot/openbot.db | cut -d ' ' -f 1`);
 
     let result = instance("backups", "main");
@@ -238,87 +315,9 @@ async function main(): Promise<void> {
       summary(result),
     );
 
-    // A real backup without --verify can have consistent checksums and invalid SQLite bytes.
-    // Keep both database paths covered by the existing verifier. Reference warnings stay warnings.
-    const invalidSources = [
-      {
-        name: "main database",
-        path: ".config/OpenBot/openbot.db",
-        error: /OpenBot cannot open openbot\.db|openbot\.db is damaged/,
-      },
-      {
-        name: "shared database",
-        path: "OpenBot/Shared/Data/agent-data.db",
-        error: /shared tables cannot open|shared tables are damaged/,
-      },
-    ];
-    for (const source of invalidSources) {
-      const beforeInvalid = completeBackups();
-      const successHash = must("sha256sum /srv/openbot/main/backup-status/verify-success.json | cut -d ' ' -f 1");
-      must(
-        `cp -a ${data}/${source.path} /root/e2e-healthy-database && printf 'not a SQLite database\n' > ${data}/${source.path}`,
-      );
-      const invalidResult = instance("backup", "main");
-      must(`mv /root/e2e-healthy-database ${data}/${source.path}`);
-      const invalidBackup = completeBackups().find((name) => !beforeInvalid.includes(name)) ?? "";
-      if (!invalidBackup) throw new Error(`The invalid ${source.name} backup was not created.`);
-      check(
-        `an unverified backup saves invalid ${source.name} bytes with valid checksums`,
-        invalidResult.status === 0 &&
-          completeBackups().length === beforeInvalid.length + 1 &&
-          shell(
-            `cd /backups/main/${invalidBackup} && sha256sum --check --quiet --strict SHA256SUMS && test ! -e verified.json`,
-          ).status === 0,
-        summary(invalidResult),
-      );
-      const targetHashes = must(
-        `cd ${data} && sha256sum .config/OpenBot/openbot.db OpenBot/Shared/Data/agent-data.db OpenBot/Agents/E2E/notes.md OpenBot/Agents/E2E/attachment.bin .local/share/keyrings/login.keyring .config/openbot-container/keyring-password .e2e-starts .e2e-clean-stop`,
-      );
-      const targetRunningBefore = running();
-      const refused = instance("restore", "main", invalidBackup, "--replace");
-      check(
-        `restore refuses an invalid ${source.name} before it stops the target`,
-        refused.status > 0 && source.error.test(refused.stderr) && !/Stopping openbot-main/.test(refused.stdout),
-        summary(refused),
-      );
-      const targetRunningAfter = running();
-      const afterHashes = must(
-        `cd ${data} && sha256sum .config/OpenBot/openbot.db OpenBot/Shared/Data/agent-data.db OpenBot/Agents/E2E/notes.md OpenBot/Agents/E2E/attachment.bin .local/share/keyrings/login.keyring .config/openbot-container/keyring-password .e2e-starts .e2e-clean-stop`,
-      );
-      check(
-        `a refused ${source.name} restore keeps target bytes and running state`,
-        targetRunningBefore && targetRunningAfter && targetHashes === afterHashes,
-        JSON.stringify({
-          before: createHash("sha256").update(targetHashes).digest("hex"),
-          after: createHash("sha256").update(afterHashes).digest("hex"),
-          targetRunningBefore,
-          targetRunningAfter,
-        }),
-      );
-      check(
-        `a refused ${source.name} restore removes verification work without staging or replacement`,
-        must(`find ${data} -maxdepth 1 \\( -name '.openbot-restore*' -o -name '.openbot-replaced*' \\) | wc -l`) ===
-          "0" &&
-          must("find /var/tmp -maxdepth 1 -name 'openbot-verify.*' | wc -l") === "0" &&
-          completeBackups().length === beforeInvalid.length + 1,
-        "no restore, replacement or verification folder stays; the source backup stays",
-      );
-      const failedStatus = instance("backups", "main", "--json");
-      const failedVerify = JSON.parse(failedStatus.stdout);
-      check(
-        `a refused ${source.name} restore records failure and keeps the last verification success`,
-        failedStatus.status === 1 &&
-          failedVerify.lastVerify === "failed" &&
-          failedVerify["verify-attempt"]?.result === "failed" &&
-          source.error.test(failedVerify["verify-attempt"]?.error ?? "") &&
-          failedVerify["verify-success"]?.result === "ok" &&
-          successHash === must("sha256sum /srv/openbot/main/backup-status/verify-success.json | cut -d ' ' -f 1"),
-        `lastVerify=${failedVerify.lastVerify}; prior success hash matches`,
-      );
-      must(`rm -rf /backups/main/${invalidBackup}`);
-    }
+    checkDamagedDatabase(".config/OpenBot/openbot.db", /OpenBot cannot open openbot\.db|openbot\.db is damaged/);
+    checkDamagedDatabase("OpenBot/Shared/Data/agent-data.db", /shared tables cannot open|shared tables are damaged/);
 
-    // Missing key material: the backup fails, the instance runs again, the earlier backup stays.
     must(`mv ${data}/.config/openbot-container/keyring-password /root/keyring-password`);
     result = instance("backup", "main");
     must(`mv /root/keyring-password ${data}/.config/openbot-container/keyring-password`);
@@ -335,7 +334,6 @@ async function main(): Promise<void> {
       result.stdout.trim(),
     );
 
-    // A full destination: the backup fails before it stops the instance.
     must("mkdir -p /small && mount -t tmpfs -o size=64k tmpfs /small");
     must("sed -i 's#^OPENBOT_BACKUP_DIR=.*#OPENBOT_BACKUP_DIR=/small#' /opt/openbot-docker/instances/main.env");
     const startsBefore = must(`wc -l < ${data}/.e2e-starts`);
@@ -355,7 +353,6 @@ async function main(): Promise<void> {
       "no .partial folder",
     );
 
-    // A damaged archive: verification fails.
     must(
       `cp -a /backups/main/${first} /backups/main/damaged && printf 'x' | dd of=/backups/main/damaged/${manifest.archive} bs=1 seek=100 conv=notrunc 2>/dev/null`,
     );
@@ -372,7 +369,6 @@ async function main(): Promise<void> {
       "no openbot-verify folder in /var/tmp",
     );
 
-    // A verification that fails keeps the older backups, also with OPENBOT_BACKUP_KEEP=1.
     const beforeFailedVerify = completeBackups();
     must(
       "sed -i 's/^OPENBOT_BACKUP_KEEP=.*/OPENBOT_BACKUP_KEEP=1/' /opt/openbot-docker/instances/main.env && mv /usr/bin/sqlite3 /usr/bin/sqlite3.off",
@@ -392,7 +388,6 @@ async function main(): Promise<void> {
     );
     must(`rm -rf /backups/main/${afterFailedVerify.find((name) => !beforeFailedVerify.includes(name))}`);
 
-    // Retention: with OPENBOT_BACKUP_KEEP=2, the third backup removes the first.
     instance("backup", "main");
     result = instance("backup", "main");
     const kept = completeBackups();
@@ -402,7 +397,6 @@ async function main(): Promise<void> {
       kept.join(", "),
     );
 
-    // A backup that a kill stopped has no result. The status shows it as a failure.
     must(
       `printf '{\\n  "step": "backup",\\n  "result": "running",\\n  "startedAt": "2026-01-01T00:00:00Z"\\n}\\n' >/srv/openbot/main/backup-status/backup-attempt.json`,
     );
@@ -413,8 +407,6 @@ async function main(): Promise<void> {
       summary(result),
     );
 
-    // The clock went back: the new backup sorts before an existing one. Retention keeps the new one,
-    // and --verify checks the new one.
     must(`cp -a /backups/main/${kept[1]} /backups/main/29991231T000000Z`);
     result = instance("backup", "main", "--verify");
     const made = /^Backup \/backups\/main\/(\S+):/m.exec(result.stdout)?.[1] ?? "";
@@ -431,7 +423,6 @@ async function main(): Promise<void> {
       `verified ${made}`,
     );
 
-    // `down` removes the container. The backup takes the version from the image of the instance.
     must("docker rm --force openbot-main >/dev/null");
     result = instance("backup", "main");
     const removedBackup = completeBackups().at(-1) ?? "";
@@ -439,7 +430,7 @@ async function main(): Promise<void> {
       `sed -n 's/^  "openbotVersion": "\\(.*\\)",$/\\1/p' /backups/main/${removedBackup}/manifest.json`,
     );
     must(
-      `docker run --detach --name openbot-main --stop-timeout 20 -v ${data}:/data ghcr.io/nightly-labs/openbot:latest >/dev/null`,
+      `docker run --detach --name openbot-main --stop-timeout 20 -v ${data}:/data ghcr.io/openbot-hub/openbot:latest >/dev/null`,
     );
     check(
       "a backup without a container has the version of the image",
@@ -448,16 +439,13 @@ async function main(): Promise<void> {
     );
     const latest = completeBackups().at(-1) ?? "";
 
-    // While a backup holds the lock of the instance, `down` waits and does not stop the container.
     const lock = "/run/openbot-instance-update-main.lock";
     const waited = must(
       `flock ${lock} sleep 30 & holder=$!; until ! flock --nonblock ${lock} true; do sleep 0.1; done; set +e; timeout 3 ${script} down main >/dev/null 2>&1; code=$?; set -e; kill $holder; wait $holder 2>/dev/null || true; echo $code`,
     );
     check("down waits for the lock of the instance", waited === "124" && running(), `timeout exit ${waited}`);
 
-    // Restore: the data changes after the backup, and the restore gives back the backup.
     must(`echo changed > ${data}/OpenBot/Agents/E2E/after-backup.md && rm ${data}/OpenBot/Agents/E2E/notes.md`);
-    // An agent can leave links with the names of the restore folders. Root must not follow them.
     must(
       `mkdir -p /trap && ln -s /trap ${data}/.openbot-replaced && ln -s /trap ${data}/.openbot-restore && ln -s /trap ${data}/.openbot-replaced.x && chown -h 1000:1000 ${data}/.openbot-*`,
     );

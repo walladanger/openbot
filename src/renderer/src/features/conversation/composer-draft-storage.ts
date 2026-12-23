@@ -1,4 +1,5 @@
 import { rewriteAttachmentReferences } from "@openbot/contracts/attachment-references";
+import { type DraftAttachment, isAttachmentSummary } from "@openbot/contracts/ipc";
 import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
 import { createEffect, onCleanup } from "solid-js";
 import { EMPTY_DRAFT } from "./composer-draft";
@@ -13,7 +14,6 @@ type Drafts = Record<string, ComposerDraft>;
 export interface StoredComposerDrafts {
   agents: Drafts;
   channels: Drafts;
-  /** The message box of each side thread, keyed by `threadDraftKey`. */
   threads: Drafts;
 }
 
@@ -24,42 +24,37 @@ interface ComposerDraftOwner {
   editingAgentId: () => string | null;
   editingServerId: () => string | null;
   editingDraftBackup: () => ComposerDraft | null;
-  /** Messages that left the composer but that the host has not confirmed, per chat, oldest first. */
-  unsentTexts: () => Record<string, string[]>;
+  threadQueueEdit: () => { draftKey: string; backup: ComposerDraft } | null;
+  unsentDrafts: () => Record<string, Pick<ComposerDraft, "text" | "attachments">[]>;
 }
 
-/**
- * Unsent composer text from the last session, so an update mid-message loses nothing.
- *
- * Only the text is kept. The main process deletes draft attachment files at startup, so a restored
- * attachment would point at nothing: its inline reference becomes its name. A reply target is not
- * kept either, because the message it names may not be loaded, and the user could not see or cancel
- * the reply.
- */
-export function readStoredComposerDrafts(): StoredComposerDrafts {
+export function readStoredComposerDrafts(keepAttachments = true): StoredComposerDrafts {
   try {
-    return decodeStoredDrafts(JSON.parse(window.localStorage.getItem(COMPOSER_DRAFTS_STORAGE_KEY) ?? "null"));
+    return decodeStoredDrafts(
+      JSON.parse(window.localStorage.getItem(COMPOSER_DRAFTS_STORAGE_KEY) ?? "null"),
+      keepAttachments,
+    );
   } catch {
     return { agents: {}, channels: {}, threads: {} };
   }
 }
 
-function decodeStoredDrafts(value: unknown): StoredComposerDrafts {
+function decodeStoredDrafts(value: unknown, keepAttachments: boolean): StoredComposerDrafts {
   return isDynamicRecord(value)
     ? {
-        agents: decodeDrafts(value.agents),
+        agents: decodeDrafts(value.agents, keepAttachments),
         channels: decodeDrafts(value.channels),
         threads: decodeThreadDrafts(value.threads),
       }
     : { agents: {}, channels: {}, threads: {} };
 }
 
-/**
- * Writes the drafts shortly after each change, and at once when the window goes away.
- *
- * A queue edit stores its own draft (`QUEUE_EDIT_STORAGE_KEY`), so for that conversation this keeps
- * the draft the edit restores when it ends.
- */
+export function clearStoredComposerDrafts(): void {
+  try {
+    window.localStorage.removeItem(COMPOSER_DRAFTS_STORAGE_KEY);
+  } catch {}
+}
+
 export function writeComposerDraftsOnChange(owner: ComposerDraftOwner): void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const write = () => {
@@ -71,24 +66,27 @@ export function writeComposerDraftsOnChange(owner: ComposerDraftOwner): void {
     if (editAgentId && editServerId)
       agents[composerDraftKey({ agentId: editAgentId, serverId: editServerId })] =
         owner.editingDraftBackup() ?? EMPTY_DRAFT;
-    // A failed or waiting message lives only in memory. After a restart its text is back in the
-    // composer, before what the user typed later, and nothing sends it again on its own.
-    for (const [key, texts] of Object.entries(owner.unsentTexts())) {
+    const threads = { ...owner.threadDrafts() };
+    const threadEdit = owner.threadQueueEdit();
+    if (threadEdit) threads[threadEdit.draftKey] = threadEdit.backup;
+    for (const [key, unsent] of Object.entries(owner.unsentDrafts())) {
       const draft = agents[key] ?? EMPTY_DRAFT;
-      agents[key] = { ...draft, text: [...texts, draft.text].filter((text) => text.trim()).join("\n\n") };
+      agents[key] = {
+        ...draft,
+        text: [...unsent.map((item) => item.text), draft.text].filter((text) => text.trim()).join("\n\n"),
+        attachments: uniqueAttachments([...unsent.flatMap((item) => item.attachments), ...draft.attachments]),
+      };
     }
     try {
       window.localStorage.setItem(
         COMPOSER_DRAFTS_STORAGE_KEY,
         JSON.stringify({
-          agents: storableDrafts(agents),
+          agents: storableDrafts(agents, true),
           channels: storableDrafts(owner.channelDrafts()),
-          threads: storableThreadDrafts(owner.threadDrafts()),
+          threads: storableThreadDrafts(threads),
         }),
       );
-    } catch {
-      // Storage is full or unavailable. The drafts stay in memory for this session.
-    }
+    } catch {}
   };
   createEffect(
     () =>
@@ -98,11 +96,11 @@ export function writeComposerDraftsOnChange(owner: ComposerDraftOwner): void {
         owner.threadDrafts(),
         owner.editingAgentId(),
         owner.editingDraftBackup(),
-        owner.unsentTexts(),
+        owner.threadQueueEdit(),
+        owner.unsentDrafts(),
       ] as const,
     () => {
-      clearTimeout(timer);
-      timer = setTimeout(write, WRITE_DELAY_MS);
+      timer ??= setTimeout(write, WRITE_DELAY_MS);
     },
     { defer: true },
   );
@@ -116,29 +114,49 @@ export function writeComposerDraftsOnChange(owner: ComposerDraftOwner): void {
   });
 }
 
-function storableDrafts(drafts: Drafts): Record<string, { text: string }> {
+function storableDrafts(
+  drafts: Drafts,
+  keepAttachments = false,
+): Record<string, { text: string; attachments?: DraftAttachment[] }> {
   return Object.fromEntries(
     Object.entries(drafts).flatMap(([key, draft]) => {
-      const text = rewriteAttachmentReferences(draft.text, () => null);
+      const attachments = keepAttachments ? draft.attachments : [];
+      const text = rewriteAttachmentReferences(draft.text, (reference) =>
+        attachments.some((attachment) => attachment.id === reference.attachmentId) ? reference : null,
+      );
+      if (attachments.length > 0) return [[key, { text, attachments }]];
       return text.trim() ? [[key, { text }]] : [];
     }),
   );
 }
 
-/** A side thread's draft is stored as its text only, as `storableDrafts` keeps it. */
+function uniqueAttachments(attachments: DraftAttachment[]): DraftAttachment[] {
+  return [...new Map(attachments.map((attachment) => [attachment.id, attachment])).values()];
+}
+
 function storableThreadDrafts(drafts: Drafts): Record<string, string> {
   return Object.fromEntries(Object.entries(storableDrafts(drafts)).map(([key, draft]) => [key, draft.text]));
 }
 
-function decodeDrafts(value: unknown): Drafts {
+function decodeDrafts(value: unknown, keepAttachments = false): Drafts {
   if (!isDynamicRecord(value)) return {};
   return Object.fromEntries(
     Object.entries(value).flatMap(([key, draft]) =>
       isDynamicRecord(draft) && isString(draft.text)
-        ? [[key, { text: draft.text, attachments: [], replyToMessageId: null }]]
+        ? [[key, restoredDraft(draft.text, keepAttachments ? storedAttachments(draft.attachments) : [])]]
         : [],
     ),
   );
+}
+
+function restoredDraft(text: string, attachments: DraftAttachment[]): ComposerDraft {
+  return {
+    text: rewriteAttachmentReferences(text, (reference) =>
+      attachments.some((attachment) => attachment.id === reference.attachmentId) ? reference : null,
+    ),
+    attachments,
+    replyToMessageId: null,
+  };
 }
 
 function decodeThreadDrafts(value: unknown): Drafts {
@@ -148,4 +166,8 @@ function decodeThreadDrafts(value: unknown): Drafts {
       isString(text) ? [[key, { text, attachments: [], replyToMessageId: null }]] : [],
     ),
   );
+}
+
+function storedAttachments(value: unknown): DraftAttachment[] {
+  return Array.isArray(value) ? value.filter(isAttachmentSummary) : [];
 }

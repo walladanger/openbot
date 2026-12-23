@@ -1,11 +1,10 @@
-// The registered HTTP adapter of each supported Team API protocol. A caller that holds a negotiated
-// protocol number takes its codec from `teamHttpCodec` instead of choosing an adapter itself. Routes
-// of a side protocol are not here: they use `teamSideRouteCodec`, which a caller checks first.
-//
-// Each entry is its frozen adapter itself. An adapter reads only the options it declares, so V1 and V3
-// ignore `agentCreateModel`. A protocol older than V3 is served by the V1 adapter.
-
 import { TEAM_API_ROUTES } from "../team-api-routes";
+import { decodeAgentCreateOperation } from "./agent-create-operation-v1";
+import { decodeAgentQuietStart } from "./agent-quiet-start-v1";
+import { decodeApprovalAnswerScope } from "./approval-request-scope-v1";
+import { isAgentCreateRoute } from "./current";
+import { withQueueResponseWelcome } from "./queue-welcome-v1";
+import { teamRoutePathname } from "./route-pathname";
 import {
   decodeTeamProtocolV1CurrentHttpRequest,
   decodeTeamProtocolV1CurrentHttpResponse,
@@ -55,19 +54,27 @@ import {
   encodeTeamProtocolV8CurrentHttpResponse,
 } from "./v8-adapter";
 import { decodeTeamProtocolSupportV9, TEAM_PROTOCOL_V9 } from "./v9";
+import { decodeTeamProtocolSupportV10, TEAM_PROTOCOL_V10 } from "./v10";
 
 export interface TeamHttpCodecOptions {
   preserveSemanticTags?: boolean;
-  /** Read only by V4 to V8, which accept a model in an agent create request. */
   agentCreateModel?: boolean;
-  /** Read only by V7 and V8 responses: the negotiated history-extent-v1 capability. */
   historyExtent?: boolean;
-  /** Read only by V7 and V8 responses: the negotiated ui-blocks-v1 capability. */
   uiBlocks?: boolean;
-  /** Read only by V7 and V8 responses: the negotiated subagents-v1 capability. */
   subagents?: boolean;
-  /** Read only by V7 responses: the negotiated prompt-multi-select-v1 capability. */
   promptMultiSelect?: boolean;
+  videoGeneration?: boolean;
+  usageTertiary?: boolean;
+  usageGroups?: boolean;
+  usageReadFailed?: boolean;
+  usageReadFailedReason?: boolean;
+  agentPendingRuntime?: boolean;
+  agentSetupGuide?: boolean;
+  memoryChanges?: boolean;
+  turnStartedAt?: boolean;
+  queueHold?: boolean;
+  queueHoldSignIn?: boolean;
+  queueWelcome?: boolean;
 }
 
 type DecodedRequest =
@@ -89,12 +96,11 @@ export interface TeamHttpCodec {
   encodeRequest(method: string, path: string, value: unknown, options: TeamHttpCodecOptions): string;
   decodeRequest(method: string, path: string, value: unknown, options: TeamHttpCodecOptions): DecodedRequest;
   encodeResponse(method: string, path: string, status: number, value: unknown, options: TeamHttpCodecOptions): string;
-  decodeResponse(method: string, path: string, status: number, value: unknown): DecodedResponse;
+  decodeResponse(method: string, path: string, status: number, value: unknown, queueWelcome?: boolean): DecodedResponse;
 }
 
 const V1_CODEC: TeamHttpCodec = {
   encodeRequest: encodeTeamProtocolV1CurrentHttpRequest,
-  // The V1 request decoder takes no options.
   decodeRequest: (method, path, value) => decodeTeamProtocolV1CurrentHttpRequest(method, path, value),
   encodeResponse: encodeTeamProtocolV1CurrentHttpResponse,
   decodeResponse: decodeTeamProtocolV1CurrentHttpResponse,
@@ -135,9 +141,19 @@ const V8_CODEC: TeamHttpCodec = {
   decodeResponse: decodeTeamProtocolV8CurrentHttpResponse,
 };
 
-/** Protocol 9 is the protocol 8 wire. Only its compatibility response has up to 256 capabilities. */
 const V9_CODEC: TeamHttpCodec = {
   ...V8_CODEC,
+  encodeRequest: (method, path, value, options) =>
+    isAgentCreateRoute(method, path)
+      ? JSON.stringify({
+          ...JSON.parse(V8_CODEC.encodeRequest(method, path, value, options)),
+          ...decodeAgentCreateOperation(value),
+        })
+      : V8_CODEC.encodeRequest(method, path, value, options),
+  decodeRequest: (method, path, value, options) =>
+    isAgentCreateRoute(method, path)
+      ? { ...V8_CODEC.decodeRequest(method, path, value, options), ...decodeAgentCreateOperation(value) }
+      : V8_CODEC.decodeRequest(method, path, value, options),
   encodeResponse: (method, path, status, value, options) =>
     isCompatibilityRead(method, path, status)
       ? JSON.stringify(decodeTeamProtocolSupportV9(value))
@@ -148,12 +164,31 @@ const V9_CODEC: TeamHttpCodec = {
       : V8_CODEC.decodeResponse(method, path, status, value),
 };
 
+const V10_CODEC: TeamHttpCodec = {
+  ...V9_CODEC,
+  encodeRequest: (method, path, value, options) => {
+    const added = { ...decodeApprovalAnswerScope(method, path, value), ...decodeAgentQuietStart(method, path, value) };
+    const encoded = V9_CODEC.encodeRequest(method, path, value, options);
+    return Object.keys(added).length ? JSON.stringify({ ...JSON.parse(encoded), ...added }) : encoded;
+  },
+  decodeRequest: (method, path, value, options) => ({
+    ...V9_CODEC.decodeRequest(method, path, value, options),
+    ...decodeApprovalAnswerScope(method, path, value),
+    ...decodeAgentQuietStart(method, path, value),
+  }),
+  encodeResponse: (method, path, status, value, options) =>
+    isCompatibilityRead(method, path, status)
+      ? JSON.stringify(decodeTeamProtocolSupportV10(value))
+      : V9_CODEC.encodeResponse(method, path, status, value, options),
+  decodeResponse: (method, path, status, value, queueWelcome) => {
+    if (isCompatibilityRead(method, path, status)) return { ...decodeTeamProtocolSupportV10(value) };
+    const decoded = V9_CODEC.decodeResponse(method, path, status, value);
+    return queueWelcome ? withQueueResponseWelcome(method, path, status, decoded, value) : decoded;
+  },
+};
+
 function isCompatibilityRead(method: string, path: string, status: number): boolean {
-  return (
-    method === "GET" &&
-    status === 200 &&
-    new URL(path, "http://openbot.invalid").pathname === TEAM_API_ROUTES.compatibility
-  );
+  return method === "GET" && status === 200 && teamRoutePathname(path) === TEAM_API_ROUTES.compatibility;
 }
 
 const V6_CODEC: TeamHttpCodec = {
@@ -163,8 +198,8 @@ const V6_CODEC: TeamHttpCodec = {
   decodeResponse: decodeTeamProtocolV6CurrentHttpResponse,
 };
 
-/** The HTTP adapter of a negotiated protocol. No protocol, or one older than V3, gets V1. */
 export function teamHttpCodec(protocol: number | undefined): TeamHttpCodec {
+  if (protocol === TEAM_PROTOCOL_V10) return V10_CODEC;
   if (protocol === TEAM_PROTOCOL_V9) return V9_CODEC;
   if (protocol === TEAM_PROTOCOL_V8) return V8_CODEC;
   if (protocol === TEAM_PROTOCOL_V7) return V7_CODEC;

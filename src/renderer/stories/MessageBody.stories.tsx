@@ -57,11 +57,6 @@ function MessageBodySurface(props: {
 
 export const RichMessage: Story = {};
 
-/**
- * A signed-out provider. The bubble names the state and nothing else: the raw 401 exchange the
- * provider returned is replaced upstream, and the Sign in action lives on the composer notice, so
- * one stale bubble cannot offer a second, competing way in.
- */
 export const AuthError: Story = {
   args: {
     message: {
@@ -103,19 +98,16 @@ const quoted: AgentMessage = {
   time: "09:55",
 };
 
-/** The quote is a button: a click scrolls the chat to the original and flashes it. */
 export const ReplyOpensOriginal: Story = {
   args: { message: reply, referencedMessage: quoted, onOpenReference: fn() },
   render: (storyArgs) => <MessageBodySurface args={storyArgs} author="user" width="360px" />,
 };
 
-/** The original is in older history, which the chat loads before it scrolls. */
 export const ReplyLoadingOriginal: Story = {
   args: { message: reply, referencedMessage: quoted, onOpenReference: fn(), referenceState: "loading" },
   render: (storyArgs) => <MessageBodySurface args={storyArgs} author="user" width="360px" />,
 };
 
-/** The original was deleted. The chat has no text to quote, so only the note shows. */
 export const ReplyOriginalUnavailable: Story = {
   args: { message: reply, referenceState: "unavailable" },
   render: (storyArgs) => <MessageBodySurface args={storyArgs} author="user" width="360px" />,
@@ -128,13 +120,11 @@ const markdownQuoted: AgentMessage = {
   time: "09:55",
 };
 
-/** The quote renders the original's Markdown, cut to four lines. */
 export const ReplyMarkdownOriginal: Story = {
   args: { message: reply, referencedMessage: markdownQuoted, onOpenReference: fn() },
   render: (storyArgs) => <MessageBodySurface args={storyArgs} author="user" width="360px" />,
 };
 
-/** An original that ends in an open code fence. The cut keeps the reply under it intact. */
 export const ReplyMarkdownOpenFence: Story = {
   args: {
     message: reply,
@@ -199,6 +189,120 @@ export const Markdown: Story = {
   render: (storyArgs) => <MessageBodySurface args={storyArgs} width="460px" />,
 };
 
+export const MarkdownReview: Story = {
+  args: {
+    message: {
+      ...message,
+      id: "markdown-review",
+      status: undefined,
+      attachments: [],
+      body: [
+        "# Import review",
+        "",
+        "Two checks remain before the release. See the [import guide][guide].",
+        "",
+        "## Empty files",
+        "",
+        "### 1. Check the first row",
+        "",
+        "**Issue** The importer reads `rows[0]` before it checks the file size.",
+        "",
+        "1. Return early if there are no rows.",
+        "",
+        "   ```ts import.ts",
+        "   if (rows.length === 0) {",
+        "     return [];",
+        "   }",
+        "   ```",
+        "",
+        "   Keep the original order of the other rows.",
+        "",
+        "2. Run the import again.",
+        "   - [x] Empty file",
+        "   - [ ] File with one row",
+        "",
+        "### 2. Check the reference file",
+        "",
+        "Save this example as Markdown.",
+        "",
+        "~~~md example.md",
+        "| Name | Count |",
+        "| --- | ---: |",
+        "| Rows | 0 |",
+        "~~~",
+        "",
+        "## Results",
+        "",
+        "| Check | Result |",
+        "| --- | ---: |",
+        "| [Import][guide] | Passed |",
+        "| Export | Pending |",
+        "",
+        "> Keep the source file until both checks pass.",
+        "",
+        "[guide]: https://openbot.run/docs",
+      ].join("\r\n"),
+    },
+  },
+  render: (storyArgs) => <MessageBodySurface args={storyArgs} width="560px" />,
+};
+
+export const UnclosedMarkdownExample: Story = {
+  args: {
+    message: {
+      ...message,
+      id: "markdown-open-example",
+      status: undefined,
+      attachments: [],
+      body: [
+        "Keep the following text in the guide.",
+        "",
+        "````md",
+        "```ts",
+        "const total = 42;",
+        "```",
+        "",
+        "| Item | Count |",
+        "| --- | ---: |",
+        "| Rows | 42 |",
+      ].join("\n"),
+    },
+  },
+  render: (storyArgs) => <MessageBodySurface args={storyArgs} width="460px" />,
+};
+
+export const ArabicLatinFirstLines: Story = {
+  args: {
+    message: {
+      ...message,
+      id: "message-arabic-latin-first-lines",
+      body: [
+        "OpenBot يعمل الآن، ولكن هذا السطر يبدأ من اليسار لليمين.",
+        "",
+        "API v2 هو الإصدار المطلوب لتشغيل `npm run build` هنا.",
+        "",
+        "Run npm install first.",
+        "",
+        "مرحبا، هذا السطر يبدأ بالعربية مع API.",
+        "",
+        "🆕 جديد في هذا الإصدار",
+        "",
+        "🆕 New in this release",
+        "",
+        "- [x] OpenBot يعمل الآن على ويندوز",
+        "- 🆓 مجاني لكل المستخدمين",
+        "",
+        "| الأداة | الحالة |",
+        "| --- | --- |",
+        "| API v2 هو الإصدار المطلوب | جاهز |",
+      ].join("\n"),
+      status: undefined,
+      attachments: [],
+    },
+  },
+  render: (storyArgs) => <MessageBodySurface args={storyArgs} width="460px" />,
+};
+
 export const WorkspaceFileLinks: Story = {
   args: {
     message: {
@@ -244,44 +348,26 @@ export const CodeBlock: Story = {
   render: (storyArgs) => <MessageBodySurface args={storyArgs} variant="ghost" width="460px" />,
 };
 
-export const UnknownConstructorLanguage: Story = {
-  args: {
-    message: {
-      ...message,
-      id: "message-unknown-constructor-language",
-      body: ["Before the code.", "", "```constructor", "const total = 42;", "```", "", "After the code."].join("\n"),
-      status: undefined,
-      attachments: [],
-    },
-  },
-  render: (storyArgs) => <MessageBodySurface args={storyArgs} variant="ghost" width="460px" />,
-};
+function fencedSample(label: string, language: string, rank: number): Story {
+  const fence = "```";
+  const block = [`${fence}${language}`, `let rank = ${rank};`, fence].join("\n");
+  const sample: AgentMessage = {
+    id: `message-unknown-${label}-language`,
+    author: message.author,
+    body: ["Start of sample.", block, "End of sample."].join("\n\n"),
+    time: message.time,
+    status: undefined,
+    attachments: [],
+  };
+  return {
+    args: { message: sample },
+    render: (props) => <MessageBodySurface args={props} width="460px" variant="ghost" />,
+  };
+}
 
-export const UnknownPrototypeLanguage: Story = {
-  args: {
-    message: {
-      ...message,
-      id: "message-unknown-prototype-language",
-      body: ["Before the code.", "", "```__proto__", "const fallback = 7;", "```", "", "After the code."].join("\n"),
-      status: undefined,
-      attachments: [],
-    },
-  },
-  render: (storyArgs) => <MessageBodySurface args={storyArgs} variant="ghost" width="460px" />,
-};
-
-export const UnknownOrdinaryLanguage: Story = {
-  args: {
-    message: {
-      ...message,
-      id: "message-unknown-ordinary-language",
-      body: ["Before the code.", "", "```mylang", "const ordinary = 3;", "```", "", "After the code."].join("\n"),
-      status: undefined,
-      attachments: [],
-    },
-  },
-  render: (storyArgs) => <MessageBodySurface args={storyArgs} variant="ghost" width="460px" />,
-};
+export const UnknownConstructorLanguage: Story = { ...fencedSample("constructor", "constructor", 12) };
+export const UnknownPrototypeLanguage: Story = { ...fencedSample("prototype", "__proto__", 14) };
+export const UnknownOrdinaryLanguage: Story = { ...fencedSample("ordinary", "mylang", 16) };
 
 export const StreamingCodeBlock: Story = {
   args: {
@@ -420,7 +506,6 @@ const NAMED_IMAGES: Record<string, string> = {
 const loadNamedImage: Parameters<typeof MessageBody>[0]["loadImageFile"] = (file) =>
   Promise.resolve(NAMED_IMAGES[file.path] ?? null);
 
-/** An agent names an image file it made. The chat shows it under the text, and a click opens the viewer. */
 export const NamedImageFile: Story = {
   args: {
     message: {
@@ -435,7 +520,6 @@ export const NamedImageFile: Story = {
   render: (storyArgs) => <MessageBodySurface args={storyArgs} variant="ghost" width="460px" />,
 };
 
-/** Two named image files show as a gallery. A file that does not load keeps only its chip. */
 export const NamedImageFiles: Story = {
   args: {
     message: {

@@ -5,23 +5,29 @@ import { useServerSwitch } from "../servers/server-switch";
 import { useServers } from "../servers/servers-context";
 import { useWindowPage } from "../window/window-page-context";
 import { hostSetupProviderProps } from "./host-setup-provider-props";
+import { useSetup } from "./onboarding-context";
 import { ServerOnboarding } from "./ServerOnboarding";
 import { useHostProviderSettings } from "./setup-provider-props";
 
-/** The provider step of a joined server with no agents. Close goes back to the server open before it. */
 export function WorkspaceServerOnboarding() {
   const { setServerSetupChoice } = useAgents();
+  const { setupState } = useSetup();
   const { activeServer, servers } = useServers();
   const { previousServerId } = useServerSwitch();
   const { select } = useServerActions();
   const settings = useHostProviderSettings();
   const windowPage = useWindowPage();
-  // This computer is always on the rail, so it is the way back when the app opened on this server.
-  const returnServerId = () => {
+  function close() {
     const previous = previousServerId();
     const active = activeServer()?.id;
-    return previous && previous !== active && servers().some((server) => server.id === previous) ? previous : "local";
-  };
+    const others = servers().filter((server) => server.id !== active);
+    const target =
+      others.find((server) => server.id === previous) ??
+      others.find((server) => server.kind === "local") ??
+      others.find((server) => !server.hidden);
+    if (target) select(target.id);
+    else setServerSetupChoice(setupState());
+  }
   return (
     <Show when={settings()}>
       {(host) => (
@@ -29,8 +35,7 @@ export function WorkspaceServerOnboarding() {
           serverName={activeServer()?.name ?? ""}
           setup={hostSetupProviderProps(host())}
           onContinue={(provider, model) => setServerSetupChoice({ preferredProvider: provider, preferredModel: model })}
-          /* A page of the window over the screen takes Escape, so the screen has no close then. */
-          onClose={windowPage.conversationCovered() ? undefined : () => select(returnServerId())}
+          onClose={windowPage.conversationCovered() ? undefined : close}
         />
       )}
     </Show>

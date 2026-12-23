@@ -23,7 +23,7 @@ const scriptRoot = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(scriptRoot, "..");
 const sourceRoot = join(projectRoot, "marketplace", "production-catalog");
 const defaultOutput = join(projectRoot, "out", "marketplace-production");
-const zipTimestamp = new Date("1980-01-01T00:00:00.000Z");
+const zipTimestamp = new Date(1980, 0, 1, 1);
 const dependencyPattern =
   /(?:\bMCP\b|\bconnectors?\b|https?:\/\/|\b(?:npm|pnpm|yarn|bun|pipx?|uv|brew|apt(?:-get)?|cargo)\s+(?:add|install)\b)/iu;
 
@@ -32,15 +32,8 @@ interface UpstreamSource {
   commit: string;
 }
 
-type UpstreamProvider = "openai" | "anthropic" | "cursor";
+type UpstreamProvider = "openai" | "anthropic" | "cursor" | "stripe";
 
-/**
- * A vendored plugin in `bundles/<slug>/`, published as one skill `<slug>`. Its archive holds an index
- * `SKILL.md` and each folder of the plugin's `skills/` as `skills/<slug>-<folder>/`, which the app
- * installs as a skill of its own, so `$<slug>-<folder>` calls it with any provider. References to
- * other skills of the pack are renamed. `aliasPrefixes` lets the text name a skill without that
- * prefix, as pstack names `principle-fix-root-causes` the **fix-root-causes** principle.
- */
 interface PackSpec {
   slug: string;
   source: UpstreamProvider;
@@ -79,7 +72,6 @@ interface CatalogSpec {
   sources: Record<UpstreamProvider, UpstreamSource>;
   skills: SkillSpec[];
   agents: AgentSpec[];
-  /** Slugs of earlier agents that the publisher unlists. Installed copies keep their snapshot. */
   retiredAgents: string[];
 }
 
@@ -128,8 +120,10 @@ export async function buildProductionCatalog(outputArgument?: string): Promise<s
       const archive =
         skill.source !== "openbot" && pack
           ? await packArchive(pack, spec.sources[skill.source])
-          : await promptArchive(skill, skill.source === "openbot" ? openbotLicense : license, spec.sources);
-      const preview = inspectGeneratedArchive(archive, pack !== undefined);
+          : skill.source === "stripe"
+            ? await copiedArchive(skill.slug)
+            : await promptArchive(skill, skill.source === "openbot" ? openbotLicense : license, spec.sources);
+      const preview = inspectGeneratedArchive(archive, pack !== undefined || skill.source === "stripe");
       if (preview.slug !== skill.slug) {
         throw new Error(`Skill folder ${skill.slug} does not match its SKILL.md name (${preview.slug}).`);
       }
@@ -223,10 +217,15 @@ async function promptArchive(skill: SkillSpec, license: string, sources: Catalog
   );
 }
 
-/**
- * The index `SKILL.md`, the pack's `LICENSE` and `NOTICE.md`, and each skill of the pack in
- * `skills/<pack>-<folder>/`. The upstream text is not checked against `dependencyPattern`.
- */
+async function copiedArchive(slug: string): Promise<Uint8Array> {
+  const root = join(sourceRoot, "bundles", slug);
+  const entries: Record<string, [Uint8Array, { mtime: Date }]> = {};
+  for (const file of await listRelativeFiles(root))
+    entries[file] = [new Uint8Array(await readFile(join(root, file))), { mtime: zipTimestamp }];
+  if (!entries.LICENSE || !entries["NOTICE.md"]) throw new Error(`${slug} must have a LICENSE and a NOTICE.md.`);
+  return zipSync(entries, { level: 9 });
+}
+
 async function packArchive(pack: Pack, upstream: UpstreamSource): Promise<Uint8Array> {
   const prefix = pack.spec.slug;
   const root = join(sourceRoot, "bundles", prefix);
@@ -248,10 +247,6 @@ async function packArchive(pack: Pack, upstream: UpstreamSource): Promise<Uint8A
   return zipSync(entries, { level: 9 });
 }
 
-/**
- * One skill folder of a pack and, when it names one, the pack's subagent prompts in `agents/`.
- * Markdown is renamed by `renamePackReferences`; other files are copied unchanged.
- */
 async function packSkillFiles(pack: Pack, folder: string, upstream: UpstreamSource) {
   const root = join(sourceRoot, "bundles", pack.spec.slug);
   const sources = new Map<string, string>();
@@ -300,7 +295,6 @@ function skillDescription(markdown: string): string {
   return metadata.description.trim();
 }
 
-/** Sets the prefixed name, lets the model load the skill, and adds how the pack is installed. */
 function packSkillMarkdown(markdown: string, pack: Pack, folder: string, hasAgents: boolean, files: string[]): string {
   const prefix = pack.spec.slug;
   const end = markdown.indexOf("\n---", 3);
@@ -328,11 +322,6 @@ function packSkillMarkdown(markdown: string, pack: Pack, folder: string, hasAgen
   return `${frontmatter}${markdown.slice(end).trimEnd()}\n\n## ${prefix} in OpenBot\n\n${notes.map((note) => `- ${note}`).join("\n")}\n`;
 }
 
-/**
- * Renames what the upstream text calls another skill of the pack: relative links, slash commands,
- * `name` and **name** mentions, and `<upstreamPath>/skills/<name>/` paths. A link to a file that no
- * pack skill installs goes to the pinned upstream commit instead.
- */
 function renamePackReferences(
   text: string,
   source: string,
@@ -376,7 +365,6 @@ function renamePackReferences(
     );
 }
 
-/** Where a bundle path is installed, relative to the skills folder, or null when no skill has it. */
 function installedPackPath(path: string, pack: Pack): string | null {
   const [root, folder, ...rest] = path.split("/");
   if (root === "skills" && folder && pack.folders.includes(folder))
@@ -395,7 +383,7 @@ function escapeRegExp(value: string): string {
 
 function skillLicense(source: SkillSpec["source"]): BuiltSkill["license"] {
   if (source === "openbot") return "PolyForm-Noncommercial-1.0.0";
-  return source === "cursor" ? "MIT" : "Apache-2.0";
+  return source === "cursor" || source === "stripe" ? "MIT" : "Apache-2.0";
 }
 
 function inspectGeneratedArchive(archive: Uint8Array, vendored: boolean) {
@@ -540,7 +528,6 @@ async function packSkillSpec(spec: PackSpec): Promise<SkillSpec> {
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  // The app installs only a child whose folder name is a valid skill slug.
   const invalid = folders.find((folder) => !/^[a-z0-9][a-z0-9-]{0,63}$/u.test(`${spec.slug}-${folder}`));
   if (invalid) throw new Error(`Pack ${spec.slug} has a skill folder that is not a valid slug: ${invalid}.`);
   return {
@@ -559,6 +546,7 @@ function parseSources(value: unknown): CatalogSpec["sources"] {
     openai: parseSource(value.openai, "openai"),
     anthropic: parseSource(value.anthropic, "anthropic"),
     cursor: parseSource(value.cursor, "cursor"),
+    stripe: parseSource(value.stripe, "stripe"),
   };
 }
 
@@ -579,7 +567,10 @@ function parseSkillSpec(value: unknown): SkillSpec {
     !isDynamicRecord(value) ||
     !isString(value.slug) ||
     !isSkillCategory(value.category) ||
-    (value.source !== "openai" && value.source !== "anthropic" && value.source !== "openbot") ||
+    (value.source !== "openai" &&
+      value.source !== "anthropic" &&
+      value.source !== "stripe" &&
+      value.source !== "openbot") ||
     (value.source !== "openbot" && !isString(value.upstreamSkill)) ||
     (value.featured !== undefined && typeof value.featured !== "boolean")
   ) {
@@ -611,7 +602,13 @@ function parseAgentSpec(value: unknown): AgentSpec {
   ) {
     throw new Error("Production catalog contains an invalid agent.");
   }
-  // The publisher writes routines straight to D1, so they get the checks that a submission gets.
+  if (
+    value.name.trim().length > INPUT_LIMITS.agentName ||
+    value.title.trim().length > INPUT_LIMITS.agentTitle ||
+    value.description.trim().length > INPUT_LIMITS.agentDescription
+  ) {
+    throw new Error(`Production catalog agent ${value.slug} has a name, title or description that is too long.`);
+  }
   const routines = value.routines ?? [];
   if (
     !Array.isArray(routines) ||
@@ -643,9 +640,11 @@ function createUpstreamNotices(spec: CatalogSpec, skills: BuiltSkill[]): string 
       ? `- **${skill.slug}** — original OpenBot team instructions; PolyForm Noncommercial 1.0.0.`
       : skill.source.provider === "cursor"
         ? `- **${skill.slug}** — copy of [${skill.source.upstreamSkill}](${skill.source.url}) from cursor commit \`${skill.source.commit}\`, with pstack skill names prefixed; MIT.`
-        : `- **${skill.slug}** — derivative of [${skill.source.upstreamSkill}](${skill.source.url}) from ${skill.source.provider} commit \`${skill.source.commit}\`.`,
+        : skill.source.provider === "stripe"
+          ? `- **${skill.slug}** — copy of [${skill.source.upstreamSkill}](${skill.source.url}) from stripe commit \`${skill.source.commit}\`, with a shorter description; MIT.`
+          : `- **${skill.slug}** — derivative of [${skill.source.upstreamSkill}](${skill.source.url}) from ${skill.source.provider} commit \`${skill.source.commit}\`.`,
   );
-  return `# Upstream Notices\n\nThis catalog contains original OpenBot team skills under PolyForm Noncommercial 1.0.0, derivatives from the pinned OpenAI and Anthropic repositories under Apache License 2.0, and the skills of the pinned Cursor pstack plugin, with their names prefixed, under the MIT License. Each bundle includes its applicable license and notice.\n\n${entries.join("\n")}\n\nCatalog version: \`${spec.catalogVersion}\`\n`;
+  return `# Upstream Notices\n\nThis catalog contains original OpenBot team skills under PolyForm Noncommercial 1.0.0, derivatives from the pinned OpenAI and Anthropic repositories under Apache License 2.0, the skills of the pinned Cursor pstack plugin, with their names prefixed, under the MIT License, and a copy of a skill from the pinned Stripe repository under the MIT License. Each bundle includes its applicable license and notice.\n\n${entries.join("\n")}\n\nCatalog version: \`${spec.catalogVersion}\`\n`;
 }
 
 function upstreamSkillUrl(skill: Extract<SkillSpec, { upstreamSkill: string }>, upstream: UpstreamSource): string {
@@ -676,11 +675,6 @@ function utf8Bytes(value: string): Uint8Array {
   return Uint8Array.from(Buffer.from(value, "utf8"));
 }
 
-/*
- * Every category carries its own colour and mark, so a listing reads as a set and a Skill without
- * artwork of its own still shows more than the generic fallback glyph. The mark is drawn as paths
- * rather than as text: an emoji would depend on a font the reader's computer may not carry.
- */
 const categoryArtwork: Record<SkillCategory, { background: string; mark: string }> = {
   coding: { background: "#2463a6", mark: '<path d="M9 18 3 12 9 6"/><path d="m15 6 6 6-6 6"/>' },
   design: {

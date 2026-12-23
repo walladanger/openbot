@@ -7,6 +7,8 @@ export const messages = {
   "mcp.connect.notConnected": "Nicht verbunden",
   "mcp.connect.close": "Verbindungsdialog für {name} schließen",
   "mcp.connect.getKey": "Schlüssel abrufen",
+  "mcp.connect.useKey": "Stattdessen API-Schlüssel nutzen",
+  "mcp.connect.useSignIn": "Stattdessen anmelden",
   "mcp.connect.keyDescription":
     "Füge Zugangsdaten aus deinem {name}-Konto ein. OpenBot stellt damit eine Verbindung her und speichert sie auf {host}.",
   "mcp.connect.thisComputer": "diesem Computer",
@@ -26,11 +28,16 @@ export const messages = {
   "mcp.signIn.waiting": "Warten auf den Browser…",
   "mcp.signIn.continue": "Weiter zu {name}",
   "mcp.signIn.pageDescription": "Diese Seite ist im Browser auf {host} geöffnet. Melde dich hier an.",
-  "mcp.server.loadFailed": "Die MCP-Server konnten nicht geladen werden.",
+  "mcp.signIn.copyHint": "Wenn die Seite nicht lädt, kopiere den Link und öffne ihn in einem anderen Browser.",
+  "mcp.signIn.copyLink": "Link kopieren",
+  "mcp.signIn.pasteHint":
+    "Wenn du dich auf einem anderen Gerät anmeldest, kopiere am Ende die Adresse aus dessen Browser und füge sie hier ein.",
   "mcp.test.connected": {
     one: "Verbunden · {count} Werkzeug",
     other: "Verbunden · {count} Werkzeuge",
   },
+  "mcp.test.noTools":
+    "Verbunden, aber der Server bietet keine Werkzeuge an. Prüfe in den Einstellungen des Dienstes, welche Werkzeuge aktiviert sind, und teste dann erneut.",
   "mcp.status.testing": "Wird getestet…",
   "mcp.status.failed": "Fehlgeschlagen",
   "mcp.status.enabled": "Aktiviert",
@@ -38,6 +45,7 @@ export const messages = {
   "mcp.status.signedIn": "Angemeldet",
   "mcp.status.signingIn": "Anmeldung läuft…",
   "mcp.status.signInNeeded": "Anmeldung nötig",
+  "mcp.status.signInAppNeeded": "Anmelde-App nötig",
   "mcp.status.refused": "Abgelehnt",
   "mcp.status.checkUrl": "URL prüfen",
   "mcp.status.noAnswer": "Keine Antwort",
@@ -55,12 +63,6 @@ export const messages = {
   "mcp.panel.noAnswer": "Dieser Server hat nicht geantwortet.",
   "mcp.panel.connectTitle": "Mit einem eigenen MCP verbinden",
   "mcp.panel.editTitle": "MCP-Server bearbeiten",
-  "mcp.panel.changesNotSaved": "Änderungen nicht gespeichert",
-  "mcp.panel.title": "MCP-Server",
-  "mcp.panel.description":
-    "Model-Context-Protocol-Server geben den Agenten dieses Servers zusätzliche Werkzeuge. Claude- und Codex-Agenten erhalten nur die Server in dieser Liste. OpenCode- und Grok-Agenten können auch Server aus ihren eigenen Konfigurationsdateien starten.",
-  "mcp.panel.connectCustom": "Eigenen MCP verbinden",
-  "mcp.panel.empty": "Noch keine MCP-Server.",
   "mcp.panel.enable": "{name} aktivieren",
   "mcp.panel.detailsTitle": "Details",
   "mcp.panel.detailsDescription": "Benenne diesen Server und wähle, wie OpenBot ihn erreicht.",
@@ -72,6 +74,8 @@ export const messages = {
   "mcp.panel.commandDescription":
     "Nur das Programm. Dieses Feld wird beim Start nicht als Befehlszeile gelesen. Ein Wort wie serve-sqlite gehört deshalb unten in „Argumente“.",
   "mcp.panel.arguments": "Argumente",
+  "mcp.panel.argumentsDescription":
+    "Schreib jedes Argument in eine eigene Zeile, zum Beispiel -y in eine Zeile und den Paketnamen in die nächste. Ein Ordnerpfad mit Leerzeichen bleibt in einer Zeile.",
   "mcp.panel.addArgument": "Argument hinzufügen",
   "mcp.panel.argument": "Argument {position}",
   "mcp.panel.removeArgument": "Argument {position} entfernen",
@@ -99,20 +103,17 @@ export const messages = {
   "mcp.panel.value": "Wert",
   "mcp.panel.testTitle": "Test",
   "mcp.panel.testDescription":
-    "Verbindet sich einmal mit diesen Einstellungen und meldet die verfügbaren Werkzeuge. Nichts wird gespeichert oder aufbewahrt.",
+    "Verbindet sich einmal mit diesen Einstellungen und meldet die verfügbaren Werkzeuge. Die Servereinstellungen werden nicht gespeichert.",
   "mcp.panel.testConnection": "Verbindung testen",
   "mcp.panel.notTested": "Noch nicht getestet.",
-  "mcp.panel.removeTitle": "{name} entfernen?",
-  "mcp.panel.removeDescription":
-    "Seine Werkzeuge werden den Agenten dieses Servers nicht mehr angeboten. Die Konfiguration wird nicht aufbewahrt.",
-  "mcp.panel.removeConfirm": "MCP-Server entfernen",
-  "mcp.panel.actionsFor": "Aktionen für {name}",
-  "mcp.panel.testUnavailable": "Dieser Server kann hier nicht getestet werden.",
   "mcp.panel.signIn": "Anmelden",
   "mcp.panel.signOut": "Abmelden",
+  "mcp.panel.alreadySignedIn":
+    "OpenBot ist bereits bei {name} angemeldet. Um dich erneut anzumelden, wähle „Abmelden“ und dann „Anmelden“.",
   "mcp.panel.cancelSignIn": "Anmeldung abbrechen",
+  "mcp.panel.useAddress": "Diese Adresse nutzen",
   "mcp.panel.signInTo": "Bei {name} anmelden",
-  "mcp.panel.cancelSignInTo": "Anmeldung bei {name} abbrechen",
+  "mcp.panel.noSignInNeeded": "{name} braucht keine Anmeldung. Es funktioniert bereits.",
   "mcp.panel.signInWaiting": {
     one: "Schließe die Anmeldung im Browser ab. OpenBot wartet höchstens {count} Minute.",
     other: "Schließe die Anmeldung im Browser ab. OpenBot wartet höchstens {count} Minuten.",
@@ -121,6 +122,7 @@ export const messages = {
     one: "Die Anmeldeseite wird auf {host} geöffnet. OpenBot wartet höchstens {count} Minute.",
     other: "Die Anmeldeseite wird auf {host} geöffnet. OpenBot wartet höchstens {count} Minuten.",
   },
+  "mcp.panel.addSignInApp": "Anmelde-App hinzufügen",
   "mcp.panel.appTitle": "Anmelde-App",
   "mcp.panel.appDescription":
     "Verwende eine OAuth-App, die du beim Anbieter des Servers registriert hast. OpenBot verwendet sie, wenn der Server OpenBot nicht selbst registrieren kann. Lass das Feld leer, damit OpenBot sich selbst registriert.",
@@ -146,12 +148,13 @@ export const messages = {
   "mcp.panel.appSaved": "App gespeichert. Melde dich an, um sie zu verwenden.",
   "mcp.panel.appRemoved": "App entfernt.",
   "mcp.signIn.relayDescription":
-    "Prüfe, ob die Anmeldeseite auf {page} liegt, und öffne sie dann in deinem Browser. Wenn du fertig bist, sendet OpenBot die Anmeldung an {host}.",
+    "Melde dich in deinem Browser auf {page} an. Wenn du fertig bist, sendet OpenBot die Anmeldung an {host}.",
   "mcp.signIn.relayOpenDescription":
-    "Öffne die Anmeldeseite von {page} in deinem Browser. Wenn du fertig bist, füge die angezeigte Adresse hier ein. OpenBot sendet die Anmeldung dann an {host}.",
+    "Melde dich in deinem Browser auf {page} an. Wenn du fertig bist, füge die angezeigte Adresse hier ein. OpenBot sendet die Anmeldung dann an {host}.",
   "mcp.signIn.relayDeviceDescription":
-    "Prüfe, ob die Anmeldeseite auf {page} liegt, öffne sie dann in deinem Browser und schließe die Anmeldung dort ab. {host} erkennt die Anmeldung selbst.",
+    "Melde dich in deinem Browser auf {page} an und schließe die Anmeldung dort ab. {host} erkennt die Anmeldung selbst.",
   "mcp.signIn.relayOpen": "Anmeldeseite öffnen",
+  "mcp.signIn.relayCopy": "Link kopieren",
   "mcp.signIn.relayPasteHint":
     "Wenn der Browser nicht zu OpenBot zurückkehrt, kopiere die angezeigte Adresse und füge sie hier ein.",
   "mcp.signIn.relayPasteRequired":
@@ -160,4 +163,23 @@ export const messages = {
   "mcp.signIn.relaySend": "Senden",
   "mcp.panel.callbackUrlRelayed":
     "Die Anmeldeseite öffnet sich in deinem Browser, und OpenBot auf deinem Computer sendet die Anmeldung an {host}. Füge genau diese URL zu den erlaubten Weiterleitungs-URLs der App hinzu.",
+  "mcp.installLink.title": "MCP-Server über einen Link hinzufügen",
+  "mcp.installLink.refusedTitle": "OpenBot kann diesen MCP-Link nicht verwenden",
+  "mcp.installLink.description":
+    "Eine App außerhalb von OpenBot hat diesen Link gesendet. OpenBot füllt das Formular aus. Es wird nichts gespeichert, bevor du die Werte prüfst und Speichern wählst.",
+  "mcp.installLink.noServer":
+    "Du kannst auf deinen OpenBot-Servern keine MCP-Server hinzufügen. Bitte einen Admin des Servers um Zugriff.",
+  "mcp.installLink.server": "Server, zu dem er hinzugefügt wird",
+  "mcp.installLink.noticeTitle": "Diese Werte stammen aus einem Link",
+  "mcp.installLink.notice":
+    "Eine App außerhalb von OpenBot hat diesen Namen und diese Adresse gesendet. Prüfe sie vor dem Speichern. Füge nur Server hinzu, denen du vertraust.",
+  "mcp.installLink.refused.config": "Der Link ist beschädigt oder unvollständig.",
+  "mcp.installLink.refused.name": "Der Name im Link fehlt, ist zu lang oder wird von OpenBot bereits verwendet.",
+  "mcp.installLink.refused.stdio":
+    "Der Link fordert OpenBot auf, einen Befehl auszuführen. OpenBot fügt über einen Link nur HTTP-MCP-Server hinzu.",
+  "mcp.installLink.refused.transport":
+    "Der Server verwendet SSE. OpenBot verbindet sich nur mit Streamable-HTTP-MCP-Servern.",
+  "mcp.installLink.refused.credentials":
+    "Der Link enthält Header oder Umgebungsvariablen. OpenBot übernimmt keine Schlüssel aus einem Link. Der Server muss eine Anmeldung verwenden.",
+  "mcp.installLink.refused.url": "Die Serveradresse im Link ist keine gültige http- oder https-Adresse.",
 } as const satisfies PartialTranslation<typeof source>;

@@ -1,7 +1,13 @@
-import type { VaultItemSummary } from "@openbot/contracts/ipc";
+import type { VaultCardPayment, VaultCardSummary, VaultItemSummary, VaultTwoStepCodes } from "@openbot/contracts/ipc";
+import { parseTwoStepKey, twoStepCode, twoStepRemainingMs } from "@openbot/contracts/two-step-code";
+import { CardPaymentCard } from "@openbot/ui/features/vault/CardPaymentCard";
 import { VaultPanel } from "@openbot/ui/features/vault/VaultPanel";
+import { For } from "solid-js";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { MANY_AGENTS } from "./marketplace-story-support";
+
+const chosen = (count: number) => MANY_AGENTS.slice(0, count).map((agent) => agent.id);
 
 const ITEMS: VaultItemSummary[] = [
   {
@@ -11,6 +17,8 @@ const ITEMS: VaultItemSummary[] = [
     username: "ada@example.com",
     notes: "",
     hasPassword: true,
+    hasTwoStep: true,
+    agents: chosen(3),
   },
   {
     id: "login-linear",
@@ -19,8 +27,17 @@ const ITEMS: VaultItemSummary[] = [
     username: "ada",
     notes: "Team workspace",
     hasPassword: true,
+    hasTwoStep: true,
   },
-  { id: "login-router", kind: "login", website: "192.168.1.1", username: "admin", notes: "", hasPassword: false },
+  {
+    id: "login-router",
+    kind: "login",
+    website: "192.168.1.1",
+    username: "admin",
+    notes: "",
+    hasPassword: false,
+    hasTwoStep: false,
+  },
   {
     id: "card-company",
     kind: "card",
@@ -32,6 +49,8 @@ const ITEMS: VaultItemSummary[] = [
     expYear: 2029,
     billingContactId: "contact-office",
     fillSites: ["https://shop.example", "https://checkout.example.org"],
+    limit: { paymentCents: 5_000, dayCents: 10_000 },
+    spentTodayCents: 3_890,
   },
   {
     id: "card-travel",
@@ -67,20 +86,44 @@ const ITEMS: VaultItemSummary[] = [
     notes: "Project billing account",
     hasKey: true,
   },
-  { id: "key-stripe", kind: "apiKey", name: "STRIPE_SECRET_KEY", notes: "", hasKey: true },
+  { id: "key-stripe", kind: "apiKey", name: "STRIPE_SECRET_KEY", notes: "", hasKey: true, agents: chosen(1) },
 ];
+
+const DEMO_KEYS: Readonly<Record<string, string>> = {
+  "login-github": "JBSWY3DPEHPK3PXP",
+  "login-linear": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+};
+
+async function demoCodes(): Promise<VaultTwoStepCodes> {
+  const at = Date.now();
+  const codes = await Promise.all(
+    Object.entries(DEMO_KEYS).map(async ([id, text]) => {
+      const key = parseTwoStepKey(text);
+      if (!key) throw new Error(`Invalid demo key for ${id}.`);
+      return {
+        id,
+        code: await twoStepCode(key, at),
+        period: key.period,
+        remainingMs: twoStepRemainingMs(key.period, at),
+      };
+    }),
+  );
+  return { codes };
+}
 
 const meta = {
   title: "Settings/VaultPanel",
   component: VaultPanel,
   args: {
-    state: { status: "ready", items: ITEMS },
+    state: { status: "ready", items: ITEMS, agentScope: true, cardLimits: true },
     apiKeys: true,
+    agents: MANY_AGENTS,
     onSave: fn(async () => undefined),
     onDelete: fn(async () => undefined),
     onReveal: fn(async () => "correct-horse-battery"),
     onCopy: fn(async () => undefined),
     onCopyText: fn(async () => undefined),
+    onCodes: fn(demoCodes),
     onImportCsv: fn(async () => ({ imported: 3, skipped: 1, state: { status: "ready" as const, items: ITEMS } })),
     onReset: fn(async () => undefined),
   },
@@ -90,26 +133,85 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** Logins, cards, contact info and API keys, with the filter tabs and search. */
 export const Ready: Story = {};
 
-/** Nothing is saved yet. */
+export const WithoutAgentChoice: Story = { args: { state: { status: "ready", items: ITEMS } } };
+
 export const Empty: Story = { args: { state: { status: "ready", items: [] } } };
 
-/** Linux without a keyring: nothing can be saved. */
 export const Unavailable: Story = { args: { state: { status: "unavailable", items: [] } } };
 
-/** The file is there but cannot be decrypted. The user can reset it. */
 export const Unreadable: Story = { args: { state: { status: "unreadable", items: [] } } };
 
-/** A joined server, for its owner or admin: the New item menu has no CSV import. */
 export const JoinedServer: Story = { args: { onImportCsv: undefined } };
 
-/** A joined server without `vault-v2`: it cannot keep API keys, so the kind and its tab are not offered. */
+export const JoinedServerWithoutTwoStep: Story = { args: { onImportCsv: undefined, onCodes: undefined } };
+
 export const OlderJoinedServer: Story = {
   args: {
     onImportCsv: undefined,
+    onCodes: undefined,
     apiKeys: false,
     state: { status: "ready", items: ITEMS.filter((item) => item.kind !== "apiKey") },
   },
+};
+
+const CARD: VaultCardSummary = {
+  id: "card-company",
+  kind: "card",
+  label: "Company card",
+  nameOnCard: "Ada Lovelace",
+  brand: "visa",
+  last4: "4242",
+  expMonth: 8,
+  expYear: 2029,
+  billingContactId: null,
+  fillSites: [],
+};
+
+const PAYMENT: VaultCardPayment = {
+  requestId: "payment-1",
+  cardId: CARD.id,
+  amountCents: 3_890,
+  site: "https://www.staples.com",
+  frames: [],
+  item: "Printer paper, 5 packs",
+};
+
+function PaymentCards(props: { cards: readonly { payment: VaultCardPayment; card: VaultCardSummary }[] }) {
+  return (
+    <main style={{ display: "grid", gap: "12px", width: "100%", "max-width": "720px" }}>
+      <For each={props.cards}>
+        {(entry) => (
+          <CardPaymentCard
+            payment={entry.payment}
+            card={entry.card}
+            onSaveLimit={fn(async () => undefined)}
+            onApprove={fn(async () => true)}
+            onReject={fn(async () => true)}
+          />
+        )}
+      </For>
+    </main>
+  );
+}
+
+export const CardPayment: Story = { render: () => <PaymentCards cards={[{ payment: PAYMENT, card: CARD }]} /> };
+
+export const CardPaymentVariants: Story = {
+  render: () => (
+    <PaymentCards
+      cards={[
+        {
+          payment: { ...PAYMENT, amountCents: 12_000, item: "Office chair" },
+          card: { ...CARD, limit: { paymentCents: 5_000, dayCents: 10_000 }, spentTodayCents: 3_890 },
+        },
+        { payment: { ...PAYMENT, amountCents: null, item: "" }, card: CARD },
+        {
+          payment: { ...PAYMENT, frames: ["https://js.stripe.com"] },
+          card: { ...CARD, limit: { paymentCents: 5_000, dayCents: 10_000 } },
+        },
+      ]}
+    />
+  ),
 };

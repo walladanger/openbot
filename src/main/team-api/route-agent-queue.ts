@@ -1,32 +1,36 @@
+import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import {
+  isAgentModelChoice,
+  type QueueDelivery,
+  type QueueSnapshot,
+  type ReorderQueueInput,
+  type RetryTurnInput,
+  type SteerQueuedMessageInput,
+  type UpdateQueuedMessageInput,
+} from "@openbot/contracts/ipc";
+import {
+  AGENT_BACKGROUND_WORK_STOP_CAPABILITY,
+  AGENT_BACKGROUND_WORK_STOP_ROUTE,
+} from "@openbot/contracts/team-protocol/agent-background-work-v1";
 import { TEAM_QUEUE_WINDOW_CAPABILITY } from "@openbot/contracts/team-protocol/current";
 import {
   decodeQueueEditRequest,
   QueueEditRejectedError,
   TEAM_QUEUE_EDIT_CAPABILITY,
 } from "@openbot/contracts/team-protocol/queue-edit-v1";
-import { HttpError } from "./http-error";
-// One agent's outgoing queue, and the ways a member can change their mind about it.
-//
-// Cancel, steer, update and reorder all name the delivery they mean, and `steer` also names the
-// turn it expected to be running. The agent service rejects a stale expectation; these routes only
-// see that the field arrived.
-
-import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
-import type {
-  QueueDelivery,
-  QueueSnapshot,
-  ReorderQueueInput,
-  SteerQueuedMessageInput,
-  UpdateQueuedMessageInput,
-} from "@openbot/contracts/ipc";
+import { SYNC_LIMITS } from "@openbot/contracts/team-protocol/sync-v1";
 import { sourceText } from "@openbot/i18n/source";
 import { SteerUnsupportedError } from "../../backend/agent/queue-controls";
 import { runCauseEffect } from "../../backend/effect-boundary";
 import type { TeamApiAgents } from "./dependencies";
+import { HttpError } from "./http-error";
 import type { AgentRouteTarget, RouteOutcome, TeamApiRequestContext } from "./request-context";
 import {
+  type AgentListing,
   memberSender,
   readJson,
+  readListedAgentBody,
+  requireAgentLevel,
   requireListedAgent,
   stringArray,
   stringField,
@@ -34,18 +38,47 @@ import {
 } from "./request-helpers";
 
 export interface AgentQueueRouteDependencies {
-  agents: Pick<
-    TeamApiAgents,
-    | "listQueue"
-    | "acknowledgeFailedTurn"
-    | "cancelQueuedMessage"
-    | "steerQueuedMessage"
-    | "updateQueuedMessage"
-    | "editQueuedMessage"
-    | "reorderQueue"
-    | "interrupt"
-    | "listAgents"
-  >;
+  agents: AgentListing &
+    Pick<
+      TeamApiAgents,
+      | "listQueue"
+      | "acknowledgeFailedTurn"
+      | "cancelQueuedMessage"
+      | "steerQueuedMessage"
+      | "updateQueuedMessage"
+      | "editQueuedMessage"
+      | "reorderQueue"
+      | "interrupt"
+      | "retryTurn"
+    >;
+}
+
+export function queueResponse(
+  protocol: number,
+  capabilities: ReadonlySet<string>,
+  snapshot: QueueSnapshot,
+): QueueSnapshot {
+  return protocol >= 7 && capabilities.has(TEAM_QUEUE_WINDOW_CAPABILITY) ? queueWindow(snapshot) : snapshot;
+}
+
+export async function routeAgentBackgroundWorkStop(
+  context: TeamApiRequestContext,
+  agents: AgentListing & Pick<TeamApiAgents, "stopBackgroundWork">,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, request, empty } = context;
+  if (
+    method !== "POST" ||
+    url.pathname !== AGENT_BACKGROUND_WORK_STOP_ROUTE ||
+    !capabilities.has(AGENT_BACKGROUND_WORK_STOP_CAPABILITY)
+  )
+    return "unmatched";
+  const agentId = stringField(await readJson(request), "agentId");
+  if (hiddenAgentIds.has(agentId)) throw new HttpError(404, sourceText("error.team.agentNotFound"));
+  requireListedAgent(agents, agentId);
+  requireAgentLevel(context, agentId, "chat");
+  await runCauseEffect(agents.stopBackgroundWork(agentId));
+  return empty(204);
 }
 
 export async function routeAgentQueue(
@@ -54,11 +87,7 @@ export async function routeAgentQueue(
   { agents }: AgentQueueRouteDependencies,
 ): Promise<RouteOutcome> {
   const { method, request, member, json, empty } = context;
-  const snapshot = (value: QueueSnapshot) =>
-    json(
-      200,
-      context.protocol >= 7 && context.capabilities.has(TEAM_QUEUE_WINDOW_CAPABILITY) ? queueWindow(value) : value,
-    );
+  const snapshot = (value: QueueSnapshot) => json(200, queueResponse(context.protocol, context.capabilities, value));
 
   if (method === "POST" && action === "queue/edit") {
     if (context.protocol < 3 || !context.capabilities.has(TEAM_QUEUE_EDIT_CAPABILITY))
@@ -88,21 +117,13 @@ export async function routeAgentQueue(
     return empty(204);
   }
   if (method === "POST" && action === "queue/steer") {
-    const body = await readJson(request);
-    requireListedAgent(agents, agentId);
-    try {
-      await runCauseEffect(
-        agents.steerQueuedMessage({
-          agentId,
-          deliveryId: stringField(body, "deliveryId"),
-          expectedTurnId: stringField(body, "expectedTurnId"),
-        } satisfies SteerQueuedMessageInput),
-      );
-    } catch (error) {
-      // A client shows a refusal's text, but only "Request failed" for a 500.
-      if (error instanceof SteerUnsupportedError) throw new HttpError(409, error.message);
-      throw error;
-    }
+    const body = await readListedAgentBody(request, agents, agentId);
+    const input: SteerQueuedMessageInput = {
+      agentId,
+      deliveryId: stringField(body, "deliveryId"),
+      expectedTurnId: stringField(body, "expectedTurnId"),
+    };
+    await steerDelivery(agents, input);
     return empty(204);
   }
   if (method === "POST" && action === "queue/update") {
@@ -123,36 +144,48 @@ export async function routeAgentQueue(
   }
   if (method === "POST" && action === "queue/reorder") {
     const body = await readJson(request);
-    await runCauseEffect(
-      agents.reorderQueue({
-        agentId,
-        deliveryIds: stringArray(body, "deliveryIds", INPUT_LIMITS.queueReorder),
-      } satisfies ReorderQueueInput),
-    );
+    const deliveryIds = stringArray(body, "deliveryIds", INPUT_LIMITS.queueReorder);
+    const order: ReorderQueueInput = { agentId, deliveryIds };
+    await runCauseEffect(agents.reorderQueue(order));
     return empty(204);
   }
   if (method === "POST" && action === "interrupt") {
-    const body = await readJson(request);
-    requireListedAgent(agents, agentId);
-    await runCauseEffect(agents.interrupt(agentId, stringField(body, "turnId")));
+    const body = await readListedAgentBody(request, agents, agentId);
+    await runCauseEffect(agents.interrupt(agentId, stringField(body, "turnId"), undefined, { dropsQueued: true }));
+    return empty(204);
+  }
+  if (method === "POST" && (action === "retry-turn" || action === "retry-turn/model")) {
+    const body = await readListedAgentBody(request, agents, agentId);
+    const model = action === "retry-turn/model" ? body.model : undefined;
+    if (action === "retry-turn/model" && !isAgentModelChoice(model))
+      throw new HttpError(400, sourceText("error.team.retryModelInvalid"));
+    await runCauseEffect(
+      agents.retryTurn({
+        agentId,
+        turnId: stringField(body, "turnId"),
+        ...(isAgentModelChoice(model) ? { model } : {}),
+      } satisfies RetryTurnInput),
+    );
     return empty(204);
   }
 
   return "unmatched";
 }
 
-/** The completed deliveries a queue-window-v1 snapshot keeps at most. */
+async function steerDelivery(agents: Pick<TeamApiAgents, "steerQueuedMessage">, input: SteerQueuedMessageInput) {
+  try {
+    await runCauseEffect(agents.steerQueuedMessage(input));
+  } catch (cause) {
+    if (!(cause instanceof SteerUnsupportedError)) throw cause;
+    throw new HttpError(409, cause.message);
+  }
+}
+
 const QUEUE_WINDOW_COMPLETED_LIMIT = 100;
+const QUEUE_SYNC_ROW_BODY_BUDGET = Math.floor(SYNC_LIMITS.rowBytes * 0.75);
+const QUEUE_WINDOW_BYTES = Math.min(WEBRTC_FRAME_BODY_BUDGET, QUEUE_SYNC_ROW_BODY_BUDGET);
 const ACTIVE_STATUSES = new Set<QueueDelivery["status"]>(["queued", "starting", "running"]);
 
-/**
- * queue-window-v1: the queue without its old history. The store keeps every finished delivery, so a
- * long-lived agent's full snapshot passes one WebRTC frame and a remote client cannot read it.
- * Every active delivery stays, because the composer, the queue and the edit lock act on them. Then
- * every failed, interrupted and cancelled delivery stays, newest first, while it fits in the frame:
- * the clients show its failure reason or hide its message, at any age. Only completed deliveries
- * leave: the newest 100 stay, for receipts, while they fit.
- */
 function queueWindow(snapshot: QueueSnapshot): QueueSnapshot {
   const newestFirst = snapshot.deliveries
     .map((delivery, index) => ({ delivery, index }))
@@ -170,7 +203,7 @@ function queueWindow(snapshot: QueueSnapshot): QueueSnapshot {
   const keep = (deliveries: QueueDelivery[]) => {
     for (const delivery of deliveries) {
       const next = bytes + Buffer.byteLength(JSON.stringify(delivery)) + 1;
-      if (next > WEBRTC_FRAME_BODY_BUDGET) return;
+      if (next > QUEUE_WINDOW_BYTES) return;
       bytes = next;
       kept.add(delivery);
     }

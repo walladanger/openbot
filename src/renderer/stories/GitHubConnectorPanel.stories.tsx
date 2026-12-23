@@ -22,6 +22,7 @@ const DISCONNECTED: GitHubConnectorStatus = {
   userCode: null,
   verificationUri: null,
   error: null,
+  accounts: [],
 };
 
 const REPOSITORIES: GitHubConnectorRepositories = {
@@ -46,6 +47,7 @@ const args = (
   onConnect: fn(),
   onCancel: fn(),
   onDisconnect: fn(),
+  onDisconnectAccount: fn(),
   onOpenVerification: fn(),
   onOpenInstall: fn(),
 });
@@ -56,25 +58,44 @@ export const Pending: Story = {
   args: args({ state: "pending", userCode: "WDJB-MJHT", verificationUri: "https://github.com/login/device" }),
 };
 
-/** GitHub has not answered the device code request yet. */
 export const PendingWithoutCode: Story = { args: args({ state: "pending" }) };
 
 export const Connected: Story = { args: args({ state: "connected", login: "octocat" }) };
 
-/** The first repository list has not arrived. */
 export const ConnectedLoading: Story = { args: args({ state: "connected", login: "octocat" }, false, null) };
 
 export const ConnectedWithoutRepositories: Story = {
   args: args({ state: "connected", login: "octocat" }, false, { repositories: [], total: 0 }),
 };
 
-/** The list stops at a limit. The rest is a count. */
 export const ConnectedWithMoreRepositories: Story = {
   args: args({ state: "connected", login: "octocat" }, false, { ...REPOSITORIES, total: 540 }),
 };
 
 export const ConnectedRepositoriesFailed: Story = {
   args: args({ state: "connected", login: "octocat" }, false, null, "OpenBot cannot reach GitHub: fetch failed"),
+};
+
+export const ConnectedTwoAccounts: Story = {
+  args: args({
+    state: "connected",
+    login: "octocat",
+    accounts: [
+      { login: "octocat", avatarUrl: null, state: "connected" },
+      { login: "octo-org-bot", avatarUrl: null, state: "connected" },
+    ],
+  }),
+};
+
+export const ConnectedOneAccountExpired: Story = {
+  args: args({
+    state: "connected",
+    login: "octocat",
+    accounts: [
+      { login: "octocat", avatarUrl: null, state: "connected" },
+      { login: "octo-org-bot", avatarUrl: null, state: "expired" },
+    ],
+  }),
 };
 
 export const Expired: Story = { args: args({ state: "expired", login: "octocat" }) };

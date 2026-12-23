@@ -1,5 +1,4 @@
 import type { AvatarMood } from "@openbot/brand/bloub-avatar-motion";
-import ChevronRight from "lucide-react-native/icons/chevron-right";
 import { useState } from "react";
 import { type ColorValue, Pressable, View } from "react-native";
 import Animated, { cubicBezier, Easing, ReduceMotion, withTiming } from "react-native-reanimated";
@@ -8,11 +7,11 @@ import type { MobileAgent } from "@/features/workspace/model/workspace-types";
 import { haptics } from "@/shared/lib/haptics";
 import { useReducedMotion } from "@/shared/lib/motion";
 import { useText } from "@/shared/lib/text";
+import { MIRROR_IN_RTL } from "@/shared/lib/text-direction";
+import { ChevronRight } from "@/shared/ui/icons";
 import { ThinkingTextGradient } from "./thinking-text-gradient";
 
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
-// The fade carries the state change, so it survives reduced motion. The rise and the settle are
-// decoration and stop with the system setting.
 const FADE_IN = {
   duration: 260,
   easing: EASE_OUT,
@@ -33,7 +32,6 @@ const MOVE_OUT = {
   easing: EASE_OUT,
   reduceMotion: ReduceMotion.System,
 };
-// As on desktop. The label can be a whole commentary step, which must not make the row tall.
 const LABEL_LINES = 2;
 const PRESS_EASING = cubicBezier(0.23, 1, 0.32, 1);
 
@@ -62,21 +60,15 @@ function activityExiting() {
   };
 }
 
-/**
- * What the row shows for one agent. The list rebuilds it every render, and
- * {@link import("./use-activity-presence").useActivityPresence} keeps the last one while the next
- * signal for the same turn arrives, so `key` must identify the agent rather than the signal.
- */
 export interface ChatActivitySpec {
   key: string;
   label: string;
   accessibilityLabel: string;
-  agent?: Pick<MobileAgent, "id" | "serverId" | "avatarHue" | "avatarSeed">;
+  agent?: Pick<MobileAgent, "id" | "serverId" | "avatarHue" | "avatarSeed" | "avatarColor">;
   mood: AvatarMood;
   online: boolean;
   animateAvatar: boolean;
   shimmer: boolean;
-  /** Opens every thought of the turn. Absent when the chat cannot show them. */
   onPress?: () => void;
 }
 
@@ -84,18 +76,24 @@ export function ChatActivityRow({
   spec,
   foreground,
   muted,
+  setTouchedPress,
 }: {
   spec: ChatActivitySpec;
   foreground: ColorValue;
   muted: ColorValue;
+  setTouchedPress: ((press: (() => void) | null) => void) | undefined;
 }) {
   const { t } = useText();
   const reducedMotion = useReducedMotion();
   const [pressed, setPressed] = useState(false);
   const { onPress } = spec;
-  // The same views with or without `onPress`, so the row does not enter again when its turn starts.
+  const press = () => {
+    if (!onPress) return;
+    void haptics.selection();
+    onPress();
+  };
   return (
-    <Animated.View entering={activityEntering} exiting={activityExiting}>
+    <Animated.View entering={activityEntering} exiting={activityExiting} onTouchStart={() => setTouchedPress?.(press)}>
       <Pressable
         accessible
         accessibilityLiveRegion="polite"
@@ -104,11 +102,7 @@ export function ChatActivityRow({
         accessibilityHint={onPress ? t("mobile.chat.thinking.openHint") : undefined}
         onPressIn={() => setPressed(true)}
         onPressOut={() => setPressed(false)}
-        onPress={() => {
-          if (!onPress) return;
-          void haptics.selection();
-          onPress();
-        }}
+        onPress={press}
       >
         <Animated.View
           className="flex-row items-center gap-2 px-1 py-2"
@@ -124,6 +118,7 @@ export function ChatActivityRow({
               agentId={spec.agent.id}
               serverId={spec.agent.serverId}
               hue={spec.agent.avatarHue}
+              color={spec.agent.avatarColor}
               seed={spec.agent.avatarSeed}
               size={36}
               disconnected={!spec.online}
@@ -140,7 +135,7 @@ export function ChatActivityRow({
               enabled={spec.shimmer}
             />
           </View>
-          {onPress ? <ChevronRight size={16} color={muted} /> : null}
+          {onPress ? <ChevronRight size={16} color={muted} style={MIRROR_IN_RTL} /> : null}
         </Animated.View>
       </Pressable>
     </Animated.View>

@@ -1,7 +1,7 @@
 import type {
   RoutineCalendar as HostCalendar,
-  RoutineCalendarInput,
   RoutineCalendarRunStatus,
+  RoutineCalendarWorkflow,
 } from "@openbot/contracts/ipc";
 import {
   RoutineCalendar,
@@ -9,14 +9,29 @@ import {
   type RoutineCalendarRoutine,
   type RoutineCalendarStatus,
 } from "@openbot/ui/features/conversation/RoutineCalendar";
+import { useText } from "@openbot/ui/text";
 import { createEffect, createMemo, createSignal, createStore, onSettled } from "solid-js";
+import { actionToast } from "../../action-toast";
 import { useNavigation } from "../../navigation";
 import { useAgents } from "../agents/agents-context";
 import { useChannels } from "../channels/channels-context";
+import type { RoutinesPort } from "../conversation/routines-port";
+import { serverSupportsCapability } from "../servers/server-capabilities";
+import { useServers } from "../servers/servers-context";
+import { createPageHeaderFrame } from "../window/page-header-frame";
 import { useWindowPage } from "../window/window-page-context";
+import {
+  firstScheduleRange,
+  firstVisibleRange,
+  type LoadedSchedule,
+  loadedSchedule,
+  loadedScheduleOf,
+  rangeAround,
+  rememberSchedule,
+  SMALLEST_LOADED_SPAN,
+} from "./schedule-cache";
 import { desktopScheduleSource, type ScheduleSource } from "./schedule-port";
-
-const DAY = 86_400_000;
+import { scheduleRoutineCreate, scheduleRoutinePorts } from "./schedule-routine-create";
 
 interface SchedulePanelProps {
   serverId: string;
@@ -29,25 +44,41 @@ export type ScheduleRoutine = HostCalendar["routines"][number];
 interface ScheduleViewProps extends SchedulePanelProps {
   source: ScheduleSource;
   agents: RoutineCalendarAgent[];
-  /** The channels of the server. A channel routine shows on the agents of its channel. */
   channels: readonly { id: string; members: readonly { agentId: string }[] }[];
-  /** False when this server cannot open channels; the calendar then leaves out channel routines. */
   channelsSupported: boolean;
   onOpenAgent: (agentId: string) => void;
   onOpenRoutine: (routine: ScheduleRoutine) => void;
-  /** Opens the routine settings of the agent on a new routine. */
+  onOpenWorkflow: (workflowId: string) => void;
   onCreateRoutine: (agentId: string) => void;
+  routinePorts?: ((agentId: string) => RoutinesPort) | undefined;
 }
 
-/**
- * The calendar range in instants. A calendar day in the viewer's zone can start up to 14 hours
- * either side of UTC midnight, so each end takes one more day; the calendar drops what it does not show.
- */
-function rangeAround(first: number, last: number): RoutineCalendarInput {
-  return { from: new Date(first - DAY).toISOString(), to: new Date(last + 2 * DAY).toISOString() };
+function coalesced(run: () => Promise<void>): () => void {
+  let running = false;
+  let again = false;
+  return () => {
+    if (running) {
+      again = true;
+      return;
+    }
+    running = true;
+    void (async () => {
+      try {
+        do {
+          again = false;
+          await run();
+        } while (again);
+      } finally {
+        running = false;
+      }
+    })();
+  };
 }
 
-/** Before a run, the routine state says what happens; after it, the outcome does. */
+function sameWorkflows(current: readonly RoutineCalendarWorkflow[], next: readonly RoutineCalendarWorkflow[]): boolean {
+  return JSON.stringify(current) === JSON.stringify(next);
+}
+
 function calendarStatus(status: RoutineCalendarRunStatus, routineActive: boolean): RoutineCalendarStatus {
   switch (status) {
     case "scheduled":
@@ -65,23 +96,26 @@ function calendarStatus(status: RoutineCalendarRunStatus, routineActive: boolean
   }
 }
 
-/** The schedule page on desktop: the calendar of a server, read through main. */
 export function SchedulePanel(props: SchedulePanelProps) {
   const { agentList, agentSetupOpen, creatingAgent, setSettingsRequest } = useAgents();
   const { selectAgent } = useNavigation();
   const channels = useChannels();
   const windowPage = useWindowPage();
+  const { servers } = useServers();
+  const routinePorts = createMemo(() =>
+    scheduleRoutinePorts(
+      servers().find((server) => server.id === props.serverId),
+      undefined,
+    ),
+  );
 
   function openRoutine(routine: ScheduleRoutine): void {
     if (routine.owner.kind === "channel") {
-      // An open channel does not open again, so its settings would stay under the pane.
       windowPage.showAgents();
-      // The channel settings hold its routines one step down.
       void channels.editChannel(routine.owner.channelId);
       return;
     }
     const agentId = routine.owner.agentId;
-    // As in the global search: the agent cannot change while a new agent is being created.
     if (agentSetupOpen() && creatingAgent()) return;
     selectAgent(agentId);
     setSettingsRequest({ agentId, nonce: Date.now(), routine: { routineId: routine.id, name: routine.name } });
@@ -96,74 +130,137 @@ export function SchedulePanel(props: SchedulePanelProps) {
   return (
     <ScheduleView
       {...props}
-      source={desktopScheduleSource()}
+      source={desktopScheduleSource((serverId) =>
+        serverSupportsCapability(
+          servers().find((server) => server.id === serverId),
+          "routine-calendar-workflows-v1",
+        ),
+      )}
       agents={agentList()}
       channels={channels.state.channels}
       channelsSupported={channels.supported()}
       onOpenAgent={selectAgent}
       onOpenRoutine={openRoutine}
+      onOpenWorkflow={(workflowId) => windowPage.openWorkflows(null, { serverId: props.serverId, workflowId })}
       onCreateRoutine={createRoutine}
+      routinePorts={routinePorts()}
     />
   );
 }
 
-/** The calendar of the routines of a server. The desktop and the web client give its source and actions. */
 export function ScheduleView(props: ScheduleViewProps) {
+  const { t } = useText();
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const [now, setNow] = createSignal(new Date());
-  const [state, setState] = createStore<{ phase: "loading" | "ready" | "error"; calendar: HostCalendar | null }>({
-    phase: "loading",
-    calendar: null,
-  });
-  // Today's week, wherever today falls in it, until the calendar reports the days it shows.
-  let range = rangeAround(Date.now() - 7 * DAY, Date.now() + 7 * DAY);
+  const [state, setState] = createStore<{ phase: "loading" | "ready" | "error" }>({ phase: "loading" });
+  const [shownCalendar, setShownCalendar] = createSignal<HostCalendar | null>(null);
+  const [shownWorkflows, setShownWorkflows] = createSignal<RoutineCalendarWorkflow[]>([]);
+  let range = firstScheduleRange();
+  let visible = firstVisibleRange();
   let generation = 0;
+  let workflowGeneration = 0;
+  const refresh = coalesced(() => load(true));
+  const refreshWorkflows = coalesced(() => loadWorkflows());
 
-  /** A refresh that an event starts keeps the calendar on screen; only the first load and Retry blank it. */
-  async function load(background = false): Promise<void> {
+  async function load(background = false, serverId = props.serverId): Promise<void> {
     const request = ++generation;
-    const serverId = props.serverId;
+    workflowGeneration++;
+    const requested = range;
     if (!background)
       setState((draft) => {
         draft.phase = "loading";
       });
     try {
-      const calendar = await props.source.calendar({ ...range }, serverId);
+      const [calendar, workflows] = await Promise.all([
+        props.source.calendar({ ...requested }, serverId),
+        props.source.workflows({ ...requested }, serverId).catch(() => null),
+      ]);
       if (request !== generation || props.serverId !== serverId) return;
-      setNow(new Date());
-      setState((draft) => {
-        draft.calendar = calendar;
-        draft.phase = "ready";
-      });
+      const kept = background ? (loadedSchedule(serverId, requested)?.workflows ?? []) : [];
+      show(serverId, { range: requested, calendar, workflows: workflows ?? kept });
     } catch {
-      // A failed refresh keeps the calendar on screen, unless a range change already blanked it.
-      if (request !== generation || (background && state.calendar && state.phase !== "loading")) return;
+      if (request !== generation || (background && shownCalendar() && state.phase !== "loading")) return;
       setState((draft) => {
         draft.phase = "error";
       });
     }
   }
 
-  /** A channel routine that cannot open would leave its pane loading, so it does not show. */
+  function show(serverId: string, loaded: LoadedSchedule): void {
+    rememberSchedule(serverId, loaded);
+    range = loaded.range;
+    setNow(new Date());
+    showWorkflows(loaded.workflows);
+    setShownCalendar(loaded.calendar);
+    setState((draft) => {
+      draft.phase = "ready";
+    });
+  }
+
+  function showRange(first: number, last: number): void {
+    visible = rangeAround(first, last);
+    const loaded = loadedSchedule(props.serverId, visible);
+    if (!loaded) {
+      range = rangeAround(first, last, SMALLEST_LOADED_SPAN);
+      void load();
+      return;
+    }
+    if (state.phase === "ready" && range === loaded.range) return;
+    generation++;
+    workflowGeneration++;
+    show(props.serverId, loaded);
+    void load(true);
+  }
+
+  async function loadWorkflows(): Promise<void> {
+    const request = ++workflowGeneration;
+    const serverId = props.serverId;
+    const requested = range;
+    const workflows = await props.source.workflows({ ...requested }, serverId).catch(() => null);
+    if (!workflows || request !== workflowGeneration || props.serverId !== serverId) return;
+    const loaded = loadedScheduleOf(serverId, requested);
+    if (loaded) rememberSchedule(serverId, { ...loaded, workflows });
+    showWorkflows(workflows);
+  }
+
+  function showWorkflows(workflows: RoutineCalendarWorkflow[]): void {
+    if (sameWorkflows(shownWorkflows(), workflows)) return;
+    setShownWorkflows(workflows);
+  }
+
   const visibleRoutines = createMemo(() =>
-    (state.calendar?.routines ?? []).filter((routine) => props.channelsSupported || routine.owner.kind !== "channel"),
+    (shownCalendar()?.routines ?? []).filter((routine) => props.channelsSupported || routine.owner.kind !== "channel"),
+  );
+
+  const workflows = createMemo(
+    () => new Map(shownWorkflows().map((workflow) => [`workflow:${workflow.workflowId}:${workflow.nodeId}`, workflow])),
   );
 
   const routines = createMemo<RoutineCalendarRoutine[]>(() => {
     const members = new Map(
       props.channels.map((channel) => [channel.id, channel.members.map((member) => member.agentId)]),
     );
-    return visibleRoutines().map((routine) => ({
-      id: routine.id,
-      name: routine.name,
-      agentIds: routine.owner.kind === "agent" ? [routine.owner.agentId] : (members.get(routine.owner.channelId) ?? []),
-      schedule: routine.schedule,
-    }));
+    return [
+      ...visibleRoutines().map((routine) => ({
+        id: routine.id,
+        name: routine.name,
+        agentIds:
+          routine.owner.kind === "agent" ? [routine.owner.agentId] : (members.get(routine.owner.channelId) ?? []),
+        schedule: routine.schedule,
+      })),
+      ...[...workflows()].map(([id, workflow]) => ({
+        id,
+        name: workflow.name,
+        agentIds: [],
+        schedule: workflow.schedule,
+        kind: "workflow" as const,
+      })),
+    ];
   });
 
   const runs = createMemo(() => {
     const active = new Map(visibleRoutines().map((routine) => [routine.id, routine.active]));
-    return (state.calendar?.runs ?? [])
+    const routineRuns = (shownCalendar()?.runs ?? [])
       .filter((run) => active.has(run.routineId))
       .map((run) => ({
         id: run.id,
@@ -171,22 +268,37 @@ export function ScheduleView(props: ScheduleViewProps) {
         at: run.at,
         status: calendarStatus(run.status, active.get(run.routineId) ?? false),
       }));
+    const workflowRuns = [...workflows()].flatMap(([routineId, workflow]) =>
+      workflow.runs.map((at) => ({ id: `${routineId}@${at}`, routineId, at, status: "active" as const })),
+    );
+    return [...routineRuns, ...workflowRuns];
   });
 
   function openRoutine(routineId: string): void {
-    const routine = state.calendar?.routines.find((candidate) => candidate.id === routineId);
+    const workflow = workflows().get(routineId);
+    if (workflow) {
+      props.onOpenWorkflow(workflow.workflowId);
+      return;
+    }
+    const routine = shownCalendar()?.routines.find((candidate) => candidate.id === routineId);
     if (routine) props.onOpenRoutine(routine);
   }
 
-  // The page stays open when the user switches the server, so the calendar clears, loads and listens again.
   createEffect(
     () => props.serverId,
     (serverId) => {
-      setState((draft) => {
-        draft.calendar = null;
-      });
-      void load();
-      const unsubscribe = props.source.onStale(serverId, () => void load(true));
+      const loaded = loadedSchedule(serverId, visible);
+      if (loaded) {
+        show(serverId, loaded);
+        void load(true, serverId);
+      } else {
+        setShownCalendar(null);
+        setShownWorkflows([]);
+        void load(false, serverId);
+      }
+      const unsubscribe = props.source.onStale(serverId, (change) =>
+        change === "workflows" ? refreshWorkflows() : refresh(),
+      );
       return () => {
         generation++;
         unsubscribe();
@@ -194,11 +306,18 @@ export function ScheduleView(props: ScheduleViewProps) {
     },
   );
   onSettled(() => {
-    // A planned run that passes without a result keeps its place; the clock only moves "now".
     const clock = window.setInterval(() => setNow(new Date()), 60_000);
     return () => window.clearInterval(clock);
   });
 
+  const create = createMemo(() => {
+    const ports = props.routinePorts;
+    return ports
+      ? scheduleRoutineCreate(ports, refresh, () => actionToast.warning(t("routine.settings.runInSaveFailed")))
+      : undefined;
+  });
+
+  const headerFrame = createPageHeaderFrame();
   return (
     <div class="schedule-pane">
       <RoutineCalendar
@@ -209,15 +328,14 @@ export function ScheduleView(props: ScheduleViewProps) {
         timeZone={timeZone}
         hostName={props.hostName}
         state={state.phase}
-        onRangeChange={(first, last) => {
-          range = rangeAround(Date.parse(first), Date.parse(last));
-          void load();
-        }}
+        onRangeChange={(first, last) => showRange(Date.parse(first), Date.parse(last))}
         onOpenRoutine={openRoutine}
         onOpenAgent={props.onOpenAgent}
         onRetry={() => void load()}
         onCreateRoutine={props.onCreateRoutine}
+        create={create()}
         onBack={props.onBack}
+        frame={headerFrame()}
       />
     </div>
   );

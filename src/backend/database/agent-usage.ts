@@ -1,24 +1,31 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { KEY_ONLY_PROVIDERS } from "@openbot/contracts/agent-providers";
 import {
   type AgentAnalytics,
   type AgentAnalyticsInput,
-  type AnalyticsProviderDay,
-  type AnalyticsTotals,
-  analyticsDate,
   type ConversationMessage,
   decodeUsageTokens,
-  emptyAnalyticsTotals,
   type HostAnalytics,
   type HostAnalyticsInput,
   parseAgentAnalyticsInput,
-  parseHostAnalyticsInput,
+  type ServerRecap,
   type UsageTokens,
 } from "@openbot/contracts/ipc";
-import type { DynamicRecord } from "@openbot/contracts/runtime-values";
 import { estimateUsageCost } from "../agent/usage-pricing";
-import type { DatabaseCore } from "./database-core";
-import { databaseRow, databaseRows, optionalNumberColumn, requiredStringColumn } from "./database-rows";
+import { type DatabaseCore, supersedeAggregateEvents } from "./database-core";
+import { databaseRow, databaseRows, requiredNumberColumn, requiredStringColumn } from "./database-rows";
+import { readServerRecaps, type ServerRecapQuery } from "./server-recap";
+import { cachedStatement } from "./statement-cache";
+import {
+  readMemberMessageStats,
+  readUsageReport,
+  recordCost,
+  TOKEN_KEYS,
+  usageCollectionStartedAt,
+} from "./usage-report";
+
+const ANTIGRAVITY_SUBAGENT_USAGE_OWNER = "antigravity-subagent-usage";
 
 export interface UsageSample {
   agentId: string;
@@ -31,31 +38,67 @@ export interface UsageSample {
   baseline: boolean;
   reportedCost?: number | null;
   occurredAt?: string;
-  /** The prompt of the last request in this update, when the provider reports it. */
   lastRequestInputTokens?: number | null;
-  /** The smallest prompt of all the requests in this update, when the provider reports each request. */
-  smallestRequestInputTokens?: number | null;
-  /**
-   * The provider's totals before this update. A counter with no checkpoint starts from them, so its
-   * first update records only the new requests.
-   */
+  requestTokens?: readonly UsageTokens[] | null;
   previousTokens?: UsageTokens | null;
-  /**
-   * The counter whose checkpoint keeps `reportedCost`, when the provider reports tokens per prompt but
-   * cost for the whole session. Without one, the cost is kept with the tokens.
-   */
+  processTotals?: boolean;
+  restartedTotals?: boolean;
   costCounterId?: string;
+  zeroCostUnpriced?: boolean;
+  skipEmpty?: boolean;
 }
-const TOKEN_KEYS = ["uncachedInput", "cachedInput", "cacheCreation", "output"] as const;
 
-/** The tokens one model used in a turn. */
+export interface SkillLoadSample {
+  agentId: string;
+  sessionId: string;
+  turnId: string;
+  itemId: string;
+  provider: string;
+  model: string;
+  skill: string;
+  tokens: number | null;
+  occurredAt: string;
+}
+
 export interface TurnModelUsage {
   provider: string;
   model: string;
   tokens: UsageTokens;
 }
 
-/** Owns numeric analytics and cumulative checkpoints. Conversation deletion does not erase usage. */
+export interface TurnUsageTotals {
+  tokens: number;
+  cachedInput: number;
+  cachedInputKnown: boolean;
+  uncachedInput: number | null;
+  cacheCreation: number | null;
+  codexRequests: number | null;
+  costUsd: number | null;
+  costSource: "reported" | "provider-rate" | "estimate" | "mixed" | null;
+}
+
+const CHANGE_VERSION_SQL =
+  "SELECT total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS version";
+const connectionIds = new WeakMap<DatabaseSync, number>();
+let lastConnectionId = 0;
+
+function connectionId(db: DatabaseSync): number {
+  let id = connectionIds.get(db);
+  if (id === undefined) {
+    id = ++lastConnectionId;
+    connectionIds.set(db, id);
+  }
+  return id;
+}
+
+function restartedBelow(saved: UsageTokens, earlier: UsageTokens): boolean {
+  return TOKEN_KEYS.some((key) => {
+    const now = earlier[key];
+    const before = saved[key];
+    return now !== null && before !== null && now < before;
+  });
+}
+
 export class AgentUsage {
   readonly #core: DatabaseCore;
   constructor(core: DatabaseCore) {
@@ -63,11 +106,7 @@ export class AgentUsage {
   }
 
   collectionStartedAt(): string {
-    const row = databaseRow(
-      this.#core.connection.prepare("SELECT applied_at FROM schema_migrations WHERE version = 15").get(),
-    );
-    if (!row) throw new Error("Analytics schema is unavailable.");
-    return requiredStringColumn(row, "applied_at");
+    return usageCollectionStartedAt(this.#core.connection);
   }
 
   reroute(agentId: string, sessionId: string, turnId: string, model: string): void {
@@ -93,12 +132,29 @@ export class AgentUsage {
     this.#core.dispatch(
       `analytics:${sample.agentId}:${digest}`,
       [{ aggregateType: "agent-usage", aggregateId: sample.agentId, eventType: "usage.recorded", payload: { digest } }],
-      (db) => {
-        const previous = databaseRow(
+      (db, sequences) => {
+        const sequence = sequences[0];
+        if (sequence !== undefined) supersedeAggregateEvents(db, "agent-usage", sample.agentId, sequence);
+        const alreadyRecorded =
+          databaseRow(
+            db
+              .prepare("SELECT 1 FROM agent_usage_records WHERE agent_id = ? AND record_id = ? LIMIT 1")
+              .get(sample.agentId, digest),
+          ) !== null;
+        if (alreadyRecorded) return null;
+        const checkpoint = databaseRow(
           db
             .prepare("SELECT tokens_json FROM agent_usage_checkpoints WHERE agent_id = ? AND counter_id = ?")
             .get(sample.agentId, sample.counterId),
         );
+        const saved = checkpoint
+          ? decodeUsageTokens(JSON.parse(requiredStringColumn(checkpoint, "tokens_json")))
+          : null;
+        const keepsCheckpoint =
+          saved !== null &&
+          !sample.restartedTotals &&
+          !(sample.processTotals && restartedBelow(saved, sample.previousTokens ?? tokens));
+        const previous = keepsCheckpoint ? checkpoint : null;
         const costCheckpoint = sample.costCounterId
           ? databaseRow(
               db
@@ -116,16 +172,11 @@ export class AgentUsage {
               ? previousCost
               : null
             : Math.max(sample.reportedCost, typeof previousCost === "number" ? previousCost : 0);
-        const before = previous
-          ? decodeUsageTokens(JSON.parse(requiredStringColumn(previous, "tokens_json")))
-          : sample.baseline
-            ? null
-            : (sample.previousTokens ?? null);
+        const before = keepsCheckpoint ? saved : sample.baseline ? null : (sample.previousTokens ?? null);
         const delta: UsageTokens = { ...tokens };
         for (const key of TOKEN_KEYS) {
           const current = tokens[key];
           const prior = before?.[key];
-          // Counter resets need an explicit new counter id, never a negative delta treated as fresh usage.
           delta[key] =
             current === null || (before && prior === null)
               ? null
@@ -141,8 +192,6 @@ export class AgentUsage {
           sample.counterId,
           JSON.stringify(sample.costCounterId ? tokens : { ...tokens, reportedCost }),
         );
-        // A session that has records but no cost checkpoint ran before its costs were kept. Its
-        // first cost report also counts that earlier use, so the report is only the start.
         const costStartUnknown =
           sample.costCounterId && sample.reportedCost != null && typeof previousCost !== "number"
             ? databaseRow(
@@ -156,21 +205,18 @@ export class AgentUsage {
             "INSERT INTO agent_usage_checkpoints VALUES (?, ?, ?) ON CONFLICT(agent_id, counter_id) DO UPDATE SET tokens_json = excluded.tokens_json",
           ).run(sample.agentId, sample.costCounterId, JSON.stringify({ reportedCost }));
         if ((!before && sample.baseline) || sample.turnId === "baseline") return null;
-        // A resumed Claude process reports its cost from 0, so the cost of its first turn is unknown.
-        // That turn, and a Claude report with no cost, are priced from list rates instead.
-        const reported =
+        if (sample.skipEmpty && TOKEN_KEYS.every((key) => !delta[key])) return null;
+        const reportedDelta =
           sample.reportedCost === undefined ||
           sample.reportedCost === null ||
           costStartUnknown ||
           (!sample.costCounterId && before && typeof previousCost !== "number")
             ? null
-            : {
-                cost: Math.max(0, sample.reportedCost - (typeof previousCost === "number" ? previousCost : 0)),
-                basis:
-                  sample.provider === "opencode"
-                    ? "OpenCode session cost report; API-equivalent rates, not subscription charges"
-                    : "Claude SDK list-price estimate; https://platform.claude.com/docs/en/about-claude/pricing; verified 2026-09-07",
-              };
+            : Math.max(0, sample.reportedCost - (typeof previousCost === "number" ? previousCost : 0));
+        const reported =
+          reportedDelta === null || (sample.zeroCostUnpriced && reportedDelta === 0)
+            ? null
+            : { cost: reportedDelta, basis: reportedCostBasis(sample.provider) };
         const turn = databaseRow(
           db
             .prepare("SELECT occurred_at FROM agent_usage_activity WHERE agent_id = ? AND activity_id = ?")
@@ -185,7 +231,7 @@ export class AgentUsage {
             sample.model,
             delta,
             sample.lastRequestInputTokens ?? null,
-            sample.smallestRequestInputTokens ?? null,
+            sample.requestTokens ?? null,
             occurredAt,
           );
         db.prepare("INSERT INTO agent_usage_records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
@@ -206,17 +252,54 @@ export class AgentUsage {
     );
   }
 
+  antigravitySubagentUsageSince(): string {
+    const connection = this.#core.connection;
+    connection
+      .prepare("INSERT OR IGNORE INTO agent_usage_checkpoints VALUES (?, ?, ?)")
+      .run(ANTIGRAVITY_SUBAGENT_USAGE_OWNER, "since", JSON.stringify(new Date().toISOString()));
+    const row = databaseRow(
+      connection
+        .prepare("SELECT tokens_json FROM agent_usage_checkpoints WHERE agent_id = ? AND counter_id = ?")
+        .get(ANTIGRAVITY_SUBAGENT_USAGE_OWNER, "since"),
+    );
+    const since = row ? JSON.parse(requiredStringColumn(row, "tokens_json")) : null;
+    return typeof since === "string" ? since : new Date().toISOString();
+  }
+
+  recordSkillLoad(sample: SkillLoadSample): void {
+    const cost =
+      sample.tokens === null
+        ? null
+        : estimateUsageCost(
+            sample.provider,
+            sample.model,
+            { uncachedInput: sample.tokens, cachedInput: 0, cacheCreation: 0, output: 0 },
+            null,
+            null,
+            sample.occurredAt,
+          ).cost;
+    this.#core.connection
+      .prepare("INSERT OR IGNORE INTO agent_usage_skill_loads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        sample.agentId,
+        JSON.stringify([sample.sessionId, sample.itemId, sample.skill]),
+        sample.sessionId,
+        sample.turnId,
+        sample.provider,
+        sample.model,
+        sample.skill,
+        sample.tokens,
+        cost,
+        sample.occurredAt,
+      );
+  }
+
   startTurn(agentId: string, sessionId: string, turnId: string, provider: string, model: string): void {
     this.#core.connection
       .prepare("INSERT OR IGNORE INTO agent_usage_activity VALUES (?, ?, ?, ?, ?, ?, 'turn', ?)")
       .run(agentId, `turn:${sessionId}:${turnId}`, sessionId, turnId, provider, model, new Date().toISOString());
   }
 
-  /**
-   * The token counts of one turn by provider and model, summed over its records. An empty list
-   * means the provider reported none. A count is `null` when one record lacks it, so a partial sum
-   * never reads as complete. `since` bounds the read to the agent's recent rows on `agent_usage_date`.
-   */
   readTurn(agentId: string, turnId: string, since: string): TurnModelUsage[] {
     const rows = databaseRows(
       this.#core.connection
@@ -245,192 +328,104 @@ export class AgentUsage {
     return [...models.values()];
   }
 
-  /**
-   * All the tokens of one turn and its cost, summed over its records, or `null` when the provider
-   * reported none. The tokens add the known counts, as the analytics total does. The cost is `null`
-   * when one record has no cost, so a partial sum never reads as complete.
-   */
-  readTurnTotals(agentId: string, turnId: string, since: string): { tokens: number; costUsd: number | null } | null {
+  readTurnTotals(agentId: string, turnId: string, since: string): TurnUsageTotals | null {
     const rows = databaseRows(
       this.#core.connection
         .prepare(
-          "SELECT tokens_json, estimated_cost_usd FROM agent_usage_records WHERE agent_id = ? AND occurred_at >= ? AND turn_id = ?",
+          "SELECT provider, model, occurred_at, tokens_json, estimated_cost_usd, rate_basis FROM agent_usage_records WHERE agent_id = ? AND occurred_at >= ? AND turn_id = ?",
         )
         .all(agentId, since, turnId),
     );
+    return this.#totals(rows);
+  }
+
+  readSessionTotals(agentId: string, sessionId: string, since: string): TurnUsageTotals | null {
+    return this.#totals(
+      databaseRows(
+        this.#core.connection
+          .prepare(
+            "SELECT provider, model, occurred_at, tokens_json, estimated_cost_usd, rate_basis FROM agent_usage_records WHERE agent_id = ? AND occurred_at >= ? AND session_id = ?",
+          )
+          .all(agentId, since, sessionId),
+      ),
+      true,
+    );
+  }
+
+  #totals(rows: ReturnType<typeof databaseRows>, requireComplete = false): TurnUsageTotals | null {
     if (rows.length === 0) return null;
     let tokens = 0;
+    let cachedInput = 0;
+    let cachedInputKnown = true;
+    let uncachedInput: number | null = 0;
+    let cacheCreation: number | null = 0;
+    let codexRequests = 0;
     let costUsd: number | null = 0;
+    let costSource: TurnUsageTotals["costSource"] = null;
     for (const row of rows) {
       const counts = decodeUsageTokens(JSON.parse(requiredStringColumn(row, "tokens_json")));
       for (const key of TOKEN_KEYS) tokens += counts[key] ?? 0;
-      const cost = optionalNumberColumn(row, "estimated_cost_usd");
+      cachedInput += counts.cachedInput ?? 0;
+      if (counts.cachedInput === null) cachedInputKnown = false;
+      uncachedInput =
+        uncachedInput === null || counts.uncachedInput === null ? null : uncachedInput + counts.uncachedInput;
+      cacheCreation =
+        cacheCreation === null || counts.cacheCreation === null ? null : cacheCreation + counts.cacheCreation;
+      const cost = requireComplete && TOKEN_KEYS.some((key) => counts[key] === null) ? null : recordCost(row, counts);
       costUsd = costUsd === null || cost === null ? null : costUsd + cost;
+      const provider = requiredStringColumn(row, "provider");
+      if (provider === "codex" && TOKEN_KEYS.some((key) => (counts[key] ?? 0) > 0)) codexRequests += 1;
+      const source =
+        row.rate_basis !== reportedCostBasis(provider)
+          ? "estimate"
+          : provider === "grok" || provider === "acp"
+            ? "reported"
+            : "provider-rate";
+      costSource = costSource === null || costSource === source ? source : "mixed";
     }
-    return { tokens, costUsd };
+    return {
+      tokens,
+      cachedInput,
+      cachedInputKnown,
+      uncachedInput,
+      cacheCreation,
+      codexRequests: codexRequests || null,
+      costUsd,
+      costSource: costUsd === null ? null : costSource,
+    };
   }
 
   read(raw: AgentAnalyticsInput): AgentAnalytics {
-    // A spread does not trigger excess-property checking, so the host-only arrays of a
-    // single-agent report are dropped by name rather than left for a decoder to strip.
-    const { agents: _agents, providerDaily: _providerDaily, ...report } = this.readHost(parseAgentAnalyticsInput(raw));
+    const {
+      agents: _agents,
+      providerDaily: _providerDaily,
+      skills: _skills,
+      ...report
+    } = this.readHost(parseAgentAnalyticsInput(raw));
     return { ...report, agentId: raw.agentId };
   }
 
+  changeVersion(): string | null {
+    const db = this.#core.connection;
+    if (db.isTransaction) return null;
+    const row = databaseRow(cachedStatement(db, CHANGE_VERSION_SQL).get());
+    if (!row) return null;
+    return `${connectionId(db)}:${requiredNumberColumn(row, "changes")}:${requiredNumberColumn(row, "version")}`;
+  }
+
   readHost(raw: HostAnalyticsInput): HostAnalytics {
-    const input = parseHostAnalyticsInput(raw);
-    // One statement per shape rather than one with `(? IS NULL OR agent_id = ?)`. That
-    // predicate cannot be answered from an index in either case, so both reads scanned all
-    // retained history: a seven-day report cost as much as the whole table, and a report
-    // left open repeated it after every turn. Each shape now seeks - the host-wide read on
-    // the date-leading index, the agent read on the leading `agent_id` of its own.
-    const rangeStart = new Date(Date.parse(input.startDate) - 86400000).toISOString();
-    const rangeEnd = new Date(Date.parse(input.endDate) + 2 * 86400000).toISOString();
-    const readRange = (table: string): DynamicRecord[] =>
-      databaseRows(
-        input.agentId
-          ? this.#core.connection
-              .prepare(`SELECT * FROM ${table} WHERE agent_id = ? AND occurred_at >= ? AND occurred_at < ?`)
-              .all(input.agentId, rangeStart, rangeEnd)
-          : this.#core.connection
-              .prepare(`SELECT * FROM ${table} WHERE occurred_at >= ? AND occurred_at < ?`)
-              .all(rangeStart, rangeEnd),
-      );
-    const records = readRange("agent_usage_records");
-    const activity = readRange("agent_usage_activity");
-    const totals = bucket();
-    const days = new Map<string, Bucket>();
-    for (
-      let date = new Date(input.startDate);
-      date.getTime() <= Date.parse(input.endDate);
-      date.setUTCDate(date.getUTCDate() + 1)
-    )
-      days.set(date.toISOString().slice(0, 10), bucket());
-    const models = new Map<string, { provider: string; model: string; bucket: Bucket }>();
-    const agents = new Map<string, Bucket>();
-    // The chart reads two measures per [date, provider], and a Bucket would allocate three
-    // Sets per cell - about 3,300 at the 367-day cap - for fields this row never carries.
-    const providerDays = new Map<string, AnalyticsProviderDay>();
-    let updatedAt: string | null = null;
-    const targets = (row: DynamicRecord): { targets: Bucket[]; cell: AnalyticsProviderDay | null } => {
-      const occurred = requiredStringColumn(row, "occurred_at");
-      const date = analyticsDate(new Date(occurred), input.timeZone);
-      const day = days.get(date);
-      if (!day) return { targets: [], cell: null };
-      const updated = typeof row.recorded_at === "string" ? row.recorded_at : occurred;
-      if (!updatedAt || updated > updatedAt) updatedAt = updated;
-      const provider = requiredStringColumn(row, "provider");
-      const model = requiredStringColumn(row, "model");
-      const key = JSON.stringify([provider, model]);
-      let entry = models.get(key);
-      if (!entry) {
-        entry = { provider, model, bucket: bucket() };
-        models.set(key, entry);
-      }
-      // The bucket is created past the day guard, so an agent whose rows all fall outside
-      // the range stays out of the table instead of arriving as a row of zeroes.
-      const agentId = requiredStringColumn(row, "agent_id");
-      let agentEntry = agents.get(agentId);
-      if (!agentEntry) {
-        agentEntry = bucket();
-        agents.set(agentId, agentEntry);
-      }
-      const cellKey = JSON.stringify([date, provider]);
-      let cell = providerDays.get(cellKey);
-      if (!cell) {
-        cell = { date, provider, processedTokens: 0, cachedInput: null, estimatedCostUsd: null };
-        providerDays.set(cellKey, cell);
-      }
-      return { targets: [totals, day, entry.bucket, agentEntry], cell };
-    };
-    for (const row of records) {
-      const tokens = decodeUsageTokens(JSON.parse(requiredStringColumn(row, "tokens_json")));
-      const turn = JSON.stringify([row.agent_id, row.provider, row.session_id, row.turn_id]);
-      const scope = targets(row);
-      for (const target of scope.targets) {
-        if (TOKEN_KEYS.some((key) => tokens[key] !== null)) target.usageTurns.add(turn);
-        target.sessions.add(JSON.stringify([row.agent_id, row.provider, row.session_id]));
-        for (const key of TOKEN_KEYS) {
-          if (tokens[key] !== null) {
-            target.values[key] = (target.values[key] ?? 0) + tokens[key];
-            target.values.processedTokens += tokens[key];
-          }
-        }
-        if (TOKEN_KEYS.some((key) => tokens[key] === null)) target.values.incompleteRecords++;
-        if (typeof row.estimated_cost_usd === "number")
-          target.values.estimatedCostUsd = (target.values.estimatedCostUsd ?? 0) + row.estimated_cost_usd;
-        else target.values.unpricedRecords++;
-      }
-      // Only this loop feeds the cell: tokens and cost live on agent_usage_records, and the
-      // activity rows below carry turn and message counts the cell does not hold.
-      const cell = scope.cell;
-      if (cell) {
-        for (const key of TOKEN_KEYS) if (tokens[key] !== null) cell.processedTokens += tokens[key];
-        if (tokens.cachedInput !== null) cell.cachedInput = (cell.cachedInput ?? 0) + tokens.cachedInput;
-        if (typeof row.estimated_cost_usd === "number")
-          cell.estimatedCostUsd = (cell.estimatedCostUsd ?? 0) + row.estimated_cost_usd;
-      }
-    }
-    for (const row of activity) {
-      for (const target of targets(row).targets) {
-        if (row.kind === "turn") {
-          target.turns.add(JSON.stringify([row.agent_id, row.provider, row.session_id, row.turn_id]));
-          target.sessions.add(JSON.stringify([row.agent_id, row.provider, row.session_id]));
-        } else if (row.kind === "user") target.values.userMessages++;
-        else target.values.assistantMessages++;
-      }
-    }
-    const summary = finish(totals);
-    return {
-      ...input,
-      collectionStartedAt: this.collectionStartedAt(),
-      updatedAt,
-      totals: summary,
-      daily: [...days].map(([date, item]) => ({ date, ...finish(item) })),
-      models: [...models.values()]
-        .map(({ provider, model, bucket: item }) => ({
-          provider,
-          model,
-          ...finish(item),
-          share: summary.processedTokens ? item.values.processedTokens / summary.processedTokens : 0,
-        }))
-        .sort((a, b) => b.processedTokens - a.processedTokens),
-      agents: [...agents]
-        .map(([agentId, item]) => ({
-          agentId,
-          ...finish(item),
-          share: summary.processedTokens ? item.values.processedTokens / summary.processedTokens : 0,
-        }))
-        // Agent ids are unique, so the tiebreak makes the order of two equal rows a
-        // decision rather than a consequence of the unordered SELECT above.
-        .sort((a, b) => b.processedTokens - a.processedTokens || a.agentId.localeCompare(b.agentId)),
-      // daily leans on the insertion order of a map seeded date by date; this map is built
-      // lazily from an ORDER BY-less SELECT, so the order is sorted rather than inherited.
-      providerDaily: [...providerDays.values()].sort(
-        (a, b) => a.date.localeCompare(b.date) || a.provider.localeCompare(b.provider),
-      ),
-    };
+    return readUsageReport(this.#core.connection, raw);
+  }
+
+  readMemberMessageStats() {
+    return readMemberMessageStats(this.#core.connection);
+  }
+
+  readRecaps(query: ServerRecapQuery): ServerRecap[] {
+    return readServerRecaps(this.#core.connection, query);
   }
 }
-interface Bucket {
-  values: AnalyticsTotals;
-  sessions: Set<string>;
-  turns: Set<string>;
-  usageTurns: Set<string>;
-}
-function bucket(): Bucket {
-  return { values: emptyAnalyticsTotals(), sessions: new Set(), turns: new Set(), usageTurns: new Set() };
-}
-function finish(item: Bucket): AnalyticsTotals {
-  return {
-    ...item.values,
-    sessions: item.sessions.size,
-    turns: item.turns.size,
-    missingUsageTurns: [...item.turns].filter((turn) => !item.usageTurns.has(turn)).length,
-  };
-}
 
-/** Called inside the conversation writer's transaction; only message identity and counts survive. */
 export function recordUsageMessage(
   db: DatabaseSync,
   agentId: string,
@@ -445,8 +440,11 @@ export function recordUsageMessage(
       (message.itemType && message.itemType !== "agentMessage" && message.itemType !== "final_answer"))
   )
     return;
-  db.prepare(`INSERT OR IGNORE INTO agent_usage_activity
-    SELECT ?, ?, '', ?, ?, ?, ?, ? WHERE ? >= (SELECT applied_at FROM schema_migrations WHERE version = 15)`).run(
+  cachedStatement(
+    db,
+    `INSERT OR IGNORE INTO agent_usage_activity
+    SELECT ?, ?, '', ?, ?, ?, ?, ? WHERE ? >= (SELECT applied_at FROM schema_migrations WHERE version = 15)`,
+  ).run(
     agentId,
     `message:${message.id}`,
     message.turnId ?? "",
@@ -456,4 +454,15 @@ export function recordUsageMessage(
     message.createdAt,
     message.createdAt,
   );
+}
+
+function reportedCostBasis(provider: string) {
+  if (provider === "opencode") return "OpenCode session cost report; API-equivalent rates, not subscription charges";
+  if (provider === "grok") return "Grok CLI prompt cost report";
+  if (provider === "pi" || KEY_ONLY_PROVIDERS.some((id) => id === provider))
+    return "Pi session cost report; rates of Pi's model list, not subscription charges";
+  if (provider === "mistral")
+    return "Mistral Vibe session cost report; rates of the Mistral model list, not subscription charges";
+  if (provider === "acp") return "Custom agent session cost report";
+  return "Claude SDK list-price estimate; https://platform.claude.com/docs/en/about-claude/pricing; verified 2026-09-07";
 }

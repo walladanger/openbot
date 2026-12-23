@@ -14,7 +14,7 @@ description: "Turn a design frame into a spec a developer can build from: compon
 ## Inputs
 
 1. **The frame.** In this order:
-   - An installed Figma plugin. Find it with `tool_search` in the `openbot` tools. Read the frame, its
+   - The tools of an installed Figma plugin; `openbot.tool_search` does not list them. Read the frame, its
      components, styles and variables.
    - A signed-in Figma tab in `openbot_browser`. Call `openbot_browser.list_tabs` first. Read values from the
      inspect panel.
@@ -57,12 +57,21 @@ Components
 Layout
 - <region>: <stack or grid>, gap <n>, padding <n>, <resize behavior>
 Tokens
+
 | Kind | Token | Value | Used in |
+| --- | --- | --- | --- |
+
 Drift
+
 | Place | Value | Nearest token | Note |
+| --- | --- | --- | --- |
 | Card padding | 18 px | space-4 (16 px) | Use space-4 or add a token |
+
 States
+
 | Element | Default | Hover | Focus | Disabled | Loading | Empty | Error |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+
 Motion: <items or "none shown">
 Content rules: <limits and formats>
 Open questions

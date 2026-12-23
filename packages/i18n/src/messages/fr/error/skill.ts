@@ -2,7 +2,6 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/skill";
 
 export const messages = {
-  // Skill package, library, and marketplace errors.
   "error.skill.symlinks": "Les paquets de compétences ne peuvent pas contenir de liens symboliques.",
   "error.skill.expandedTooLarge": "La compétence décompressée doit faire moins de 10 Mo.",
   "error.skill.irregularEntry":
@@ -35,6 +34,8 @@ export const messages = {
   "error.skill.notFound": "Compétence introuvable.",
   "error.skill.disableModified":
     "Cette compétence a des modifications locales. Enregistrez ou harmonisez les deux copies des fournisseurs avant de la désactiver.",
+  "error.skill.disableDifferentChanges":
+    "Cette compétence a été modifiée de deux façons différentes. Demandez à l’agent de ne garder qu’une version, puis désactivez à nouveau la compétence.",
   "error.skill.disableNeedsRepair": "Cette compétence doit être réparée avant de pouvoir être désactivée.",
   "error.skill.enableNeedsRepair": "Cette compétence doit être réparée avant de pouvoir être activée.",
   "error.skill.providerFolderOccupied":
@@ -49,10 +50,23 @@ export const messages = {
   "error.skill.publishUntracked":
     "{name} a été installée avant le suivi exact des versions. Mettez-la à jour ou réparez-la avant la publication.",
   "error.skill.tooManySkills": "Un agent peut avoir jusqu’à {limit} compétences.",
-  "error.skill.unmanagedExists": "Une compétence non gérée existe déjà à l’emplacement {path}.",
+  "error.skill.ownSkillExists":
+    "Cet agent a déjà sa propre compétence nommée {slug}. Demandez à l’agent de renommer ou de supprimer cette compétence, puis ajoutez de nouveau cette compétence.",
+  "error.skill.managedSlug":
+    "OpenBot donne à chaque agent sa propre compétence {slug}. Donnez un autre nom à cette compétence.",
   "error.skill.templateMarkdownTooLarge": "{name} : SKILL.md dépasse 64 Ko. Raccourcissez-le avant la publication.",
   "error.skill.localNoRevisions": "La compétence locale n’a aucune révision publiée.",
+  "error.skill.localNotFound":
+    "Cette compétence locale n’existe pas. Vérifiez son ID dans la liste des compétences locales.",
+  "error.skill.localRevisionNotFound":
+    "Cette compétence locale n’a pas de révision {revision}. Sa dernière révision est {latest}.",
+  "error.skill.localRevisionAhead":
+    "La révision {revision} de cette compétence n’existe pas encore. Sa dernière révision est {latest}. Mettez expectedRevision à {latest}.",
+  "error.skill.localRevisionChanged":
+    "Cette compétence a changé après la révision {revision}. Sa dernière révision est {latest}. Lisez-la avant de la réviser.",
   "error.skill.localNameTaken": "Une compétence locale porte déjà ce nom. Révisez-la plutôt.",
+  "error.skill.localNameClash":
+    "Ce nom et la compétence locale « {name} » donnent tous deux « {slug} ». Pour modifier cette compétence, révisez-la. Pour ajouter une compétence, changez les lettres latines ou les chiffres de ce nom.",
   "error.skill.localKeepName": "Gardez le même nom de compétence lors de sa révision.",
   "error.skill.localRelativeFolder":
     "Utilisez un dossier de compétence relatif dans l’espace de travail de l’agent actuel.",
@@ -61,4 +75,15 @@ export const messages = {
   "error.skill.localMissingSkillFile": "Le dossier de la compétence doit contenir SKILL.md à sa racine.",
   "error.skill.pathSymlink": "Les chemins des compétences ne peuvent pas contenir de liens symboliques.",
   "error.skill.folderNotRead": "{provider} ne lit pas {folder}. Copiez ce dossier dans {target}.",
+  "error.skill.githubLinkInvalid": "Collez un lien vers un dépôt ou un dossier GitHub.",
+  "error.skill.githubNotFound": "OpenBot ne peut pas ouvrir {repository}. Le dépôt est privé ou n'existe pas.",
+  "error.skill.githubNoSkills": "Il n'y a pas de SKILL.md dans {folder}.",
+  "error.skill.githubUnavailable": "OpenBot ne peut pas lire GitHub pour le moment. Réessayez plus tard.",
+  "error.skill.githubRateLimited":
+    "GitHub limite la fréquence à laquelle OpenBot peut le lire sans compte. Réessayez dans une heure.",
+  "error.skill.githubTooLarge":
+    "OpenBot ne peut pas lire tous les fichiers de {repository}. Le dépôt est trop volumineux.",
+  "error.skill.githubHostTooOld": "Mettez à jour ce serveur pour ajouter des compétences depuis GitHub.",
+  "error.skill.publishGithub":
+    "{name} vient de GitHub. Vous pouvez publier uniquement les compétences que vous avez créées.",
 } as const satisfies PartialTranslation<typeof source>;

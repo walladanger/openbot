@@ -31,15 +31,13 @@
   height: 128%;
 }
 
-/* A photo keeps its own colours, as on mobile, so only a generated face lights up. */
 .agent-settings-avatar:hover:not(:has(.agent-avatar-custom)) {
   filter: brightness(1.08);
 }
 
-/* The pencil badge of the mobile edit screen: it shows that the face opens an editor. */
 .agent-settings-avatar-badge {
   position: absolute;
-  right: -4px;
+  inset-inline-end: -4px;
   bottom: -4px;
   display: grid;
   width: 24px;
@@ -52,8 +50,8 @@
 }
 
 .agent-settings-avatar-badge-icon {
-  width: 11px;
-  height: 11px;
+  width: var(--openbot-icon-xs);
+  height: var(--openbot-icon-xs);
 }
 
 .agent-routines-overlay {
@@ -81,7 +79,6 @@
   gap: var(--openbot-space-2);
 }
 
-/* One card for each routine: the row opens the routine, and the switch at the end pauses it. */
 .agent-routine-list-item {
   display: grid;
   min-height: 52px;
@@ -102,8 +99,9 @@
   border: 0;
   border-radius: 0;
   background: transparent;
-  padding: var(--openbot-space-2) 0 var(--openbot-space-2) var(--openbot-space-4);
-  text-align: left;
+  padding-block: var(--openbot-space-2);
+  padding-inline: var(--openbot-space-4) 0;
+  text-align: start;
 }
 
 .agent-routine-row:focus-visible {
@@ -144,8 +142,8 @@
 }
 
 .agent-routine-action-buttons svg {
-  width: 15px;
-  height: 15px;
+  width: var(--openbot-icon-md);
+  height: var(--openbot-icon-md);
 }
 
 .agent-routine-status-icon-active,
@@ -166,13 +164,8 @@
 .agent-routine-status-icon-paused > svg {
   width: 16px;
   height: 16px;
-  stroke-width: var(--openbot-icon-stroke);
 }
 
-/*
- * Only the card shows hover. The ghost button hover would paint the row a second colour, so the row
- * and the switch area would not match.
- */
 @media (hover: hover) and (pointer: fine) {
   .agent-routine-card:has(.agent-routine-row:hover) {
     background: var(--openbot-hover);
@@ -200,6 +193,58 @@
 
 .agent-routine-active-toggle {
   justify-content: space-between;
+}
+
+.agent-routine-run-in {
+  padding-inline-start: var(--openbot-space-2);
+}
+
+.agent-routine-check-script {
+  display: grid;
+  gap: var(--openbot-space-1-5);
+}
+
+.agent-routine-check-script > span {
+  margin: 0;
+  margin-inline-start: var(--openbot-space-2);
+}
+
+.agent-routine-check-script > .ui-text {
+  margin-inline-start: var(--openbot-space-2);
+}
+
+.agent-routine-check-script-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--openbot-space-2);
+  margin-inline-start: var(--openbot-space-2);
+}
+
+.agent-routine-end-time {
+  display: grid;
+  gap: var(--openbot-space-1-5);
+}
+
+.agent-routine-end-time > span,
+.agent-routine-end-time > .ui-text {
+  margin-inline-start: var(--openbot-space-2);
+}
+
+.agent-routine-end-time-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--openbot-space-2);
+  margin-inline-start: var(--openbot-space-2);
+}
+
+.agent-routine-check-script-row code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--openbot-text-primary);
+  font-family: var(--openbot-font-mono);
+  font-size: var(--openbot-text-sm);
 }
 
 .agent-routine-active-toggle > span {
@@ -309,6 +354,7 @@
 
 .agent-routine-editor {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
 }
 
@@ -319,9 +365,9 @@
 .agent-routine-editor-actions {
   display: flex;
   min-height: 34px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
   margin: 0;
   border: 0;
   padding: 0;
@@ -336,9 +382,9 @@
   font-size: var(--openbot-text-sm);
 }
 
-/* The shared field puts the label first and fills the row. Here the switch comes first, beside its state word. */
 .ui-switch-field.agent-routine-active-toggle {
   width: auto;
+  align-self: flex-start;
   flex-direction: row-reverse;
   justify-content: flex-end;
 }
@@ -350,12 +396,13 @@
 
 .agent-routine-action-buttons {
   display: flex;
-  flex-wrap: nowrap;
-  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 7px;
 }
 
 .agent-routine-action-buttons button {
+  flex: 1 1 auto;
+  justify-content: center;
   min-height: 32px;
   border-radius: var(--openbot-radius-md);
   padding-inline: 11px;
@@ -387,6 +434,7 @@
 }
 
 .agent-routine-instruction-field textarea {
+  field-sizing: fixed;
   height: 158px;
   min-height: 158px;
   max-height: 158px;
@@ -402,12 +450,11 @@
   margin-top: 0;
 }
 
-/* What a field misses, under its control, where the field limit goes. */
 .agent-routine-field-error {
-  margin: var(--openbot-space-1-5) 0 0 var(--openbot-space-2);
+  margin-block: var(--openbot-space-1-5) 0;
+  margin-inline: var(--openbot-space-2) 0;
 }
 
-/* Schedule or webhook: two equal choices above the trigger. */
 .agent-routine-trigger-kind {
   display: grid;
   min-width: 0;
@@ -424,17 +471,16 @@
   height: var(--openbot-icon-sm);
 }
 
-/* The schedule and history are fields, so their headings match the field labels. */
 .agent-routine-when h3,
 .agent-routine-history h3 {
-  margin: 0 0 var(--openbot-space-1-5) var(--openbot-space-2);
+  margin-block: 0 var(--openbot-space-1-5);
+  margin-inline: var(--openbot-space-2) 0;
   color: var(--openbot-text-secondary);
   font-size: var(--openbot-text-md);
   font-weight: inherit;
   line-height: var(--openbot-leading-md);
 }
 
-/* A pointer and value row in the webhook filters. A JSON Pointer is longer than its value. */
 .agent-routine-event-filter {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) auto;
@@ -466,14 +512,13 @@
   padding: 5px var(--openbot-space-2);
   color: var(--openbot-text-primary);
   font-size: var(--openbot-text-sm);
-  text-align: left;
+  text-align: start;
 }
 
 .ui-button.agent-routine-run-link {
   cursor: pointer;
 }
 
-/* The time, then a muted note: an ignored webhook request, skipped runs, a late start, or why a run failed. */
 .agent-routine-run-text {
   display: flex;
   min-width: 0;
@@ -491,11 +536,16 @@
   white-space: nowrap;
 }
 
+.agent-routine-skip-note {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .agent-routine-history-error {
   margin-bottom: var(--openbot-space-2);
 }
 
-/* A run whose answer went to a messaging place: the run row, then where the answer went. */
 .agent-routine-run-entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -511,7 +561,6 @@
   font-size: var(--openbot-text-sm);
 }
 
-/* The reason is why the answer is missing from the place, so it wraps rather than cuts off. */
 .agent-routine-delivery-note {
   min-width: 0;
   color: var(--openbot-text-muted);
@@ -542,7 +591,6 @@
 .agent-routine-run-icon > svg {
   width: 16px;
   height: 16px;
-  stroke-width: var(--openbot-icon-stroke);
 }
 
 .agent-routine-run-icon-succeeded {
@@ -564,7 +612,6 @@
   color: var(--openbot-text-muted);
 }
 
-/* The overlay fades out with the modal, which is not one of its children. */
 .agent-memories-overlay[data-closed] {
   animation: agent-dialog-overlay-out var(--openbot-duration-dialog) ease;
 }
@@ -594,7 +641,8 @@
   justify-content: space-between;
   gap: var(--openbot-space-3);
   border-bottom: 1px solid var(--openbot-border);
-  padding: var(--openbot-space-2) var(--openbot-space-2) var(--openbot-space-2) var(--openbot-space-3);
+  padding-block: var(--openbot-space-2);
+  padding-inline: var(--openbot-space-3) var(--openbot-space-2);
 }
 
 .agent-memories-heading {
@@ -715,7 +763,7 @@
   padding: var(--openbot-space-2) var(--openbot-space-3);
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
 }
 
 .agent-memory-row-main:focus-visible {
@@ -775,10 +823,6 @@
   color: var(--openbot-danger);
 }
 
-/*
- * Agent settings > Memories. It covers the settings in the pane. A wide pane keeps the page in one
- * column of reading width.
- */
 .agent-memories-view {
   display: flex;
   min-height: 0;
@@ -786,7 +830,6 @@
   flex-direction: column;
 }
 
-/* A memory title is up to 100 characters; the header has the height of one line. */
 .agent-memories-view .settings-panel-header h2 {
   min-width: 0;
   overflow: hidden;
@@ -806,7 +849,6 @@
   margin: 0;
 }
 
-/* The search field has the size of a list row, and its icon and text line up with the New memory row. */
 .agent-memories-search {
   position: relative;
   min-width: 0;
@@ -815,12 +857,11 @@
 .agent-memories-search-icon {
   position: absolute;
   top: 50%;
-  left: calc(var(--openbot-space-3) + 1px);
+  inset-inline-start: calc(var(--openbot-space-3) + 1px);
   width: var(--openbot-icon-sm);
   height: var(--openbot-icon-sm);
   color: var(--openbot-text-muted);
   pointer-events: none;
-  stroke-width: var(--openbot-icon-stroke);
   transform: translateY(-50%);
 }
 
@@ -835,13 +876,6 @@
 
 .agent-memories-search-input::-webkit-search-cancel-button {
   display: none;
-}
-
-.agent-memories-row-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .agent-memories-reading {
@@ -890,17 +924,12 @@
   gap: var(--openbot-space-2);
 }
 
-/* The empty state fills the height the dialog gave it. */
 .agent-memories-view-empty {
   display: flex;
   min-height: 456px;
   flex-direction: column;
 }
 
-/*
- * The page before its first memory: a faint copy of the list above the pitch. The newest sample
- * writes itself in handwriting; when the next one comes, it becomes a typed row and steps back.
- */
 .agent-memories-empty {
   display: grid;
   flex: 1;
@@ -924,7 +953,6 @@
   filter: blur(3px);
 }
 
-/* A new row opens from no height, so the rows under it move down. */
 .agent-memories-empty-item {
   display: grid;
   grid-template-rows: 1fr;
@@ -957,7 +985,6 @@
   opacity: 0.25;
 }
 
-/* The sample rows keep the real row styles, with no fixed height. */
 .agent-memories-empty-row {
   min-height: 0;
 }
@@ -966,7 +993,6 @@
   height: auto;
 }
 
-/* The two texts of a row: the handwriting folds away and the typed text opens when the ink is dry. */
 .agent-memories-empty-fold {
   display: grid;
   transition:
@@ -993,7 +1019,6 @@
   opacity: 1;
 }
 
-/* Handwriting. The app has no hand font, so it uses the one of the system. */
 .agent-memories-hand {
   color: var(--openbot-accent-text);
   font-family: "Bradley Hand", "Noteworthy", "Segoe Print", cursive;
@@ -1009,7 +1034,6 @@
   transform-origin: left top;
 }
 
-/* Each line writes itself from left to right, at the speed of its length. */
 .agent-memories-empty-line {
   white-space: nowrap;
   clip-path: inset(-0.4em calc(100% + 0.2em) -0.4em -0.2em);
@@ -1021,6 +1045,14 @@
   to {
     clip-path: inset(-0.4em -0.2em -0.4em -0.2em);
   }
+}
+
+:dir(rtl) .agent-memories-empty-hand {
+  transform-origin: right top;
+}
+
+:dir(rtl) .agent-memories-empty-line {
+  clip-path: inset(-0.4em -0.2em -0.4em calc(100% + 0.2em));
 }
 
 .agent-memories-empty-meta {
@@ -1057,8 +1089,6 @@
   color: var(--openbot-text-muted);
 }
 
-/* The one handwritten word of the title. It writes itself once. */
-/* Inline, not inline-block: a reader then hears "remember." with no space before the full stop. */
 .agent-memories-empty-word {
   line-height: 1;
   clip-path: inset(-0.4em calc(100% + 0.2em) -0.4em -0.2em);
@@ -1077,15 +1107,14 @@
   margin-top: var(--openbot-space-1);
 }
 
-/* Less motion: one still frame with the full list. */
 .agent-memories-empty[data-still]
-:is(
-  .agent-memories-empty-item,
-  .agent-memories-empty-fold,
-  .agent-memories-empty-line,
-  .agent-memories-empty-meta,
-  .agent-memories-empty-word
-) {
+  :is(
+    .agent-memories-empty-item,
+    .agent-memories-empty-fold,
+    .agent-memories-empty-line,
+    .agent-memories-empty-meta,
+    .agent-memories-empty-word
+  ) {
   animation: none;
   transition: none;
   clip-path: none;
@@ -1194,7 +1223,7 @@
   gap: var(--openbot-space-3);
   padding: var(--openbot-space-1);
   color: inherit;
-  text-align: left;
+  text-align: start;
 }
 
 .agent-skill-open:hover {
@@ -1318,7 +1347,7 @@
 }
 
 .agent-skills-modal .ui-switch-thumb[data-checked] {
-  background: var(--openbot-text-primary);
+  background: var(--openbot-text-on-accent);
 }
 
 .agent-local-library,
@@ -1372,7 +1401,7 @@
   }
 
   .agent-memories-header {
-    padding-left: var(--openbot-space-3);
+    padding-inline-start: var(--openbot-space-3);
   }
 }
 
@@ -1383,7 +1412,6 @@
   }
 }
 
-/* The root list and each page behind it: one column of cards with an even gap. */
 .agent-settings-page {
   display: flex;
   flex-direction: column;
@@ -1394,7 +1422,6 @@
   margin: 0;
 }
 
-/* A switch row inside an inset group: as tall as a link row, the switch on the right. */
 .agent-settings-switch-row {
   display: flex;
   min-height: 40px;
@@ -1408,7 +1435,6 @@
   flex: 1 1 auto;
 }
 
-/* A provider setting: its row, then the notes under it. The row rounds with the card at an end. */
 .agent-session-setting > .ui-select,
 .agent-session-setting .agent-settings-runtime-row {
   border-radius: inherit;
@@ -1427,6 +1453,24 @@
 
 .agent-session-setting-notes:empty {
   display: none;
+}
+
+.agent-memory-source-mode-tabs {
+  margin-bottom: var(--openbot-space-3);
+}
+
+.agent-memory-source-dialog-fields {
+  display: grid;
+  gap: var(--openbot-space-3);
+}
+
+.agent-memory-source-remove-key {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--openbot-space-2);
+  color: var(--openbot-text-secondary);
+  font-size: var(--openbot-text-sm);
+  cursor: pointer;
 }
 
 .agent-settings-runtime-rows .provider-model-trigger-field,
@@ -1464,7 +1508,7 @@
   font-size: var(--openbot-text-md);
   font-weight: var(--openbot-weight-medium);
   line-height: 18px;
-  text-align: left;
+  text-align: start;
 }
 
 .agent-settings-runtime-rows .provider-model-trigger-field .provider-model-trigger-name,
@@ -1486,7 +1530,7 @@
   }
 }
 
-.agent-settings-runtime-rows .provider-model-popover {
+.provider-model-popover.agent-settings-model-popover {
   width: var(--kb-popper-anchor-width);
   min-width: 0;
 }
@@ -1552,4 +1596,24 @@
   color: var(--openbot-text-secondary);
   font-size: var(--openbot-text-sm);
   line-height: 15px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-settings-page [data-search-match] {
+    animation: agent-settings-reveal-flash 1.3s var(--openbot-ease-out);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-settings-page [data-search-match] {
+    animation: agent-settings-reveal-flash 1.3s steps(1, end);
+  }
+}
+
+@keyframes agent-settings-reveal-flash {
+  from,
+  45% {
+    background-color: var(--openbot-accent-soft);
+    box-shadow: inset 0 0 0 2px var(--openbot-accent);
+  }
 }

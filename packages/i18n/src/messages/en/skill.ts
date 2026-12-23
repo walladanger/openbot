@@ -6,6 +6,7 @@ export const messages = defineMessages("skill", {
   "skill.detailsDescription": "{name} details",
   "skill.assignedDescription": "Assigned skills for {name}",
   "skill.addFromMarketplace": "Add from marketplace",
+  "skill.showLocal": "Show local skills",
   "skill.limitReached":
     "This agent has reached the limit of {limit} skills. Remove a skill before you add another one.",
   "skill.managedOnHost": "Skills for this agent are managed on the host.",
@@ -69,7 +70,6 @@ export const messages = defineMessages("skill", {
   "skill.preview.try": "Try skill",
   "skill.preview.linkFailed": "Could not open the link.",
 
-  // The Skills tab of the Marketplace. {agents} is a list of agent names.
   "skill.marketplace.changed": { one: "{name} changed on {count} agent.", other: "{name} changed on {count} agents." },
   "skill.marketplace.updated": { one: "{name} updated on {count} agent.", other: "{name} updated on {count} agents." },
   "skill.marketplace.undone": "The change to {name} is undone.",

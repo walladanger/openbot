@@ -1,53 +1,16 @@
-// OpenBot's own read-only connection to the Computer Use daemon.
-//
-// The rim asks the daemon the same two questions many times a second: which agent holds the
-// desktop, and where its windows are. The driver's command line answers both, but a command line
-// is a process: two spawns for every placement, which is most of the time one placement takes and
-// the reason the rim used to trail a window the user drags.
-//
-// The daemon's own protocol is one JSON object per line over its socket, and the command line is
-// only a short-lived client of it. This is a client that stays: one connection, one request in
-// flight, and the same answers with no process in the way.
-//
-// It writes nothing the desktop can feel. `list_windows` and `sessions_list` are reads, and no
-// other method is sent from here.
-
 import { connect, type Socket } from "node:net";
 import { type DynamicRecord, isDynamicRecord } from "@openbot/contracts/runtime-values";
 import { Effect } from "effect";
 import { CuaDriverFailure } from "./cua-driver-effects";
+import { type ElementFrame, type ElementSnapshot, elementFrameIn, elementReadArgs } from "./cua-driver-element-cursor";
 
-/** How long one read may take before the connection is given up and the tick keeps the last answer. */
 const REQUEST_TIMEOUT_MS = 2_000;
-/**
- * A reply longer than this is not an answer to either question the rim asks.
- *
- * The daemon also answers screenshots and accessibility trees on this protocol, which are megabytes
- * long. None of them are asked for here, so the cap is what keeps a daemon that answers something
- * else from growing this buffer without end.
- */
 const MAX_RESPONSE_BYTES = 4_194_304;
-/** The lease this connection takes, which the daemon keeps alive while the connection is open. */
 const SESSION_ID = "openbot-highlight";
-/**
- * How this lease is told apart from an agent's in `sessions_list`, which is what keeps the rim from
- * reading its own connection as an agent holding the desktop.
- *
- * By the name, because the daemon reports `client_kind: "direct"` for every client of its socket and
- * keeps no record of the kind each one asked for. The name it does keep, as the last eight
- * characters of the session id.
- */
 export const HIGHLIGHT_OWNER_SHORT_ID = SESSION_ID.slice(-8);
 
-/**
- * One request in the daemon's own line protocol, holding only what these reads send.
- *
- * `client_kind` is not optional here: the daemon takes only a known kind, and a request that left
- * it out would be refused. What the daemon reports back for this lease is `direct`, the kind of
- * every client of its socket, which is why the rim tells its own lease apart by name.
- */
 interface DaemonReadRequest {
-  method: "call" | "sessions_list" | "session_end";
+  method: "call" | "list" | "sessions_list" | "session_end";
   name?: string;
   args?: DynamicRecord;
   session_id?: string;
@@ -55,59 +18,87 @@ interface DaemonReadRequest {
 }
 
 interface PendingRequest {
-  resolve: (result: unknown) => void;
+  resolve: (answer: DynamicRecord) => void;
   reject: (error: Error) => void;
 }
 
-/** The reads the rim needs, over one connection that outlives them. */
+export type CuaDriverAnswer = { ok: true; result: unknown } | { ok: false; error: string };
+
+export interface CuaDriverDaemonLimits {
+  timeoutMs: number;
+  maxResponseBytes: number;
+}
+
+function refusal(answer: DynamicRecord): string {
+  return typeof answer.error === "string" ? answer.error : "the request was refused";
+}
+
 export class CuaDriverDaemonClient {
   readonly #socketPath: () => string | null;
+  readonly #sessionId: string;
+  readonly #limits: CuaDriverDaemonLimits;
   #socket: Socket | null = null;
   #pending: PendingRequest[] = [];
   #buffer = "";
 
-  constructor(socketPath: () => string | null) {
+  constructor(
+    socketPath: () => string | null,
+    sessionId = SESSION_ID,
+    limits: CuaDriverDaemonLimits = { timeoutMs: REQUEST_TIMEOUT_MS, maxResponseBytes: MAX_RESPONSE_BYTES },
+  ) {
     this.#socketPath = socketPath;
+    this.#sessionId = sessionId;
+    this.#limits = limits;
   }
 
-  /**
-   * Every window on screen, in front-to-back order.
-   *
-   * Only on-screen windows, because only that list has an order. On macOS the driver numbers
-   * `z_index` from the order WindowServer lists windows in, and WindowServer promises front to back
-   * only for the on-screen list. The full list, off-screen windows included, came back in another
-   * order on macOS 27, and the rim was drawn over the conversation in front of it. The rim reads no
-   * off-screen window in any case.
-   *
-   * The result is the tool's own structured payload, which is what the driver's command line
-   * prints, so the readers above it see exactly what they saw before.
-   */
+  call(
+    name: string,
+    args: DynamicRecord,
+    timeoutMs = this.#limits.timeoutMs,
+  ): Effect.Effect<CuaDriverAnswer, CuaDriverFailure> {
+    return this.#exchange(
+      { method: "call", name, args, session_id: this.#sessionId, client_kind: "cli" },
+      timeoutMs,
+    ).pipe(
+      Effect.map(
+        (answer): CuaDriverAnswer =>
+          answer.ok === true ? { ok: true, result: answer.result } : { ok: false, error: refusal(answer) },
+      ),
+    );
+  }
+
+  listTools(): Effect.Effect<unknown, CuaDriverFailure> {
+    return this.#request({ method: "list", client_kind: "cli" });
+  }
+
   listWindows(): Effect.Effect<unknown, CuaDriverFailure> {
     return this.#request({
       method: "call",
       name: "list_windows",
       args: { on_screen_only: true },
-      session_id: SESSION_ID,
+      session_id: this.#sessionId,
       client_kind: "cli",
     }).pipe(Effect.map((result) => (isDynamicRecord(result) ? result.structuredContent : null)));
   }
 
-  /**
-   * Every live lease the daemon holds, including the agents'.
-   *
-   * This is the daemon's own view rather than a lease's. A client only ever sees its own sessions
-   * through the tools, so the agent's lease - which is what the rim is about - is visible on this
-   * method and on no other.
-   */
+  elementFrame(snapshot: ElementSnapshot, row: number): Effect.Effect<ElementFrame | null, CuaDriverFailure> {
+    return this.#request({
+      method: "call",
+      name: "get_window_state",
+      args: elementReadArgs(snapshot),
+      session_id: this.#sessionId,
+      client_kind: "cli",
+    }).pipe(Effect.map((result) => elementFrameIn(result, row)));
+  }
+
   sessions(): Effect.Effect<unknown, CuaDriverFailure> {
     return this.#request({ method: "sessions_list", client_kind: "cli" });
   }
 
-  /** Ends the lease and drops the connection. Safe to call when nothing is connected. */
-  close(): Effect.Effect<void, CuaDriverFailure> {
+  close(endsDroppedSession = false): Effect.Effect<void, CuaDriverFailure> {
     return Effect.gen({ self: this }, function* () {
-      if (this.#socket)
-        yield* this.#request({ method: "session_end", session_id: SESSION_ID, client_kind: "cli" }).pipe(
+      if (this.#socket || endsDroppedSession)
+        yield* this.#request({ method: "session_end", session_id: this.#sessionId, client_kind: "cli" }).pipe(
           Effect.catch(() => Effect.void),
         );
     }).pipe(
@@ -116,8 +107,21 @@ export class CuaDriverDaemonClient {
   }
 
   #request = Effect.fn("CuaDriverDaemon.request")(function* (this: CuaDriverDaemonClient, payload: DaemonReadRequest) {
+    const answer = yield* this.#exchange(payload);
+    if (answer.ok !== true)
+      return yield* new CuaDriverFailure({
+        cause: new Error(`The Computer Use driver refused a read: ${refusal(answer)}`),
+      });
+    return answer.result;
+  });
+
+  #exchange = Effect.fn("CuaDriverDaemon.exchange")(function* (
+    this: CuaDriverDaemonClient,
+    payload: DaemonReadRequest,
+    timeoutMs = this.#limits.timeoutMs,
+  ) {
     const socket = yield* this.#connection();
-    return yield* Effect.callback<unknown, CuaDriverFailure>((resume) => {
+    return yield* Effect.callback<DynamicRecord, CuaDriverFailure>((resume) => {
       const pending: PendingRequest = {
         resolve: (result) => resume(Effect.succeed(result)),
         reject: (cause) => resume(Effect.fail(new CuaDriverFailure({ cause }))),
@@ -128,13 +132,12 @@ export class CuaDriverDaemonClient {
       } catch (error) {
         this.#drop(error instanceof Error ? error : new Error(String(error)));
       }
-      // Replies have no id. An interrupted read must close the socket before another read.
       return Effect.sync(() => {
         if (this.#pending.includes(pending)) this.#drop(new Error("The Computer Use driver did not answer in time."));
       });
     }).pipe(
       Effect.timeoutOrElse({
-        duration: REQUEST_TIMEOUT_MS,
+        duration: timeoutMs,
         orElse: () =>
           Effect.fail(new CuaDriverFailure({ cause: new Error("The Computer Use driver did not answer in time.") })),
       }),
@@ -180,7 +183,7 @@ export class CuaDriverDaemonClient {
       this.#answer(line);
       newline = this.#buffer.indexOf("\n");
     }
-    if (this.#buffer.length > MAX_RESPONSE_BYTES) {
+    if (this.#buffer.length > this.#limits.maxResponseBytes) {
       this.#drop(new Error("The Computer Use driver answered with more than this connection reads."));
     }
   }
@@ -195,16 +198,13 @@ export class CuaDriverDaemonClient {
       pending.reject(new Error("The Computer Use driver answered with no JSON."));
       return;
     }
-    if (!isDynamicRecord(parsed) || parsed.ok !== true) {
-      const message =
-        isDynamicRecord(parsed) && typeof parsed.error === "string" ? parsed.error : "the request was refused";
-      pending.reject(new Error(`The Computer Use driver refused a read: ${message}`));
+    if (!isDynamicRecord(parsed)) {
+      pending.reject(new Error("The Computer Use driver answered with no JSON."));
       return;
     }
-    pending.resolve(parsed.result);
+    pending.resolve(parsed);
   }
 
-  /** Ends the connection and fails everything waiting on it. The next read connects again. */
   #drop(error: Error): void {
     const socket = this.#socket;
     this.#socket = null;

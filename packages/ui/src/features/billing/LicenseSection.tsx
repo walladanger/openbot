@@ -17,6 +17,7 @@ import {
   type LicenseUser,
   licenseIncludedUsers,
   licenseListMonthly,
+  licenseMonthlyCredits,
   licenseOrderFor,
   licenseOrderMonthly,
   licensePeriodAmount,
@@ -61,30 +62,28 @@ import {
 import type { JSX } from "@solidjs/web";
 import { createEffect, createSignal, For, Match, onSettled, Show, Switch, untrack } from "solid-js";
 import { useText } from "../../text";
+import { toast } from "../../toast";
 import { guessHostedCurrency, HOSTED_BILLING_CURRENCY, HostedBillingSwitch } from "../servers/HostedServerPricing";
+import { type BillingDetailsCalls, BillingDetailsFields, createBillingDetailsForm } from "./BillingDetailsFields";
+import { CancelFeedbackDialog } from "./CancelFeedbackDialog";
 import type { LicenseStore } from "./license-store";
 import { formatMinorMoney } from "./money";
 
 export interface LicenseSectionProps {
   store: LicenseStore;
-  /** Opens the Stripe Customer Portal of the account, where the owner changes the payment method. */
   onManagePayment?: (() => void) | undefined;
-  /** Opens the sales contact, for a team with more than `LICENSE_MAX_USERS` users. */
   onContactUs?: (() => void) | undefined;
-  /** Opens the license dialog at once, as `/app?start=license` does. */
   startBuying?: boolean | undefined;
-  /** The order from the pricing page. The license dialog fills it in and goes on to Checkout. */
   startOrder?: PricingOrder | undefined;
+  billingDetails?: BillingDetailsCalls | undefined;
 }
 
 export { formatMinorMoney } from "./money";
 
-/** The fewest users that the owner can set: the included users, or the people who use the license now. */
 export function licenseMinimumUsers(state: LicenseState): number {
   return Math.min(LICENSE_MAX_USERS, Math.max(LICENSE_INCLUDED_USERS, state.used));
 }
 
-/** The statuses that show a badge. An active license shows none. */
 const STATUS_BADGE: Partial<
   Record<BillingSubscriptionStatus, { text: AppTextKey; variant: "info-light" | "destructive-light" | "warning-light" }>
 > = {
@@ -98,7 +97,6 @@ function paymentFailed(license: License): boolean {
   return license.status === "past_due" || license.status === "unpaid";
 }
 
-/** True for the Starter tier at either price: 1 user, and no users to change. */
 function isOneUser(license: License): boolean {
   return licensePlanOf(license).tier !== "team";
 }
@@ -108,11 +106,6 @@ const TIER_TITLE = {
   team: "billing.license.tier.team.title",
 } as const satisfies Record<LicenseTier, AppTextKey>;
 
-/**
- * The License part of Billing: the commercial license of the account, above the server plans. It
- * shows nothing until the account server says that it sells licenses, so an older account server, or
- * one with no license price, shows the Billing panel as before.
- */
 export function LicenseSection(props: LicenseSectionProps): JSX.Element {
   const { t } = useText();
   const [changing, setChanging] = createSignal(false);
@@ -131,7 +124,7 @@ export function LicenseSection(props: LicenseSectionProps): JSX.Element {
         <>
           <SettingsSection title={t("billing.license.title")} description={t("billing.license.description")}>
             <div class="billing-license">
-              <Show when={props.store.state.actionError}>
+              <Show when={cancelling() && open() ? null : props.store.state.actionError}>
                 {(message) => (
                   <Alert tone="danger" role="alert">
                     <AlertIcon>
@@ -162,6 +155,7 @@ export function LicenseSection(props: LicenseSectionProps): JSX.Element {
                     store={props.store}
                     startBuying={props.startBuying ?? false}
                     startOrder={props.startOrder}
+                    billingDetails={props.billingDetails}
                     onContactUs={props.onContactUs}
                   />
                 }
@@ -175,7 +169,10 @@ export function LicenseSection(props: LicenseSectionProps): JSX.Element {
                     onChangeUsers={() => setChanging(true)}
                     onChangePlan={() => setPlanning(true)}
                     onManagePayment={props.onManagePayment}
-                    onCancel={() => setCancelling(true)}
+                    onCancel={() => {
+                      props.store.clearActionError();
+                      setCancelling(true);
+                    }}
                     onRenew={() => void props.store.setRenewal(false)}
                   />
                 )}
@@ -210,21 +207,24 @@ export function LicenseSection(props: LicenseSectionProps): JSX.Element {
               <LicenseUsersDialog users={current().users} license={license()} onClose={() => setListing(false)} />
             )}
           </Show>
-          <Show when={open()}>
+          <Show when={cancelling() ? open() : null}>
             {(license) => (
-              <ConfirmDialog
-                open={cancelling()}
-                onCancel={() => {
-                  setCancelling(false);
-                  props.store.track("cancel_kept");
-                }}
+              <CancelFeedbackDialog
                 title={t("billing.license.cancel.title")}
                 description={<CancelDescription license={license()} />}
                 confirmLabel={t("billing.license.action.cancel")}
-                cancelLabel={t("billing.license.cancel.keep")}
+                keepLabel={t("billing.license.cancel.keep")}
                 pending={props.store.state.pending === "renewal"}
-                onConfirm={async () => {
-                  if (await props.store.setRenewal(true)) setCancelling(false);
+                error={props.store.state.actionError}
+                onKeep={() => {
+                  setCancelling(false);
+                  props.store.clearActionError();
+                  props.store.track("cancel_kept");
+                }}
+                onConfirm={async (feedback) => {
+                  if (!(await props.store.setRenewal(true, feedback))) return;
+                  setCancelling(false);
+                  toast.success(t(feedback ? "billing.cancelReason.thanks" : "billing.cancelReason.cancelled"));
                 }}
               />
             )}
@@ -244,7 +244,6 @@ function CancelDescription(props: { license: License }): JSX.Element {
   );
 }
 
-/** The failed payment and the over-limit warnings of an open license. */
 function LicenseAlerts(props: {
   license: License;
   used: number;
@@ -310,6 +309,17 @@ function LicenseAlerts(props: {
   );
 }
 
+function LicenseCreditsLine(props: { tier: LicenseTier; users: number }): JSX.Element {
+  const { t, format } = useText();
+  const credits = () => licenseMonthlyCredits(props.tier, props.users);
+  return (
+    <div>
+      <dt>{t("billing.license.credits.month", { count: credits(), amount: format.number(credits()) })}</dt>
+      <dd>{t("billing.license.credits.included")}</dd>
+    </div>
+  );
+}
+
 function LicenseIcon(props: { offer?: boolean }): JSX.Element {
   return (
     <ItemMedia>
@@ -322,7 +332,6 @@ function LicenseIcon(props: { offer?: boolean }): JSX.Element {
   );
 }
 
-/** The open license of the account: tier, users, renewal date, price, and the actions menu. */
 function ActiveLicenseRow(props: {
   license: License;
   used: number;
@@ -337,6 +346,7 @@ function ActiveLicenseRow(props: {
   const { t, format } = useText();
   const badge = () => STATUS_BADGE[props.license.status];
   const plan = () => licensePlanOf(props.license);
+  const credits = () => licenseMonthlyCredits(plan().tier, props.license.users);
   const price = () => {
     if (plan().interval === "month") {
       return t("billing.server.price.month", {
@@ -369,6 +379,11 @@ function ActiveLicenseRow(props: {
               users: format.number(props.license.users),
             })}
           </ItemDescription>
+          <Show when={props.license.status === "active"}>
+            <ItemDescription>
+              {t("billing.license.credits.month", { count: credits(), amount: format.number(credits()) })}
+            </ItemDescription>
+          </Show>
           <Show when={periodEnd()}>{(line) => <ItemDescription>{line()}</ItemDescription>}</Show>
         </ItemContent>
         <ItemActions>
@@ -438,16 +453,12 @@ function ActiveLicenseRow(props: {
   );
 }
 
-/**
- * The rows of an account with no open license. The first row is what the account has now: personal
- * use, an ended license, or the license of a server owner that covers this account. The second row
- * sells the work license, so that "Buy a license" does not look like it buys the first row.
- */
 function LicenseOffer(props: {
   state: LicenseState;
   store: LicenseStore;
   startBuying: boolean;
   startOrder: PricingOrder | undefined;
+  billingDetails: BillingDetailsCalls | undefined;
   onContactUs: (() => void) | undefined;
 }): JSX.Element {
   const { t, format } = useText();
@@ -535,6 +546,7 @@ function LicenseOffer(props: {
           state={props.state}
           store={props.store}
           order={props.startOrder}
+          billingDetails={props.billingDetails}
           onContactUs={props.onContactUs}
           onClose={() => setBuying(false)}
         />
@@ -543,24 +555,20 @@ function LicenseOffer(props: {
   );
 }
 
-/**
- * Buys a license without a server. The slider sets the people at work; after the maximum, the dialog
- * sends the team to the sales contact. A server with its license is sold in the add server dialog.
- */
-function BuyLicenseDialog(props: {
+export function BuyLicenseDialog(props: {
   state: LicenseState;
   store: LicenseStore;
-  /** The pricing page order. The dialog shows it and opens Checkout at once when it fits the account. */
-  order: PricingOrder | undefined;
+  order?: PricingOrder | undefined;
+  billingDetails: BillingDetailsCalls | undefined;
   onContactUs: (() => void) | undefined;
-  onClose: () => void;
+  onCheckoutClick?: () => void;
+  onClose: (reason: "dismissed" | "checkout") => void;
 }): JSX.Element {
   const { t, format } = useText();
   const start = untrack(() => props.order);
   const minimum = untrack(() => Math.min(SLIDER_MAX, licenseOrderFor(Math.max(1, props.state.used)).users));
   const [people, setPeople] = createSignal(Math.max(minimum, start?.license?.users ?? minimum));
   const [interval, setInterval] = createSignal<BillingInterval>(start?.interval ?? "year");
-  // A Stripe customer pays all its subscriptions in one currency.
   const currency = untrack(
     () => props.state.currency ?? start?.currency ?? HOSTED_BILLING_CURRENCY[guessHostedCurrency()],
   );
@@ -571,24 +579,28 @@ function BuyLicenseDialog(props: {
   const monthly = () => licenseOrderMonthly(plan(), order().users, currency);
   const money = (amount: number) => formatMinorMoney(format, amount, currency);
   const trialEnd = () => props.state.trialEnd;
+  const details = createBillingDetailsForm(() => props.billingDetails);
   async function confirm(): Promise<void> {
     if (contact()) {
       props.onContactUs?.();
       return;
     }
+    if (!(await details.save())) return;
     const request: LicenseCheckoutRequest = {
       users: order().users,
       currency,
       tier: order().tier,
       interval: interval(),
     };
-    if (await props.store.openCheckout(request)) props.onClose();
+    if (await props.store.openCheckout(request)) props.onClose("checkout");
   }
-  // The order goes on to Checkout when it fits: the same currency, enough users, and no license of an owner.
   onSettled(() => {
     const license = start?.license;
     if (!license || start.currency !== currency || license.users < minimum) return;
-    if (untrack(() => props.state.coveredBy.length) === 0) void confirm();
+    if (untrack(() => props.state.coveredBy.length) !== 0) return;
+    void details.loaded.then((country) => {
+      if (country) void confirm();
+    });
   });
   const confirmLabel = () => {
     if (contact()) return t("billing.license.contact.action");
@@ -603,15 +615,25 @@ function BuyLicenseDialog(props: {
       description={t("billing.license.buy.description")}
       confirmLabel={confirmLabel()}
       pendingLabel={t("billing.opening")}
-      pending={props.store.state.pending === "checkout"}
-      error={props.store.state.actionError ?? undefined}
+      pending={props.store.state.pending === "checkout" || details.saving()}
+      error={details.error() ?? props.store.state.actionError ?? undefined}
       onCancel={() => {
         props.store.clearActionError();
-        props.onClose();
+        props.onClose("dismissed");
       }}
-      onConfirm={confirm}
+      onConfirm={() => {
+        if (!contact()) props.onCheckoutClick?.();
+        return confirm();
+      }}
     >
       <div class="billing-license-change">
+        <Show when={props.billingDetails && !contact()}>
+          <BillingDetailsFields
+            value={details.draft()}
+            disabled={props.store.state.pending !== null || details.saving()}
+            onChange={details.edit}
+          />
+        </Show>
         <HostedBillingSwitch
           billing={interval() === "year" ? "yearly" : "monthly"}
           discountPercent={LICENSE_YEAR_DISCOUNT_PERCENT}
@@ -642,7 +664,6 @@ function BuyLicenseDialog(props: {
           >
             <dl class="billing-license-lines">
               <div>
-                {/* The slider above shows the users, so the line names the license only. */}
                 <dt>
                   <Show when={order().tier === "team"} fallback={t("billing.license.tier.starter.title")}>
                     {t("billing.license.tier.team.title")}
@@ -654,6 +675,9 @@ function BuyLicenseDialog(props: {
                   </Show>
                 </dd>
               </div>
+              <Show when={!trialEnd()}>
+                <LicenseCreditsLine tier={order().tier} users={order().users} />
+              </Show>
               <Show when={trialEnd()}>
                 {(end) => (
                   <div>
@@ -676,8 +700,12 @@ function BuyLicenseDialog(props: {
   );
 }
 
-/** The price lines of a plan for a number of users, and the total of one period. */
-function Quote(props: { plan: LicensePlan; users: number; currency: BillingCurrency }): JSX.Element {
+function Quote(props: {
+  plan: LicensePlan;
+  users: number;
+  currency: BillingCurrency;
+  withCredits: boolean;
+}): JSX.Element {
   const { t, format } = useText();
   const included = () => licenseIncludedUsers(props.plan.tier);
   const extra = () => props.users - included();
@@ -698,6 +726,9 @@ function Quote(props: { plan: LicensePlan; users: number; currency: BillingCurre
             <dd>{money(extra() * price().extraUser)}</dd>
           </div>
         </Show>
+        <Show when={props.withCredits}>
+          <LicenseCreditsLine tier={props.plan.tier} users={props.users} />
+        </Show>
       </dl>
       <p class="billing-license-total">
         <span class="billing-license-total-amount">
@@ -713,13 +744,8 @@ function Quote(props: { plan: LicensePlan; users: number; currency: BillingCurre
   );
 }
 
-/** The value after the maximum means "more than `LICENSE_MAX_USERS` users". */
 const SLIDER_MAX = LICENSE_MAX_USERS + 1;
 
-/**
- * Changes the users of the open license. The minimum is the people who use it now. More users bill
- * the difference for the rest of the period now; fewer users take effect on the next invoice.
- */
 function ChangeUsersDialog(props: {
   license: License;
   minimum: number;
@@ -790,7 +816,12 @@ function ChangeUsersDialog(props: {
             </div>
           }
         >
-          <Quote plan={licensePlanOf(props.license)} users={users()} currency={props.license.currency} />
+          <Quote
+            plan={licensePlanOf(props.license)}
+            users={users()}
+            currency={props.license.currency}
+            withCredits={props.license.status === "active"}
+          />
           <Show when={users() !== props.license.users}>
             <Text variant="caption" tone="muted">
               <Switch>
@@ -808,11 +839,6 @@ function ChangeUsersDialog(props: {
   );
 }
 
-/**
- * Moves a Starter license to Team, or a monthly Team license to yearly. A yearly Starter license stays
- * yearly. The account server bills the
- * difference now. It sells no other change: to go down, the owner cancels and buys again.
- */
 function ChangePlanDialog(props: {
   license: License;
   minimum: number;
@@ -867,7 +893,12 @@ function ChangePlanDialog(props: {
           formatValue={(value) => format.number(value)}
           onChange={setUsers}
         />
-        <Quote plan={plan()} users={users()} currency={props.license.currency} />
+        <Quote
+          plan={plan()}
+          users={users()}
+          currency={props.license.currency}
+          withCredits={props.license.status === "active"}
+        />
         <Text variant="caption" tone="muted">
           {t("billing.license.plan.charge")}
         </Text>
@@ -876,7 +907,6 @@ function ChangePlanDialog(props: {
   );
 }
 
-/** Who uses the license: the owner and each member of the owner's servers. */
 function LicenseUsersDialog(props: { users: LicenseUser[]; license: License; onClose: () => void }): JSX.Element {
   const { t, format } = useText();
   return (

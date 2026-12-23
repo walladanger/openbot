@@ -2,7 +2,6 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/site";
 
 export const messages = {
-  // Hosted site errors.
   "error.site.absolutePath": "サイトのディレクトリには絶対パスを指定してください。",
   "error.site.rootSymlink": "ホストするサイトではシンボリックリンクを使用できません。",
   "error.site.notDirectory": "サイトのソースはディレクトリである必要があります。",
@@ -28,10 +27,22 @@ export const messages = {
   "error.site.fileType": "この種類のファイルは使用できません: {path}",
   "error.site.fileOutsideRoot": "サイトのファイルはソースのルート内にある必要があります: {path}",
   "error.site.fileTooLarge": "1 MB の上限を超えるファイルがあります: {path}",
+  "error.site.uploadReleased":
+    "OpenBot がサイトの枠を解放しました。次の公開時には新たにアップロードを開始します。{reason}",
+  "error.site.uploadUnconfirmed":
+    "サイト一覧を確認してください。サイトがない場合は、OpenBot を再起動せず、公開を開始した環境で同じ公開処理の再開を試してください。未完了のアップロードは最大 {minutes} 分間、枠を使用することがあります。別の公開処理でそれより早く枠を再利用できる場合があります。{reason}",
+  "error.site.hiddenUploadLimit":
+    "未完了のアップロードが最大 {minutes} 分間、枠を使用しています。サイト一覧には表示されません。完了するには、同じファイルをもう一度公開してください。{reason}",
+  "error.site.notListedHere":
+    "このサーバーではこのサイトが見つかりません。別のサーバーや別の OpenBot アカウントのサイトか、期限切れまたは削除済みの可能性があります。公開元のサーバーのエージェントに依頼するか、新しいアドレスで新しいサイトを公開してください。",
   "error.site.serverLimit": {
     other:
       "このサーバーは有効なサイトの上限（{count} 件）に達しています。別のサイトを公開するには、サイトを削除するか、サイト数の多いプランのクラウドサーバーを使ってください。",
   },
+  "error.site.sharedLimit":
+    "プランのないアカウントのサーバーはアクティブなサイトを共有しており、すべて使用中です。ここでサイトを公開するには、これらのサーバーのいずれかでサイトを削除するか、ライセンスにユーザーを追加するか、より多くのサイトを含むプランのクラウドサーバーを使用してください。",
+  "error.site.accountLimit":
+    "アカウントのすべてのサーバーにあるアクティブなサイトが上限に達しています: {count}。別のサイトを公開するには、サイトを削除してください。",
   "error.site.unlinkedLimit": {
     other:
       "このコンピューターはサーバーではなく、そのアカウントは有効なサイトの上限（{count} 件）に達しています。別のサイトを公開するには、サイトを削除するか、サイト数の多いプランのクラウドサーバーを使ってください。",

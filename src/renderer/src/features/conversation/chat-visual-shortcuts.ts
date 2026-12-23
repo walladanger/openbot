@@ -1,13 +1,19 @@
-import type { ChatVisualKey } from "@openbot/contracts/chat-visual";
-import { isGlobalSearchShortcut } from "../../global-search-shortcut";
+import {
+  type NumberedShortcut,
+  numberedShortcutIndex,
+  SHORTCUT_COMMANDS,
+} from "@openbot/ui/features/settings/keyboard-shortcuts";
+import { matchesShortcut, shortcutEnvironment } from "../../keyboard-shortcut-preference";
 import { isOpenSettingsShortcut } from "../settings/settings-shortcut";
 
-/**
- * The app shortcuts that a visual reply's page gives to the app while the page has the focus:
- * search, Settings, and a server by its number. The app's own handlers then check the key again.
- * Any other chord stays in the page.
- */
-export function isChatVisualAppShortcut(key: ChatVisualKey): boolean {
-  if (isGlobalSearchShortcut(key) || isOpenSettingsShortcut(key)) return true;
-  return (key.metaKey || key.ctrlKey) && !key.altKey && !key.shiftKey && /^[1-9]$/u.test(key.key);
+const NUMBERED_SHORTCUTS: readonly NumberedShortcut[] = ["switchAgent", "switchServer"];
+
+export function isChatVisualAppShortcut(event: KeyboardEvent): boolean {
+  if (isOpenSettingsShortcut(event) || SHORTCUT_COMMANDS.some((command) => matchesShortcut(event, command)))
+    return true;
+  const environment = shortcutEnvironment();
+  return (
+    !environment.browser &&
+    NUMBERED_SHORTCUTS.some((numbered) => numberedShortcutIndex(event, numbered, environment) !== null)
+  );
 }

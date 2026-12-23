@@ -1,3 +1,5 @@
+import type { AgentProviderRef } from "@openbot/contracts/agent-providers";
+import { isProgressBubbleItemId } from "@openbot/contracts/conversation-narration";
 import {
   type ChannelMessage,
   type ChannelTask,
@@ -20,61 +22,110 @@ import {
 } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 import { mobileAnalytics } from "@/features/analytics/mobile-analytics";
-import { REPLY_VOICE_FAILURE_TEXT, type ReplyReading, streamReply } from "@/features/voice/model/reply-voice";
-import { speechNative } from "@/features/voice/model/speech-native";
+import { useCarPlayConnected } from "@/features/car-play/car-play-native";
+import { supportLog } from "@/features/support/model/support-log";
+import { type ReplyReading, replyVoiceFailureText, streamReply } from "@/features/voice/model/reply-voice";
+import { conversationAudioSupported, speechNative } from "@/features/voice/model/speech-native";
+import { playVoiceCue, voiceCuesOn } from "@/features/voice/model/voice-cues";
+import {
+  applyVoiceProfile,
+  loadCarVoiceProfile,
+  loadVoiceProfile,
+  useCarVoiceProfile,
+  useVoiceProfile,
+} from "@/features/voice/model/voice-profile";
+import { useVoiceSettings } from "@/features/voice/model/voice-settings";
 import { haptics } from "@/shared/lib/haptics";
+import { isIOS } from "@/shared/lib/platform";
 import { currentText } from "@/shared/lib/text";
 import { type LiveConversationPhase, liveReplyTurn } from "../model/live-conversation";
 import type { OutboxMessage } from "../model/outbox";
 import { useVoiceDictation, type VoiceDictation } from "./use-voice-dictation";
 
-/** The pause after the last recognized words that ends the user's turn. */
-const TURN_END_SILENCE_MS = 1_300;
-/**
- * The agent's turn ended, or has not shown as running yet, and its answer is not in the
- * conversation: the read that the end starts brings it. After this long the conversation listens again.
- */
 const REPLY_GRACE_MS = 5_000;
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
-const OPEN_MS = 460;
-const CLOSE_MS = 400;
+export const PRESENCE_OPEN = { duration: 460, easing: EASE_OUT, reduceMotion: ReduceMotion.System };
+export const PRESENCE_CLOSE = { duration: 400, easing: EASE_OUT, reduceMotion: ReduceMotion.System };
 const SPEAKING_PULSE_MS = 420;
+const MAX_TURN_MS = 60_000;
+const INTERRUPTION_CONFIRM_MS = 2_500;
+const INTERRUPTION_MIN_LETTERS = 3;
+const SHORT_LISTEN_MS = 2_000;
+const SHORT_LISTEN_LIMIT = 3;
 
-/** The message that was said, until the reply to it is read or dropped. */
+function letters(text: string): string {
+  return text
+    .toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
+
+function echoesReply(said: string, reply: string): boolean {
+  const spoken = letters(reply);
+  if (UNSPACED_SCRIPT.test(said)) return spoken.includes(said);
+  return ` ${spoken} `.includes(` ${said} `);
+}
+
+function interruptsReply(heard: string, reply: string): boolean {
+  const said = letters(heard);
+  return said.replace(/ /g, "").length >= INTERRUPTION_MIN_LETTERS && !echoesReply(said, reply);
+}
+
+function speakingPulse(level: SharedValue<number>): void {
+  level.set(
+    withRepeat(
+      withTiming(0.55, { duration: SPEAKING_PULSE_MS, easing: Easing.inOut(Easing.ease) }),
+      -1,
+      true,
+      undefined,
+      ReduceMotion.System,
+    ),
+  );
+}
+
 interface PendingReply {
   clientMessageId: string;
   messageId: string | null;
   turnId: string | null;
-  /** When the turn showed as ended with no answer yet. */
   endedAt: number | null;
-  /**
-   * In a channel: the messages that were there when the words were sent, and the member that the
-   * words name at their start, whose answer is read. A channel send has no host message id.
-   */
   channel: { known: ReadonlySet<string>; knownTasks: ReadonlySet<string>; namedId: string | null } | null;
 }
 
-/** A channel's messages, tasks and leader, for a voice conversation in the channel. */
 export interface LiveChannel {
   messages: readonly ChannelMessage[];
   tasks: readonly Pick<ChannelTask, "id" | "ownerAgentId">[];
   leadAgentId: string | null;
 }
 
+function isProgressUpdate(
+  message: ConversationMessage,
+  turnId: string,
+  provider: AgentProviderRef | undefined,
+): boolean {
+  return (
+    message.turnId === turnId &&
+    message.author === "assistant" &&
+    message.itemType === "commentary" &&
+    message.status === "completed" &&
+    Boolean(message.text.trim()) &&
+    isProgressBubbleItemId(message.id, provider)
+  );
+}
+
 interface LiveConversationInput {
-  /** The chat is in front and the user can write here. */
   enabled: boolean;
-  /** The agent's server is connected. */
   online: boolean;
   focused: boolean;
   foreground: boolean;
-  /** The agent's conversation; null in a channel. */
+  background: boolean;
+  endsOnBack: boolean;
   conversation: { messages: readonly ConversationMessage[]; activeTurnId: string | null } | null;
-  /** The channel; null in an agent chat. */
+  provider: AgentProviderRef | undefined;
   channel: LiveChannel | null;
   deliveries: readonly Pick<QueueDelivery, "messageId" | "turnId">[];
   outboxMessages: readonly OutboxMessage[];
-  /** Sends what the user said. Null when the chat could not take it. */
   send: (text: string) => OutboxMessage | null;
 }
 
@@ -85,8 +136,8 @@ interface LiveConversationState {
   caption: string;
   error: string | null;
   exit: "cancel" | null;
-  /** In a channel, the agent whose answer is read now; null before an answer, and in an agent chat. */
   speakerId: string | null;
+  spoke: boolean;
 }
 
 const CLOSED: LiveConversationState = {
@@ -97,31 +148,24 @@ const CLOSED: LiveConversationState = {
   error: null,
   exit: null,
   speakerId: null,
+  spoke: false,
 };
 
 export interface LiveConversation extends LiveConversationState {
-  /** The phone can listen and speak. */
   available: boolean;
-  /** The voice that is heard now, from 0 to 1: the user's while listening, a pulse while speaking. */
+  micOpen: boolean;
   level: SharedValue<number>;
-  /** 0 with the chat, 1 with the conversation. */
   presence: SharedValue<number>;
   start: () => void;
   toggleMute: () => void;
-  /** Stops the reply, or the wait for it, and listens again. The agent's turn goes on. */
   interrupt: () => void;
   end: () => void;
+  sendNow?: () => void;
 }
 
-/**
- * A conversation by voice with one agent, as on desktop. It listens until the user stops speaking,
- * sends the words to the chat, and reads the answer aloud while the agent writes it, with the voice in
- * Settings > Voice (Supertonic 3 on the phone, or ElevenLabs); then it listens again. The microphone
- * is off while the agent thinks or speaks, because the recognizer would hear the reply; Interrupt
- * stops the reply instead.
- */
 export function useLiveConversation(input: LiveConversationInput): LiveConversation {
   const [state, setState] = useState(CLOSED);
+  const [replyHeld, setReplyHeld] = useState(false);
   const inputRef = useRef(input);
   inputRef.current = input;
   const presence = useSharedValue(0);
@@ -132,6 +176,7 @@ export function useLiveConversation(input: LiveConversationInput): LiveConversat
       input: () => inputRef.current,
       dictation: () => dictationRef.current,
       setState,
+      setReplyHeld,
       presence,
       speechLevel,
     }),
@@ -139,7 +184,8 @@ export function useLiveConversation(input: LiveConversationInput): LiveConversat
   const dictation = useVoiceDictation({
     enabled: input.enabled && input.online && state.open && !state.exit,
     onDraft: controller.hear,
-    onSpeaking: controller.speaking,
+    endsOnPause: true,
+    background: input.background,
   });
   dictationRef.current = dictation;
   const { conversation, channel, deliveries, outboxMessages } = input;
@@ -157,62 +203,115 @@ export function useLiveConversation(input: LiveConversationInput): LiveConversat
     controller.connection(input.online);
   }, [controller, input.online]);
 
-  // The conversation belongs to the chat in front of an active app: a screen above the chat, or the
-  // app in the background, ends it, as closing the pane does on desktop. Android reports the app as
-  // in the background while its permission dialog is open, so the first start must not end itself.
   const asking = dictation.phase === "starting";
   useEffect(() => {
     if (state.open && (!input.focused || (!input.foreground && !asking))) controller.end();
   }, [controller, state.open, input.focused, input.foreground, asking]);
 
-  // The user speaks hands-free, and a screen lock would put the app in the background.
-  const keepAwakeTag = useId();
+  useLiveCallSession(controller, state.open, input.endsOnBack);
+
+  const interruptions = useVoiceSettings((current) => current.interruptions);
+  const voiceProcessing = isIOS || interruptions;
+  const converses = state.open && (!state.muted || state.phase === "speaking" || replyHeld);
+  const onlyMyVoice = useVoiceSettings((current) => current.onlyMyVoice);
+  const voiceProfile = useVoiceProfile((current) => current.embedding);
+  const profileReady = useVoiceProfile((current) => current.ready);
+  const carPlay = useCarPlayConnected();
+  const carOnlyMyVoice = useVoiceSettings((current) => current.carOnlyMyVoice);
+  const carProfile = useCarVoiceProfile((current) => current.embedding);
+  const carProfileReady = useCarVoiceProfile((current) => current.ready);
   useEffect(() => {
-    if (!state.open) return;
-    activateKeepAwakeAsync(keepAwakeTag).catch(() => {});
+    if (!state.open || carPlay) return;
+    if (!profileReady) void loadVoiceProfile();
+    else void applyVoiceProfile(onlyMyVoice ? voiceProfile : null);
+  }, [state.open, carPlay, profileReady, onlyMyVoice, voiceProfile]);
+  useEffect(() => {
+    if (!state.open || !carPlay) return;
+    if (!carProfileReady) void loadCarVoiceProfile();
+    else void applyVoiceProfile(carOnlyMyVoice ? carProfile : null);
+  }, [state.open, carPlay, carProfileReady, carOnlyMyVoice, carProfile]);
+  useEffect(() => {
+    const module = speechNative;
+    if (!converses || !module || !conversationAudioSupported) return;
+    module.setConversation?.(true, voiceProcessing);
+    const subscriptions = [
+      module.addListener("onCaptureLevel", ({ speaking }) => controller.voice(speaking)),
+      module.addListener("onInterruption", controller.interrupted),
+      module.addListener("onCaptureEnd", ({ error }) => {
+        if (error) supportLog.add("warn", "app", `Voice conversation: the microphone stopped (${error})`);
+      }),
+    ];
     return () => {
-      deactivateKeepAwake(keepAwakeTag).catch(() => {});
+      for (const subscription of subscriptions) subscription.remove();
+      module.setConversation?.(false, false);
     };
-  }, [state.open, keepAwakeTag]);
+  }, [controller, converses, voiceProcessing]);
 
-  // Android back ends the conversation before it leaves the chat.
+  const holds = state.open && input.background;
+  const keepsMicrophone = holds && dictation.capture;
   useEffect(() => {
-    if (!state.open || !input.focused) return;
-    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
-      controller.end();
-      return true;
-    });
-    return () => subscription.remove();
-  }, [controller, state.open, input.focused]);
-
-  useEffect(() => () => controller.dispose(), [controller]);
+    if (!holds) return;
+    speechNative?.holdAudio?.(true);
+    return () => speechNative?.holdAudio?.(false);
+  }, [holds]);
+  useEffect(() => {
+    if (!keepsMicrophone) return;
+    speechNative?.keepMicrophone?.(true);
+    return () => speechNative?.keepMicrophone?.(false);
+  }, [keepsMicrophone]);
 
   return {
     ...state,
     available,
+    micOpen: dictation.phase === "listening",
     level: state.phase === "speaking" ? speechLevel : dictation.level,
     presence,
     start: controller.start,
     toggleMute: controller.toggleMute,
     interrupt: controller.interrupt,
     end: controller.end,
+    sendNow: controller.sendNow,
   };
 }
 
-/**
- * The steps of the conversation. They read the newest input and recognizer through the getters, and
- * keep their own copies of the state: a state read shows a write only after the next render.
- */
+export function useLiveCallSession(
+  controller: { end: () => void; dispose: () => void },
+  open: boolean,
+  endsOnBack: boolean,
+) {
+  const keepAwakeTag = useId();
+  useEffect(() => {
+    if (!open) return;
+    activateKeepAwakeAsync(keepAwakeTag).catch(() => {});
+    return () => {
+      deactivateKeepAwake(keepAwakeTag).catch(() => {});
+    };
+  }, [open, keepAwakeTag]);
+
+  useEffect(() => {
+    if (!open || !endsOnBack) return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      controller.end();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [controller, open, endsOnBack]);
+
+  useEffect(() => () => controller.dispose(), [controller]);
+}
+
 function createController({
   input,
   dictation,
   setState,
+  setReplyHeld,
   presence,
   speechLevel,
 }: {
   input: () => LiveConversationInput;
   dictation: () => VoiceDictation | null;
   setState: (change: (current: LiveConversationState) => LiveConversationState) => void;
+  setReplyHeld: (held: boolean) => void;
   presence: SharedValue<number>;
   speechLevel: SharedValue<number>;
 }) {
@@ -222,18 +321,26 @@ function createController({
   let muted = false;
   let heard = "";
   let pending: PendingReply | null = null;
-  /** The reply that is read aloud now, and the answer messages of its turn in order. */
   let reading: ReplyReading | null = null;
+  let held = false;
+  let heardPart: string | null = null;
   let readIds: string[] = [];
   let speakerId: string | null = null;
   const readTexts = new Map<string, string>();
-  /** Each turn, interruption and the end make the work of the turn before them stale. */
+  let readUpdates: { turnId: string; ids: Set<string> } | null = null;
   let generation = 0;
   let pauseTimer: ReturnType<typeof setTimeout> | null = null;
+  let userSpokeAt: number | null = null;
+  let heardAt: number | null = null;
+  let watching = false;
+  let interruption: { reply: string; timer: ReturnType<typeof setTimeout> } | null = null;
   let graceTimer: ReturnType<typeof setTimeout> | null = null;
-  /** The recognizer reached `listening` in this session: an end after that is not a failed start. */
   let sessionListened = false;
+  let cueStarted = false;
+  let cueDue = false;
   let previousRecognizerPhase: VoiceDictation["phase"] = "idle";
+  let listeningSince: number | null = null;
+  let shortListens = 0;
   let startedAt = 0;
   let turns = 0;
 
@@ -247,6 +354,107 @@ function createController({
     update({ muted: next });
   };
   const setCaption = (caption: string) => update({ caption });
+  const setHeld = (next: boolean) => {
+    held = next;
+    setReplyHeld(next);
+  };
+
+  const turnEndSilence = () => useVoiceSettings.getState().turnPauseMs;
+  const hearsVoice = () => conversationAudioSupported && dictation()?.capture === true;
+
+  function stopWatching(): void {
+    if (!watching) return;
+    watching = false;
+    speechNative?.cancelCapture?.();
+  }
+
+  function watchForInterruption(): void {
+    const native = speechNative;
+    if (watching || muted || !open || exiting || phase !== "speaking" || interruption) return;
+    if (!conversationAudioSupported || !useVoiceSettings.getState().interruptions) return;
+    const current = dictation();
+    if (!native?.startCapture || current?.phase !== "idle" || !current.liveText || !native.conversationDuplex?.())
+      return;
+    watching = true;
+    native.startCapture("monitor").catch(() => {
+      watching = false;
+    });
+  }
+
+  function clearInterruption(): void {
+    if (interruption) clearTimeout(interruption.timer);
+    interruption = null;
+  }
+
+  function replyText(): string {
+    return readIds.map((id) => readTexts.get(id) ?? "").join("\n\n");
+  }
+
+  function resumeReply(): void {
+    if (!interruption) return;
+    clearInterruption();
+    dictation()?.cancel();
+    if (!open || exiting || phase !== "speaking") return;
+    supportLog.add("info", "app", "Voice conversation: no words after an interruption, the reply continues");
+    continuePlayback();
+  }
+
+  function continuePlayback(): void {
+    speechNative?.resumePlayback?.();
+    speakingPulse(speechLevel);
+    watchForInterruption();
+  }
+
+  function holdReply(): void {
+    if (!conversationAudioSupported || !reading || heardPart === null) {
+      stopSpeaking();
+      return;
+    }
+    stopWatching();
+    cancelAnimation(speechLevel);
+    speechLevel.set(0);
+    speechNative?.pausePlayback?.();
+    setHeld(true);
+  }
+
+  function continueHeldReply(messages: readonly ConversationMessage[]): void {
+    const unchanged = messages.every((message) => message.text.startsWith(readTexts.get(message.id)?.trimEnd() ?? ""));
+    if (!unchanged) {
+      stopSpeaking();
+      return;
+    }
+    setHeld(false);
+    setPhase("speaking");
+    if (interruption) return;
+    setCaption(heardPart ?? "");
+    continuePlayback();
+  }
+
+  function acceptInterruption(text: string): void {
+    clearInterruption();
+    cueDue = false;
+    supportLog.add("info", "app", "Voice conversation: the user interrupted the reply");
+    generation += 1;
+    clearTimers();
+    stopSpeaking();
+    pending = null;
+    setPhase("listening");
+    setSpeaker(null);
+    heard = text;
+    heardAt = performance.now();
+    userSpokeAt = heardAt;
+    update({ spoke: true });
+    update({ caption: text, error: null });
+  }
+
+  function checkTurnEnd(now: number): void {
+    if (phase !== "listening" || !heard.trim() || heardAt === null) return;
+    if (now - heardAt >= MAX_TURN_MS) {
+      endTurn();
+      return;
+    }
+    if (hearsVoice() && now - (userSpokeAt ?? heardAt) >= turnEndSilence()) endTurn();
+  }
 
   function clearTimers(): void {
     if (pauseTimer) clearTimeout(pauseTimer);
@@ -256,36 +464,42 @@ function createController({
   }
 
   function stopSpeaking(): void {
+    stopWatching();
     cancelAnimation(speechLevel);
     speechLevel.set(0);
     reading?.stop();
     reading = null;
+    heardPart = null;
+    if (held) setHeld(false);
     readIds = [];
     readTexts.clear();
   }
 
-  /** Ends the current turn's work: its recognizer session, its reply and its timers. */
   function drop(): void {
     generation += 1;
+    clearInterruption();
     clearTimers();
     stopSpeaking();
     pending = null;
   }
 
-  /** Opens the microphone for the user's next turn, unless it is muted. */
   function listen(): void {
+    const recognizing = interruption !== null && dictation()?.phase !== "idle";
+    if (watching && dictation()?.capture && !muted && open) watching = false;
+    if (phase === "thinking" || phase === "speaking") cueDue = true;
     drop();
     heard = "";
+    heardAt = null;
+    userSpokeAt = null;
+    update({ spoke: false });
     setPhase("listening");
     setCaption("");
-    // The next words go to the channel, so the leader listens again.
     setSpeaker(null);
-    if (muted || !open) return;
+    if (muted || !open || recognizing) return;
     sessionListened = false;
     if (!dictation()?.start("")) setMuted(true);
   }
 
-  /** The user paused: the words so far are the turn. */
   function endTurn(): void {
     if (!open || phase !== "listening") return;
     clearTimers();
@@ -305,6 +519,7 @@ function createController({
     }
     const message = input().send(text);
     if (!message) {
+      cueDue = true;
       listen();
       update({ caption: text, error: currentText().t("mobile.chat.liveVoice.notSent") });
       return;
@@ -329,51 +544,58 @@ function createController({
     followReply();
   }
 
-  /**
-   * Reads the answer while the agent writes it. A turn can answer in more than one message: their
-   * texts join in order, so the text only grows. The phase turns to speaking when the first part plays.
-   */
-  function readAnswer(answer: ConversationMessage, complete: boolean): void {
+  function readAnswer(answer: ConversationMessage, complete: boolean, settled = false): void {
+    if (held) stopSpeaking();
     if (!reading) {
       const own = generation;
       reading = streamReply({
         onPart: (part) => {
           if (own !== generation) return;
+          heardPart = part;
+          if (held) return;
           if (phase !== "speaking") {
-            clearTimers();
+            if (pauseTimer) clearTimeout(pauseTimer);
+            pauseTimer = null;
             setPhase("speaking");
-            speechLevel.set(
-              withRepeat(
-                withTiming(0.55, { duration: SPEAKING_PULSE_MS, easing: Easing.inOut(Easing.ease) }),
-                -1,
-                true,
-                undefined,
-                ReduceMotion.System,
-              ),
-            );
+            speakingPulse(speechLevel);
+            watchForInterruption();
           }
-          setCaption(part);
+          if (!interruption) setCaption(part);
+        },
+        onPartDone: () => {
+          if (own === generation && held) stopSpeaking();
         },
         onDone: () => {
-          if (own === generation && open) listen();
-        },
-        onError: (failure) => {
           if (own !== generation || !open) return;
+          if (held) stopSpeaking();
+          else listen();
+        },
+        onError: (failure, reason) => {
+          if (own !== generation || !open) return;
+          if (held) {
+            stopSpeaking();
+            return;
+          }
           listen();
-          update({ error: currentText().t(REPLY_VOICE_FAILURE_TEXT[failure]) });
+          update({ error: replyVoiceFailureText(failure, reason) });
         },
       });
     }
     if (!readTexts.has(answer.id)) readIds.push(answer.id);
     readTexts.set(answer.id, answer.text);
-    reading.update(readIds.map((id) => readTexts.get(id) ?? "").join("\n\n"), complete);
+    reading.update(replyText(), complete, settled && readIds.at(-1) === answer.id);
     if (complete) pending = null;
   }
 
-  /**
-   * Follows the message that was said to the turn that answers it, and reads the answer when the
-   * turn ends. A message that the outbox could not send ends the wait.
-   */
+  function endWithoutAnswer(): void {
+    if (!reading || held) {
+      listen();
+      return;
+    }
+    pending = null;
+    reading.update(replyText(), true);
+  }
+
   function followReply(
     {
       conversation,
@@ -399,8 +621,32 @@ function createController({
     current.turnId ??= current.messageId ? liveReplyTurn(conversation.messages, deliveries, current.messageId) : null;
     const turnId = current.turnId;
     const active = turnId !== null && conversation.activeTurnId === turnId;
+    const provider = input().provider;
+    const becameStep = readIds.some(
+      (id) =>
+        !readUpdates?.ids.has(id) &&
+        !conversation.messages.some(
+          (message) =>
+            message.id === id &&
+            message.turnId === turnId &&
+            (isAgentAnswer(message) || isProgressUpdate(message, turnId, provider)),
+        ),
+    );
+    if (held && !becameStep) continueHeldReply(conversation.messages);
+    else if (becameStep && !held) {
+      holdReply();
+      if (phase === "speaking") {
+        setPhase("thinking");
+        setCaption("");
+      }
+    }
     const answer = turnId ? latestTurnAnswer(conversation.messages, turnId) : undefined;
-    // The answer plays while it streams. It is complete when it is done and its turn has ended.
+    if (turnId && readUpdates?.turnId !== turnId) readUpdates = { turnId, ids: new Set() };
+    for (const update of conversation.messages)
+      if (turnId && readUpdates && !readUpdates.ids.has(update.id) && isProgressUpdate(update, turnId, provider)) {
+        readUpdates.ids.add(update.id);
+        readAnswer(update, false, true);
+      }
     if (answer && (answer.status === "streaming" || answer.status === "completed")) {
       current.endedAt = null;
       if (graceTimer) clearTimeout(graceTimer);
@@ -408,9 +654,8 @@ function createController({
       readAnswer(answer, answer.status === "completed" && !active);
       return;
     }
-    // A stopped or failed answer is not read, as on desktop.
     if (answer) {
-      listen();
+      endWithoutAnswer();
       return;
     }
     if (!turnId || active) {
@@ -423,42 +668,51 @@ function createController({
     current.endedAt = Date.now();
     const own = generation;
     graceTimer = setTimeout(() => {
-      if (own === generation && pending === current) listen();
+      if (own === generation && pending === current) endWithoutAnswer();
     }, REPLY_GRACE_MS);
   }
 
-  /**
-   * The recognizer can end without a pause: Android ends a session at a silence, iOS at its time
-   * limit, and an error or a denied permission ends it too. Words said so far are the turn; a
-   * session that never listened mutes the microphone, and its alert explains why.
-   */
   function recognizerPhase(next: VoiceDictation["phase"]): void {
     const before = previousRecognizerPhase;
     previousRecognizerPhase = next;
-    if (next === "listening") sessionListened = true;
+    if (next === "listening") {
+      sessionListened = true;
+      listeningSince ??= performance.now();
+      if (cueDue && open && !exiting && !muted && phase === "listening") {
+        cueDue = false;
+        if (voiceCuesOn()) {
+          cueStarted = true;
+          void playVoiceCue("start", "echo-cancelled");
+        }
+      }
+    }
+    if (next === "idle" && phase === "speaking") watchForInterruption();
     if (next !== "idle" || before === "idle") return;
+    const listened = listeningSince === null ? 0 : performance.now() - listeningSince;
+    listeningSince = null;
     if (!open || exiting || phase !== "listening" || muted || !input().online) return;
     if (heard.trim()) {
+      shortListens = 0;
       clearTimers();
       setPhase("sending");
       deliver(heard.trim());
+      return;
+    }
+    shortListens = listened < SHORT_LISTEN_MS ? shortListens + 1 : 0;
+    if (shortListens >= SHORT_LISTEN_LIMIT) {
+      supportLog.add("warn", "app", "Voice conversation: the microphone stopped 3 times in a row, muted");
+      shortListens = 0;
+      setMuted(true);
     } else if (sessionListened && input().enabled && input().foreground) listen();
     else setMuted(true);
   }
 
-  /** The agent in the call bar. Null shows the channel's leader. */
   function setSpeaker(agentId: string | null): void {
     if (speakerId === agentId) return;
     speakerId = agentId;
     update({ speakerId });
   }
 
-  /**
-   * In a channel the answer is the first new answer of any agent: the leader's, or the answer of the
-   * member that the leader gave the task to. Words that name a member at their start wait for that
-   * member. The call bar shows the member as soon as a new task is given to it, and then the agent
-   * that answers. The answer is read while it streams.
-   */
   function followChannelReply(sent: NonNullable<PendingReply["channel"]>, channel: LiveChannel): void {
     const assignee = channel.tasks.find((task) => !sent.knownTasks.has(task.id) && task.ownerAgentId)?.ownerAgentId;
     if (assignee && phase === "thinking") setSpeaker(assignee);
@@ -473,11 +727,9 @@ function createController({
     setSpeaker(entry.author.id);
     const { status } = entry.message;
     if (status === "streaming" || status === "completed") readAnswer(entry.message, status === "completed");
-    // A stopped or failed answer is not read, as in an agent chat.
     else listen();
   }
 
-  /** No reply comes while the server is away, so the conversation stops until it is back. */
   function connection(online: boolean): void {
     if (!open || exiting) return;
     if (!online && phase !== "offline") {
@@ -499,24 +751,47 @@ function createController({
   }
 
   return {
-    /** The words the recognizer heard in this session so far. */
     hear(text: string): void {
-      // The final text of the turn can come after the pause ended it, while `finish` waits for it.
+      if (interruption) {
+        if (interruptsReply(text, interruption.reply)) acceptInterruption(text);
+        return;
+      }
       if (!open || (phase !== "listening" && phase !== "sending")) return;
+      const changed = text.trim() !== heard.trim();
       heard = text;
       update({ caption: text });
-      if (phase === "sending") return;
+      if (phase === "sending" || !changed) return;
+      const now = performance.now();
+      if (text.trim()) heardAt ??= now;
+      if (hearsVoice()) {
+        checkTurnEnd(now);
+        return;
+      }
       if (pauseTimer) clearTimeout(pauseTimer);
-      pauseTimer = text.trim() ? setTimeout(endTurn, TURN_END_SILENCE_MS) : null;
+      pauseTimer = text.trim() ? setTimeout(endTurn, turnEndSilence()) : null;
+      checkTurnEnd(now);
     },
-    /**
-     * The user speaks now. Parakeet and ElevenLabs send text a while after the words, so the pause
-     * that ends the turn counts from the last speech, not from the last text.
-     */
-    speaking(): void {
-      if (!open || phase !== "listening" || !heard.trim()) return;
-      if (pauseTimer) clearTimeout(pauseTimer);
-      pauseTimer = setTimeout(endTurn, TURN_END_SILENCE_MS);
+    voice(speaking: boolean): void {
+      if (!open || exiting || muted || phase !== "listening" || interruption) return;
+      const now = performance.now();
+      if (speaking) {
+        if (userSpokeAt === null) update({ spoke: true });
+        userSpokeAt = now;
+      }
+      checkTurnEnd(now);
+    },
+    interrupted(): void {
+      if (!open || exiting || phase !== "speaking" || !watching || interruption) {
+        if (!held) speechNative?.resumePlayback?.();
+        return;
+      }
+      watching = false;
+      cancelAnimation(speechLevel);
+      speechLevel.set(0);
+      void haptics.impact("light");
+      interruption = { reply: replyText(), timer: setTimeout(resumeReply, INTERRUPTION_CONFIRM_MS) };
+      if (!dictation()?.capture) speechNative?.cancelCapture?.();
+      if (!dictation()?.start("")) resumeReply();
     },
     followReply,
     recognizerPhase,
@@ -527,6 +802,8 @@ function createController({
       open = true;
       exiting = false;
       muted = false;
+      cueStarted = false;
+      cueDue = true;
       startedAt = performance.now();
       turns = 0;
       setState(() => ({ ...CLOSED, open: true }));
@@ -536,9 +813,7 @@ function createController({
         server_kind: "remote",
         result: "succeeded",
       });
-      // The composer turns into the call bar on this progress.
-      presence.set(withTiming(1, { duration: OPEN_MS, easing: EASE_OUT, reduceMotion: ReduceMotion.System }));
-      // Started while the server is away, it waits for the server as it would after a disconnect.
+      presence.set(withTiming(1, PRESENCE_OPEN));
       if (online) listen();
       else {
         phase = "listening";
@@ -549,6 +824,13 @@ function createController({
       if (!open || exiting) return;
       setMuted(!muted);
       void haptics.selection();
+      if (muted && held) stopSpeaking();
+      if (phase === "speaking") {
+        if (muted) {
+          if (interruption) resumeReply();
+          stopWatching();
+        } else watchForInterruption();
+      }
       if (phase !== "listening") return;
       if (muted) {
         generation += 1;
@@ -561,16 +843,25 @@ function createController({
         listen();
       }
     },
+    sendNow(): void {
+      if (!open || exiting || muted || phase !== "listening") return;
+      if (!heard.trim() && userSpokeAt === null) return;
+      void haptics.impact("light");
+      supportLog.add("info", "app", "Voice conversation: the user sent the turn by hand");
+      endTurn();
+    },
     interrupt(): void {
       if (!open || exiting || (phase !== "thinking" && phase !== "speaking")) return;
       void haptics.impact("light");
       listen();
+      cueDue = false;
     },
     end(): void {
       if (!open || exiting) return;
       exiting = true;
       drop();
       dictation()?.cancel();
+      if (cueStarted && voiceCuesOn()) void playVoiceCue("end", "separate");
       update({ exit: "cancel" });
       void haptics.selection();
       mobileAnalytics.track("voice_conversation_action", {
@@ -580,9 +871,8 @@ function createController({
         duration_ms: performance.now() - startedAt,
         turn_count: turns,
       });
-      // The call bar opens back into the composer.
       presence.set(
-        withTiming(0, { duration: CLOSE_MS, easing: EASE_OUT, reduceMotion: ReduceMotion.System }, (finished) => {
+        withTiming(0, PRESENCE_CLOSE, (finished) => {
           if (finished) scheduleOnRN(closed);
         }),
       );
@@ -590,6 +880,7 @@ function createController({
     dispose(): void {
       if (open) stopSpeaking();
       generation += 1;
+      clearInterruption();
       clearTimers();
       open = false;
     },

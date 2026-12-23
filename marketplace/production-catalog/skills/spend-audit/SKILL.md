@@ -14,8 +14,8 @@ description: "Build an inventory of software spend from bills, invoices, card ex
 ## Inputs
 
 1. **Bills.** First check the signed-in tabs (`openbot_browser.list_tabs`) for a vendor billing page or an
-   accounting tool. For the user's own subscriptions in Stripe, use the installed Stripe plugin
-   (`tool_search`). Else ask the user to upload invoices or a CSV export of bills or card spend.
+   accounting tool. For the user's own subscriptions in Stripe, use the tools of the installed Stripe
+   plugin; `openbot.tool_search` does not list them. Else ask the user to upload invoices or a CSV export of bills or card spend.
 2. **Usage.** Seat lists with last-active dates from the vendor admin page, or an export. Without usage data
    you can report seat counts, but not "unused".
 3. **Owner.** Who owns each tool. Use the source; else write "no owner".
@@ -60,6 +60,7 @@ Rank findings by annual saving, then by renewal date.
 Spend audit — <date> — <n> tools, <monthly total> a month (<currency>)
 
 | # | Finding | Vendor | Evidence | Saving a year |
+| --- | --- | --- | --- | --- |
 | 1 | Unused seats | Acme Docs | 4 of 20 seats no login since 2026-08-01 (admin page) | 4 × 12 × 12 = 576 USD |
 | 2 | Renewal in 21 days | Beta CRM | invoice INV-1043, renews 2026-11-21 | — |
 

@@ -1,10 +1,11 @@
-import { ProviderLogo } from "@openbot/brand";
+import { AppLogo, ProviderLogo } from "@openbot/brand";
 import { agentProviderDescriptor } from "@openbot/contracts/agent-providers";
 import type {
   AgentProviderId,
   AgentProviderState,
   AgentProviderStatus,
   CustomProviderSummary,
+  ProviderAccountPool,
   ProviderApiKeyStatus,
   ProviderRuntimeStatus,
 } from "@openbot/contracts/ipc";
@@ -12,11 +13,17 @@ import {
   Badge,
   Button,
   buttonVariants,
+  Check,
+  ChevronDown,
+  CircleAlert,
   Copy,
   DropdownMenu,
   Ellipsis,
+  IconButton,
   Input,
+  KeyRound,
   Link,
+  Progress,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -31,44 +38,32 @@ import { createEffect, createSignal, createStore, createUniqueId, For, Show } fr
 import { useText } from "../text";
 import { MoreProvidersDialog } from "./MoreProvidersDialog";
 import { ProviderAccountList } from "./ProviderAccountList";
-import type { ProviderAccountActions, ProviderPickerAccount } from "./provider-accounts";
+import { hasKeyAccounts, type ProviderAccountActions, type ProviderPickerAccount } from "./provider-accounts";
 import {
   createProviderRow,
+  customEngineDownloadAction,
   PROVIDER_ACTION_LABEL,
   PROVIDER_ACTION_TEXT,
   type ProviderAction,
+  type ProviderRow,
   providerAction,
+  providerCodeSignInText,
   providerStatusLabel,
   providerStatusVariant,
   runtimeStoreAction,
   servesCustomProvider,
   showProviderInUse,
 } from "./provider-row";
+import { SwapLabel } from "./SwapLabel";
 
-/**
- * What a row's Connect opens: the sign-in in this computer's browser, which the row follows itself,
- * or a dialog that the caller shows (a code, a page or the hand-off to the app).
- */
 export type ProviderConnectKind = "browser" | "dialog";
 
-/**
- * What a row's ⋯ menu offers instead of its Connect: a code, or the address that the browser of a
- * relayed sign-in shows at its end.
- */
 export type ProviderAlternativeSignIn = "code" | "address";
 
-/**
- * How the provider rows sign in. The caller decides each row's ways in from where the user connects;
- * the rows only show and run them, so every surface offers the same ones.
- */
 export interface ProviderConnection {
-  /** What the row's Connect opens, or null when the row has no Connect here. */
   connectKind: (provider: AgentProviderId) => ProviderConnectKind | null;
-  /** The second way in that the row's ⋯ menu offers, or null when it offers none. */
   alternativeKind: (provider: AgentProviderId) => ProviderAlternativeSignIn | null;
-  /** Runs the row's Connect. A rejection is shown on the row. */
   connect: (provider: AgentProviderId) => void | Promise<void>;
-  /** Runs the second way in from the ⋯ menu. */
   alternative: (provider: AgentProviderId) => void;
 }
 
@@ -80,48 +75,23 @@ export interface ProviderPickerOption {
   message?: string | null | undefined;
   email?: string | null | undefined;
   connectionState?: "connecting" | undefined;
-  /** False while a connecting row is checked again, with no sign-in that waits for the user. */
   signInPending?: boolean | undefined;
   checkError?: string | null | undefined;
-  /** A restart the user asked for waits for the provider's tasks to stop. */
   restartPending?: boolean | undefined;
+  endpointsWaitFor?: readonly string[] | undefined;
   runtimeStatus?: ProviderRuntimeStatus | undefined;
-  /** The CLI that the provider ran last: the one the user installed, or the one OpenBot downloaded. */
   cliSource?: AgentProviderStatus["cliSource"];
-  /**
-   * Whether the provider's key is saved: the optional OpenCode key, a Gemini key in use, or a Claude
-   * key on a host that reads it. Absent while unknown, so the row shows no badge rather than a
-   * wrong one.
-   */
+  otherCliVersion?: string | undefined;
+  incompleteCliVersion?: string | undefined;
   keyStatus?: ProviderApiKeyStatus | undefined;
-  /**
-   * Whether the row runs free models with no account, so a downloaded row needs no Connect.
-   * Onboarding sets it for OpenCode, whose first-run choice needs no key.
-   */
   freeModels?: boolean;
-  /**
-   * A short note drawn beside the row with an arrow pointing at it, like the drag hint of a macOS
-   * installer. It repeats what the row already says, so assistive technology does not read it.
-   */
-  callout?: { title: string; detail: string } | null;
-  /** The newer runtime main says exists. The renderer never works this out itself. */
   availableVersion?: string | null;
-  /** The provider's last failure, kept until a model list fetched after it succeeds. */
   lastError?: string | null | undefined;
-  /** What "Copy diagnostics" puts on the clipboard. Offered only while the row has a last error. */
   diagnostics?: string | undefined;
-  /**
-   * The user turned the provider off in OpenBot. OpenBot does not start, check or list it, so the
-   * row shows only "Off" and the switch that turns it on again.
-   */
   off?: boolean | undefined;
-  /** The names of the agents that use the provider. While there is one, the switch does not turn it off. */
   usedBy?: readonly string[] | undefined;
-  /**
-   * The accounts of a provider that can hold more than one, its own sign-in first. With
-   * `accountActions`, a connected row offers Add account, and lists them from the second one on.
-   */
   accounts?: readonly ProviderPickerAccount[] | undefined;
+  accountPool?: ProviderAccountPool | undefined;
 }
 
 export interface ProviderPickerProps {
@@ -135,80 +105,36 @@ export interface ProviderPickerProps {
   allowUnavailableSelection?: boolean;
   focusFirst?: boolean;
   refreshingProviders?: boolean | undefined;
-  /** How each row signs in. Without it, no row offers Connect or a second way in. */
   connection?: ProviderConnection | undefined;
-  /** Ends the browser sign-in that Connect started, so a closed or stuck page is not a dead end. */
   onCancelProviderSignIn?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onDownloadProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onCancelProviderDownload?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
-  /**
-   * Starts the update the row offers, or asks for one when none is offered yet. Whether that
-   * re-downloads the managed runtime or runs the CLI's own updater is decided by the caller, which
-   * knows who owns the install.
-   */
   onUpdateProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
-  /**
-   * Restarts a connected provider's process after its tasks stop. Only the computer that runs the
-   * provider has it; a row with `restartPending` offers `onCancelProviderRestart` instead.
-   */
   onRestartProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onCancelProviderRestart?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
-  /**
-   * Turns a provider on or off in OpenBot. With it each provider row has a switch. A row whose
-   * `usedBy` names an agent stays on, and a toast tells why, so no agent loses its provider silently.
-   */
   onSetProviderOn?: ((provider: AgentProviderId, on: boolean) => void | Promise<void>) | undefined;
   onInstallProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onSignInProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
-  /** Adds, signs in, names and removes the accounts of a row. Settings has it; onboarding does not. */
   accountActions?: ProviderAccountActions | undefined;
-  /**
-   * The dialog element a row's actions menu portals into. Without it the menu lands beside the
-   * dialog in `body`, where a modal makes it inert and out of reach.
-   */
   menuMount?: HTMLElement | undefined;
   onRefreshProviders?: (() => void | Promise<void>) | undefined;
-  /** Add row gated by OpenCode install; else offers install. */
   onAddCustomProvider?: (() => void) | undefined;
-  /** Named endpoints share one row; endpoint pick is model pick. */
   customProviders?: readonly CustomProviderSummary[] | undefined;
-  /** Custom check suppresses provider check; needs endpoint + handler. */
   customSelected?: boolean;
   onSelectCustomProvider?: (() => void) | undefined;
-  /**
-   * Opens the list of saved endpoints, where they are removed. With it the count is a button beside
-   * Add; without it the count stays a badge inside the label, because a button must not sit inside
-   * a `<label>`: a click there would answer the radio instead.
-   */
   onManageCustomProviders?: (() => void) | undefined;
-  /**
-   * The providers that the list does not show. With one or more, or with `customInMore`, a
-   * "More providers" button below the list opens a dialog that lists them. The caller adds the
-   * provider that the user chooses to `options`, and selects it.
-   */
   moreProviders?: readonly ProviderPickerOption[] | undefined;
-  /** The custom provider row is in the "More providers" dialog, not in the list. */
   customInMore?: boolean;
-  /** The OpenCode option that runs the custom endpoints, when OpenCode is not a row of `options`. */
   customEngine?: ProviderPickerOption | undefined;
-  /**
-   * The installed version goes on the line under the name when the row has no email and no
-   * description, so the badge has the row's last column alone.
-   */
-  versionInDetail?: boolean;
-  /** A note beside the "More providers" button, drawn like a row's `callout`. */
-  moreCallout?: { title: string; detail: string } | null;
+  onboarding?: boolean;
   onChooseMoreProvider?: ((provider: AgentProviderId) => void) | undefined;
   onChooseMoreCustom?: (() => void) | undefined;
-  /** What the host found on this computer, below the list. It is not a row in the radio group. */
   detected?: JSX.Element;
   onChange: (provider: AgentProviderId) => void;
 }
 
 export function ProviderPicker(props: ProviderPickerProps) {
   const { t, format, sourceText, errorMessage } = useText();
-  // Rows are keyed by position, so a row's input can show another provider after the list changes.
-  // The input is found by its current value, not by the provider it was made for.
   const inputs = new Set<HTMLInputElement>();
   const inputFor = (provider: AgentProviderId) =>
     [...inputs].find((input) => input.isConnected && input.value === provider);
@@ -220,19 +146,14 @@ export function ProviderPicker(props: ProviderPickerProps) {
   const customReady = () => servesCustomProvider(openCode());
   const endpointCount = () => props.customProviders?.length ?? 0;
   const endpointCountLabel = () => t("provider.endpointCount", { count: endpointCount() });
-  /** The count answers a click only where the list can be opened. Elsewhere it stays a badge. */
   const countManageable = () => endpointCount() > 0 && Boolean(props.onManageCustomProviders);
-  /** The row is a choice once it has something to run and someone to tell about the choice. */
   const customSelectable = () => Boolean(props.onSelectCustomProvider) && endpointCount() > 0;
-  /** The Custom provider row holds the check mark, so the provider row that serves it does not. */
   const checkedProvider = () => (customSelectable() && props.customSelected ? null : props.value);
   const moreProviders = () => props.moreProviders ?? [];
   const moreOffered = () => moreProviders().length > 0 || Boolean(props.customInMore);
-  const [moreOpen, setMoreOpen] = createSignal(false);
-  /**
-   * What the user chose in the dialog. A chosen provider becomes a row, so the focus goes to its
-   * radio and not back to the button. The custom provider opens its own dialog, which takes the focus.
-   */
+  const [moreDialog, setMoreDialog] = createSignal<"unseen" | "open" | "closed">("unseen");
+  const openMore = () => setMoreDialog("open");
+  const showFreeHand = () => props.onboarding && !props.options.some((option) => option.email);
   let moreChoice: AgentProviderId | "custom" | null = null;
   let focused = false;
   const [useChanges, setUseChanges] = createStore<
@@ -255,7 +176,6 @@ export function ProviderPicker(props: ProviderPickerProps) {
       state[provider] = { pending: false, error: null };
     });
   }
-  /** One custom row; inside group when choosable, after when add-only. */
   const customRow = (engine: () => ProviderPickerOption) => (
     <div
       class={[
@@ -267,7 +187,6 @@ export function ProviderPicker(props: ProviderPickerProps) {
         },
       ]}
     >
-      {/* Label targets radio when choosable, Add button otherwise. */}
       <label
         for={customSelectable() ? customRadioId : customReady() ? addCustomId : undefined}
         class="provider-picker-option-selection"
@@ -289,13 +208,11 @@ export function ProviderPicker(props: ProviderPickerProps) {
           <small class="provider-picker-email">{t("provider.custom.description")}</small>
         </span>
         <span class="provider-picker-state">
-          {/* Count only; endpoint naming is the model picker's job. Moves beside Add when it opens the list. */}
           <Show when={endpointCount() > 0 && !countManageable()}>
             <Badge class="provider-picker-custom-count" variant="secondary">
               {endpointCountLabel()}
             </Badge>
           </Show>
-          {/* Reports OpenCode state in shared words, without naming OpenCode. */}
           <Show when={!customReady()}>
             <Badge
               class={`provider-picker-status provider-picker-status-${engine().state}`}
@@ -307,7 +224,6 @@ export function ProviderPicker(props: ProviderPickerProps) {
         </span>
       </label>
       <div class="provider-picker-actions">
-        {/* Count as action: named for what it opens, not the state it shows. */}
         <Show when={countManageable()}>
           <Button
             type="button"
@@ -335,18 +251,11 @@ export function ProviderPicker(props: ProviderPickerProps) {
             {t("common.add")}
           </Button>
         </Show>
-        {/* Same OpenCode runtime fetch unblocks Add. Once Add shows, the OpenCode row keeps its own Retry. */}
         <Show
           when={(() => {
             if (!props.onDownloadProvider && !props.onCancelProviderDownload) return undefined;
             if (customReady()) return undefined;
-            const engineOption = engine();
-            const runtime = engineOption.runtimeStatus;
-            if (!runtime) return undefined;
-            if (runtime.phase === "not-downloaded") return "download" as const;
-            if (runtime.phase === "downloading") return "cancel" as const;
-            if (runtime.phase === "download-error") return "retry" as const;
-            return undefined;
+            return customEngineDownloadAction(engine());
           })()}
         >
           {(action) => (
@@ -359,9 +268,9 @@ export function ProviderPicker(props: ProviderPickerProps) {
               disabled={props.disabled || (props.refreshingProviders && !runtimeStoreAction(action()))}
               onClick={() => {
                 if (action() === "cancel") {
-                  void props.onCancelProviderDownload?.("opencode");
+                  void props.onCancelProviderDownload?.(engine().id);
                 } else {
-                  void props.onDownloadProvider?.("opencode");
+                  void props.onDownloadProvider?.(engine().id);
                 }
               }}
             >
@@ -373,7 +282,7 @@ export function ProviderPicker(props: ProviderPickerProps) {
           when={
             !engine().runtimeStatus &&
             engine().state === "not-installed" &&
-            agentProviderDescriptor("opencode").installGuideLink !== null &&
+            agentProviderDescriptor(engine().id).installGuideLink !== null &&
             props.onInstallProvider
           }
         >
@@ -384,7 +293,7 @@ export function ProviderPicker(props: ProviderPickerProps) {
             class="provider-picker-install"
             aria-label={t("provider.custom.installLabel")}
             disabled={props.disabled || props.refreshingProviders}
-            onClick={() => void props.onInstallProvider?.("opencode")}
+            onClick={() => void props.onInstallProvider?.(engine().id)}
           >
             {t("provider.action.install")}
           </Button>
@@ -417,6 +326,7 @@ export function ProviderPicker(props: ProviderPickerProps) {
         "provider-picker",
         {
           "provider-picker-standalone": !props.embedded,
+          "provider-picker-setup": props.onboarding,
           "provider-picker-embedded": Boolean(props.embedded),
         },
       ]}
@@ -436,17 +346,17 @@ export function ProviderPicker(props: ProviderPickerProps) {
               disabled={props.disabled}
               onClick={() => void props.onRefreshProviders?.()}
             >
-              <RefreshCw size={13} aria-hidden="true" />
+              <RefreshCw size={14} aria-hidden="true" />
               {t("provider.refresh")}
             </Button>
           </Show>
         </div>
       </Show>
       <div class="provider-picker-list">
-        {/* Custom row joins the group once endpoints exist. */}
         <div role="radiogroup" aria-label={props.ariaLabel}>
-          <For each={props.options} keyed={false}>
+          <For each={props.options} keyed={(option) => option.id}>
             {(option) => {
+              const row = createProviderRow(option, props);
               const {
                 state,
                 runtimeStatus,
@@ -476,17 +386,71 @@ export function ProviderPicker(props: ProviderPickerProps) {
                 accountsOffered,
                 accountError,
                 addAccount,
+                accountCodeOffered,
+                addAccountWithCode,
                 installOffered,
                 signInOffered,
                 apiKeyOffered,
                 freeKey,
-              } = createProviderRow(option, props);
+              } = row;
+              const action = () => {
+                if (runtimeStatus()) return runtimeAction();
+                if (browserConnect() || keyConnect()) return providerAction(state(), connecting());
+                return undefined;
+              };
+              const menuAction = () => {
+                const current = action();
+                if (!props.onboarding) return undefined;
+                if (current === "reconnect" || current === "restart" || connectOptional()) return current;
+                return undefined;
+              };
+              const primaryAction = () => {
+                const current = action();
+                if (menuAction() || (props.onboarding && current === "cancel")) return undefined;
+                return current;
+              };
+              const retry = () =>
+                props.onboarding &&
+                (primaryAction() === "retry" || (primaryAction() === "connect" && state() === "error"));
+              const run = (current: ProviderAction) => {
+                if (props.onboarding && (current === "download" || current === "retry")) props.onChange(option().id);
+                if (runtimeStatus()) runAction(current);
+                else connect();
+              };
+              const fallback = () =>
+                codeFallbackOffered() || (props.onboarding && signingIn() && alternative() !== null);
+              const fallbackText = () => {
+                if (alternative() === "address") return t("provider.action.pasteAddress");
+                if (props.onboarding && !agentProviderDescriptor(option().id).globalSignInSite)
+                  return t("onboarding.provider.useCode");
+                return providerCodeSignInText(t, option().id);
+              };
+              const onboardingActionLabel = (action: string) =>
+                t("onboarding.provider.rowAction", { action, name: option().name });
+              const fallbackLabel = () => {
+                if (props.onboarding) return onboardingActionLabel(fallbackText());
+                return t(alternative() === "address" ? "provider.aria.addressFallback" : "provider.aria.codeFallback", {
+                  name: option().name,
+                });
+              };
+              const menuAlternative = () => (props.onboarding && fallback() ? null : alternative());
               const actionsMenu = () =>
-                alternative() !== null || updateOffered() || restartOffered() || diagnosticsOffered();
+                menuAction() !== undefined ||
+                (props.onboarding && (apiKeyOffered() || signInOffered())) ||
+                menuAlternative() !== null ||
+                (accountCodeOffered() && !hasKeyAccounts(option().id)) ||
+                updateOffered() ||
+                restartOffered() ||
+                diagnosticsOffered();
+              const split = () => props.onboarding && primaryAction() === "connect" && !retry() && actionsMenu();
+              const menuClass = () =>
+                split()
+                  ? `${buttonVariants({ variant: "default", size: "icon-xs" })} provider-picker-connect provider-setup-methods`
+                  : `${buttonVariants({ variant: "ghost", size: "icon-sm" })} ui-icon-button`;
+              const free = () => props.onboarding && option().freeModels && !option().email;
+              const freeHand = () => free() && showFreeHand();
               const inputId = () => `${pickerId}-${option().id}`;
-              /** An off row is not a choice, so it never holds the check. */
               const checked = () => !off() && checkedProvider() === option().id;
-              /** From the second account on, the row counts them and lists each one under it. */
               const listedAccounts = () => {
                 const accounts = option().accounts ?? [];
                 return props.accountActions && accounts.length > 1 && !off() ? accounts : null;
@@ -501,13 +465,13 @@ export function ProviderPicker(props: ProviderPickerProps) {
                       "provider-picker-option-runtime": Boolean(runtimeStatus()),
                       "provider-picker-option-selectable-unavailable":
                         !available() && !off() && Boolean(props.allowUnavailableSelection),
-                      "provider-picker-option-with-callout": Boolean(option().callout),
+                      "provider-picker-option-with-callout": freeHand(),
                     },
                   ]}
                   title={!off() && option().message ? sourceText(option().message ?? "") : undefined}
                 >
-                  <Show when={option().callout}>
-                    {(callout) => <ProviderCallout title={callout().title} detail={callout().detail} />}
+                  <Show when={freeHand()}>
+                    <ProviderHand side="free" disabled={props.disabled} onPress={() => props.onChange(option().id)} />
                   </Show>
                   <label for={inputId()} class="provider-picker-option-selection">
                     <Input
@@ -520,17 +484,30 @@ export function ProviderPicker(props: ProviderPickerProps) {
                       disabled={props.disabled || off() || (!props.allowUnavailableSelection && !available())}
                       onChange={() => props.onChange(option().id)}
                     />
-                    <ProviderLogo provider={option().id} class="provider-picker-logo" />
+                    <Show when={free()} fallback={<ProviderLogo provider={option().id} class="provider-picker-logo" />}>
+                      <AppLogo variant="production" class="provider-picker-logo" />
+                    </Show>
                     <span class="provider-picker-identity">
-                      <span class="provider-picker-name">{option().name}</span>
-                      <Show
-                        when={
-                          listedAccounts()
-                            ? t("provider.account.count", { count: listedAccounts()?.length ?? 0 })
-                            : (option().email ?? option().description ?? (props.versionInDetail ? version() : null))
-                        }
-                      >
-                        {(detail) => <small class="provider-picker-email">{detail()}</small>}
+                      <span class="provider-picker-name">
+                        {option().name}
+                        <Show when={props.onboarding && available() && !free() && !connecting()}>
+                          <Check class="provider-setup-connected" aria-hidden="true" />
+                          <span class="sr-only"> {t("provider.status.connected")}</span>
+                        </Show>
+                      </span>
+                      <Show when={props.onboarding}>
+                        <SetupDetail option={option()} row={row} />
+                      </Show>
+                      <Show when={!props.onboarding}>
+                        <Show
+                          when={
+                            listedAccounts()
+                              ? t("provider.account.count", { count: listedAccounts()?.length ?? 0 })
+                              : (option().email ?? option().description)
+                          }
+                        >
+                          {(detail) => <small class="provider-picker-email">{detail()}</small>}
+                        </Show>
                       </Show>
                       <Show when={off() ? undefined : option().checkError}>
                         {(checkError) => <small class="provider-picker-check-error">{sourceText(checkError())}</small>}
@@ -554,7 +531,7 @@ export function ProviderPicker(props: ProviderPickerProps) {
                           {t("provider.gemini.hostSignIn")}
                         </small>
                       </Show>
-                      <Show when={connectError() ?? statusMessage()}>
+                      <Show when={!props.onboarding && (connectError() ?? statusMessage())}>
                         {(message) => (
                           <small
                             class={[
@@ -568,47 +545,45 @@ export function ProviderPicker(props: ProviderPickerProps) {
                           </small>
                         )}
                       </Show>
-                      <Show when={!off() && signingIn()}>
+                      <Show when={!props.onboarding && !off() && signingIn()}>
                         <small class="provider-picker-email" role="status">
                           {t("provider.connecting.browserHint")}
                         </small>
                       </Show>
                     </span>
-                    {/* Version shares the badge column. */}
-                    <span class="provider-picker-state">
-                      <Show
-                        when={!off()}
-                        fallback={
-                          <Badge class="provider-picker-status provider-picker-status-off" variant="secondary">
-                            {t("provider.status.off")}
-                          </Badge>
-                        }
-                      >
-                        <Show when={props.versionInDetail ? null : version()}>
-                          {(installed) => <small class="provider-picker-version">{installed()}</small>}
+                    <Show when={!props.onboarding}>
+                      <span class="provider-picker-state">
+                        <Show
+                          when={!off()}
+                          fallback={
+                            <Badge class="provider-picker-status provider-picker-status-off" variant="secondary">
+                              {t("provider.status.off")}
+                            </Badge>
+                          }
+                        >
+                          <Show when={version()}>
+                            {(installed) => <small class="provider-picker-version">{installed()}</small>}
+                          </Show>
+                          <Show when={freeKey()}>
+                            <Badge class="provider-picker-status provider-picker-key-status" variant="secondary">
+                              {t("provider.key.free")}
+                            </Badge>
+                          </Show>
+                          <Show when={runtimeStatus()?.phase !== "not-downloaded" || updatable()}>
+                            <Badge
+                              class={`provider-picker-status provider-picker-status-${visualState()}`}
+                              variant={providerStatusVariant(visualState())}
+                            >
+                              {providerStatusLabel(t, format, state(), connecting(), runtimeStatus(), updatable())}
+                            </Badge>
+                          </Show>
                         </Show>
-                        {/* Free-tier badge only beside runtime badge. */}
-                        <Show when={freeKey()}>
-                          <Badge class="provider-picker-status provider-picker-key-status" variant="secondary">
-                            {t("provider.key.free")}
-                          </Badge>
-                        </Show>
-                        <Show when={runtimeStatus()?.phase !== "not-downloaded" || updatable()}>
-                          <Badge
-                            class={`provider-picker-status provider-picker-status-${visualState()}`}
-                            variant={providerStatusVariant(visualState())}
-                          >
-                            {providerStatusLabel(t, format, state(), connecting(), runtimeStatus(), updatable())}
-                          </Badge>
-                        </Show>
-                      </Show>
-                    </span>
+                      </span>
+                    </Show>
                   </label>
-                  {/* Actions share one grid cell; a sibling button would stretch its own row. */}
                   <div class="provider-picker-actions">
-                    {/* An off provider has no process to act on, so the switch is its only action. */}
                     <Show when={!off()}>
-                      <Show when={accountsOffered()}>
+                      <Show when={accountsOffered() && !hasKeyAccounts(option().id)}>
                         <Button
                           type="button"
                           variant="outline"
@@ -622,48 +597,80 @@ export function ProviderPicker(props: ProviderPickerProps) {
                           {t("provider.account.add")}
                         </Button>
                       </Show>
-                      <Show when={codeFallbackOffered()}>
+                      <Show
+                        when={
+                          props.onboarding &&
+                          (runtimeStatus()?.phase === "downloading" || runtimeStatus()?.phase === "finishing")
+                        }
+                      >
+                        <SetupProgress option={option()} />
+                      </Show>
+                      <Show when={fallback()}>
                         <Button
                           type="button"
                           variant="outline"
                           size="xs"
                           class="provider-picker-install"
-                          aria-label={t("provider.aria.codeFallback", { name: option().name })}
+                          aria-label={fallbackLabel()}
                           disabled={props.disabled || props.refreshingProviders}
                           onClick={signInAlternative}
                         >
-                          {t("provider.action.signInWithCode")}
+                          {fallbackText()}
                         </Button>
                       </Show>
-                      <Show when={runtimeAction()}>
-                        {(action) => (
+                      <Show when={primaryAction()}>
+                        {(current) => (
                           <Button
                             type="button"
                             variant={
-                              action() === "download" || (action() === "connect" && !connectOptional())
+                              current() === "download" || (current() === "connect" && !connectOptional() && !retry())
                                 ? "default"
                                 : "outline"
                             }
                             size="xs"
-                            class={connectOptional() ? "provider-picker-install" : providerActionClass(action())}
-                            aria-label={t(PROVIDER_ACTION_LABEL[action()], { name: option().name })}
-                            disabled={props.disabled || (props.refreshingProviders && !runtimeStoreAction(action()))}
-                            onClick={() => runAction(action())}
+                            class={[
+                              connectOptional() || retry() ? "provider-picker-install" : providerActionClass(current()),
+                              { "provider-setup-split": split() },
+                            ]}
+                            aria-label={
+                              retry()
+                                ? onboardingActionLabel(t("common.tryAgain"))
+                                : t(PROVIDER_ACTION_LABEL[current()], { name: option().name })
+                            }
+                            aria-busy={!runtimeStatus() && connecting() ? "true" : undefined}
+                            disabled={props.disabled || (props.refreshingProviders && !runtimeStoreAction(current()))}
+                            onClick={() => run(current())}
                           >
-                            {t(PROVIDER_ACTION_TEXT[action()])}
+                            <Show when={!runtimeStatus() && connecting()}>
+                              <Spinner size="sm" />
+                            </Show>
+                            {t(retry() ? "common.tryAgain" : PROVIDER_ACTION_TEXT[current()])}
                           </Button>
                         )}
+                      </Show>
+                      <Show when={props.onboarding && action() === "cancel" && props.onCancelProviderDownload}>
+                        <IconButton
+                          variant="ghost"
+                          label={t("provider.aria.cancel", { name: option().name })}
+                          disabled={props.disabled}
+                          onClick={() => runAction("cancel")}
+                        >
+                          <X />
+                        </IconButton>
                       </Show>
                       <Show when={signingIn() && props.onCancelProviderSignIn}>
                         <Button
                           type="button"
                           variant="ghost"
-                          size="xs"
+                          size={props.onboarding ? "icon-sm" : "xs"}
+                          class={{ "ui-icon-button": props.onboarding }}
                           aria-label={t("provider.aria.cancelSignIn", { name: option().name })}
                           disabled={props.disabled}
                           onClick={cancelSignIn}
                         >
-                          {t("common.cancel")}
+                          <Show when={props.onboarding} fallback={t("common.cancel")}>
+                            <X aria-hidden="true" />
+                          </Show>
                         </Button>
                       </Show>
                       <Show when={installOffered()}>
@@ -679,26 +686,7 @@ export function ProviderPicker(props: ProviderPickerProps) {
                           {t("provider.action.install")}
                         </Button>
                       </Show>
-                      <Show when={!runtimeStatus() && (browserConnect() || keyConnect())}>
-                        <Button
-                          type="button"
-                          variant={providerAction(state(), connecting()) === "connect" ? "default" : "outline"}
-                          size="xs"
-                          class={providerActionClass(providerAction(state(), connecting()))}
-                          aria-label={t(PROVIDER_ACTION_LABEL[providerAction(state(), connecting())], {
-                            name: option().name,
-                          })}
-                          aria-busy={connecting() ? "true" : undefined}
-                          disabled={props.disabled || props.refreshingProviders}
-                          onClick={connect}
-                        >
-                          <Show when={connecting()}>
-                            <Spinner size="sm" />
-                          </Show>
-                          {t(PROVIDER_ACTION_TEXT[providerAction(state(), connecting())])}
-                        </Button>
-                      </Show>
-                      <Show when={signInOffered()}>
+                      <Show when={!props.onboarding && signInOffered()}>
                         <Button
                           type="button"
                           variant="outline"
@@ -711,7 +699,7 @@ export function ProviderPicker(props: ProviderPickerProps) {
                           {t("provider.action.signIn")}
                         </Button>
                       </Show>
-                      <Show when={apiKeyOffered()}>
+                      <Show when={!props.onboarding && apiKeyOffered()}>
                         <Button
                           type="button"
                           variant="outline"
@@ -724,24 +712,48 @@ export function ProviderPicker(props: ProviderPickerProps) {
                           {t("provider.action.apiKey")}
                         </Button>
                       </Show>
-                      {/* The row's secondary actions: Update on every downloaded runtime, and the code
-                      sign-in for the computer the browser hand-off cannot serve (no browser, a
-                      remote session, or a browser signed in to the wrong account).
 
-                      Behind a menu rather than beside Connect: a second button on every row would
-                      make the rows argue about which one to press, and the "Update available" badge
-                      already points at the offer. */}
-                      <Show when={actionsMenu()}>
-                        <DropdownMenu.Root placement="bottom-end" gutter={4} modal={false}>
+                      <Show when={actionsMenu() && !(props.onboarding && signingIn() && props.onCancelProviderSignIn)}>
+                        <DropdownMenu.Root placement="bottom-end" gutter={props.onboarding ? 10 : 4} modal={false}>
                           <DropdownMenu.Trigger
-                            class={`${buttonVariants({ variant: "ghost", size: "icon-sm" })} ui-icon-button`}
+                            class={menuClass()}
                             aria-label={t("provider.aria.moreActions", { name: option().name })}
                             disabled={props.disabled || props.refreshingProviders}
                           >
-                            <Ellipsis aria-hidden="true" />
+                            <Show when={split()} fallback={<Ellipsis aria-hidden="true" />}>
+                              <ChevronDown aria-hidden="true" />
+                            </Show>
                           </DropdownMenu.Trigger>
                           <DropdownMenu.Portal mount={props.menuMount ?? document.body}>
-                            <DropdownMenu.Content>
+                            <DropdownMenu.Content class={props.onboarding ? "provider-setup-menu" : undefined}>
+                              <Show when={menuAction()}>
+                                {(current) => (
+                                  <DropdownMenu.Item onSelectAfterClose={() => run(current())}>
+                                    <RotateCcw aria-hidden="true" />
+                                    {t(PROVIDER_ACTION_TEXT[current()])}
+                                  </DropdownMenu.Item>
+                                )}
+                              </Show>
+                              <Show when={menuAlternative()}>
+                                {(kind) => (
+                                  <DropdownMenu.Item onSelectAfterClose={signInAlternative}>
+                                    <Show when={kind() === "address"} fallback={<Smartphone aria-hidden="true" />}>
+                                      <Link aria-hidden="true" />
+                                    </Show>
+                                    {kind() === "address"
+                                      ? t("provider.action.pasteAddress")
+                                      : providerCodeSignInText(t, option().id)}
+                                  </DropdownMenu.Item>
+                                )}
+                              </Show>
+                              <Show when={props.onboarding && (apiKeyOffered() || signInOffered())}>
+                                <DropdownMenu.Item
+                                  onSelectAfterClose={() => void props.onSignInProvider?.(option().id)}
+                                >
+                                  <KeyRound aria-hidden="true" />
+                                  {t(apiKeyOffered() ? "provider.action.apiKey" : "provider.action.signIn")}
+                                </DropdownMenu.Item>
+                              </Show>
                               <Show when={updateOffered()}>
                                 <DropdownMenu.Item
                                   disabled={connecting()}
@@ -769,19 +781,11 @@ export function ProviderPicker(props: ProviderPickerProps) {
                                   </DropdownMenu.Item>
                                 </Show>
                               </Show>
-                              <Show when={alternative()}>
-                                {(kind) => (
-                                  <DropdownMenu.Item onSelect={signInAlternative}>
-                                    <Show when={kind() === "address"} fallback={<Smartphone aria-hidden="true" />}>
-                                      <Link aria-hidden="true" />
-                                    </Show>
-                                    {t(
-                                      kind() === "address"
-                                        ? "provider.action.pasteAddress"
-                                        : "provider.action.signInWithCode",
-                                    )}
-                                  </DropdownMenu.Item>
-                                )}
+                              <Show when={accountCodeOffered() && !hasKeyAccounts(option().id)}>
+                                <DropdownMenu.Item onSelect={addAccountWithCode}>
+                                  <Smartphone aria-hidden="true" />
+                                  {t("provider.account.addWithCode")}
+                                </DropdownMenu.Item>
                               </Show>
                               <Show when={diagnosticsOffered()}>
                                 <DropdownMenu.Item
@@ -817,8 +821,6 @@ export function ProviderPicker(props: ProviderPickerProps) {
                       />
                     </Show>
                   </div>
-                  {/* Outside the label: inside it, the message would be part of the radio's name, and
-                    a click on it would choose the provider. */}
                   <Show when={accountError()}>
                     {(message) => (
                       <small class="provider-picker-check-error provider-picker-used-by" role="alert">
@@ -866,7 +868,6 @@ export function ProviderPicker(props: ProviderPickerProps) {
         when={moreOffered()}
         fallback={<Show when={props.hint}>{(hint) => <p class="provider-picker-hint">{hint()}</p>}</Show>}
       >
-        {/* The button opens a dialog, so it is below the list and not a row in the radio group. */}
         <div class="provider-picker-footer">
           <Show when={props.hint}>{(hint) => <p class="provider-picker-hint">{hint()}</p>}</Show>
           <Button
@@ -880,9 +881,8 @@ export function ProviderPicker(props: ProviderPickerProps) {
               moreButton = element;
             }}
             disabled={props.disabled}
-            onClick={() => setMoreOpen(true)}
+            onClick={openMore}
           >
-            {/* Up to two logos, so the user can see that their provider is behind the button. */}
             <Show when={moreProviders().length > 0}>
               <span class="provider-picker-logo-stack" aria-hidden="true">
                 <For each={moreProviders().slice(0, 2)} keyed={false}>
@@ -896,15 +896,13 @@ export function ProviderPicker(props: ProviderPickerProps) {
             </Show>
             {t("onboarding.provider.more")}
           </Button>
-          <Show when={!moreOpen() ? props.moreCallout : undefined}>
-            {(callout) => (
-              <ProviderCallout title={callout().title} detail={callout().detail} class="provider-picker-callout-end" />
-            )}
+          <Show when={props.onboarding && moreDialog() === "unseen"}>
+            <ProviderHand side="more" disabled={props.disabled} onPress={openMore} />
           </Show>
         </div>
         <MoreProvidersDialog
-          open={moreOpen()}
-          onOpenChange={setMoreOpen}
+          open={moreDialog() === "open"}
+          onOpenChange={(open) => setMoreDialog(open ? "open" : "closed")}
           providers={moreProviders()}
           custom={Boolean(props.customInMore)}
           onChoose={(provider) => {
@@ -918,9 +916,6 @@ export function ProviderPicker(props: ProviderPickerProps) {
           onCloseAutoFocus={(event) => {
             const choice = moreChoice;
             moreChoice = null;
-            // The dialog has no trigger, so Kobalte focuses nothing when it closes. With no choice, or a
-            // custom provider that no form opens for (OpenCode is not ready), the focus goes back to
-            // the button. The custom form takes the focus itself.
             event.preventDefault();
             if (!choice || (choice === "custom" && !customReady())) moreButton?.focus();
             else if (choice !== "custom") inputFor(choice)?.focus();
@@ -931,29 +926,110 @@ export function ProviderPicker(props: ProviderPickerProps) {
   );
 }
 
-/**
- * A short note with an arrow, like the drag hint of a macOS installer. It repeats text that is
- * already on the screen, so assistive technology does not read it.
- */
-function ProviderCallout(props: { title: string; detail: string; class?: string }) {
+function providerActionClass(action: ProviderAction) {
+  return action === "connect" ? "provider-picker-install provider-picker-connect" : "provider-picker-install";
+}
+
+function SetupDetail(props: { option: ProviderPickerOption; row: ProviderRow }) {
+  const { t, sourceText } = useText();
+  const runtime = props.row.runtimeStatus;
+  const error = () => {
+    const status = runtime();
+    if (props.row.connectError()) return props.row.connectError();
+    if (status?.phase === "download-error") {
+      return status.message ? sourceText(status.message) : t("provider.status.setupFailed");
+    }
+    if (props.row.state() !== "error" || props.row.connecting() || !props.row.runtimeReady()) return;
+    if (props.option.checkError) return;
+    const message = props.row.statusMessage();
+    return message ? sourceText(message) : t("provider.status.unavailable");
+  };
+  const pending = () => {
+    const status = runtime();
+    if (status?.phase === "finishing") return t("onboarding.provider.installing");
+    if (status?.phase === "downloading" && status.message) return sourceText(status.message);
+    if (props.row.signingIn()) return t("onboarding.provider.waiting");
+    if (props.row.connecting()) return t("provider.status.connecting");
+    if (props.option.state === "checking" && props.row.runtimeReady()) return t("provider.status.checking");
+    return undefined;
+  };
+  const detail = () => {
+    const status = error() ?? pending();
+    if (status) return status;
+    if (!props.row.runtimeReady()) return props.option.description;
+    if (props.option.state === "outdated") return t("provider.status.updateRequired");
+    if (props.row.updatable()) return t("provider.status.updateAvailable");
+    const message = props.row.statusMessage();
+    const canConnect = props.row.connectKind() || props.row.keyConnect() || props.row.connectOptional();
+    if (message && (!canConnect || message !== agentProviderDescriptor(props.option.id).signInMessage)) {
+      return sourceText(message);
+    }
+    return props.option.email ?? props.option.description ?? props.row.version();
+  };
   return (
-    <span class={["provider-picker-callout", props.class]} aria-hidden="true">
-      <span class="provider-picker-callout-title">{props.title}</span>
-      <span class="provider-picker-callout-detail">{props.detail}</span>
-      <svg class="provider-picker-callout-arrow" viewBox="0 0 92 40" fill="none" aria-hidden="true">
-        <circle cx="4" cy="6" r="3" fill="currentColor" />
-        <path d="M4 6C20 34 56 38 81 31" stroke="currentColor" stroke-width="1.6" />
-        <path d="M89 28.5L81.6 34.7L79.2 27Z" fill="currentColor" />
-      </svg>
-    </span>
+    <Show when={detail()}>
+      <small
+        class="provider-picker-email provider-setup-detail"
+        aria-live="polite"
+        title={detail() ?? undefined}
+        data-pending={!error() && Boolean(pending())}
+      >
+        <Show when={error()}>
+          <CircleAlert aria-hidden="true" />
+        </Show>
+        {detail()}
+      </small>
+    </Show>
   );
 }
 
-/**
- * Connect is the step a row is waiting for, so it takes the accent colour. An outlined Connect read
- * as a disabled button beside a "Ready" badge (issue #643). Reconnect and Restart repeat a step
- * already done, so they stay outlined.
- */
-function providerActionClass(action: ProviderAction) {
-  return action === "connect" ? "provider-picker-install provider-picker-connect" : "provider-picker-install";
+export function SetupProgress(props: { option: ProviderPickerOption }) {
+  const { t, format } = useText();
+  const progress = () => {
+    const status = props.option.runtimeStatus;
+    if (!status || status.progress === null || !Number.isFinite(status.progress)) return undefined;
+    if (status.message && status.progress === 0) return undefined;
+    return Math.round(Math.max(0, Math.min(100, status.progress)));
+  };
+  const label = () =>
+    props.option.runtimeStatus?.phase === "finishing"
+      ? t("onboarding.provider.installing")
+      : t("provider.picker.download", { name: props.option.name });
+  return (
+    <div class="provider-setup-progress" data-installing={props.option.runtimeStatus?.phase === "finishing"}>
+      <Progress value={progress() ?? 0} indeterminate={progress() === undefined} aria-label={label()} />
+      <span class="provider-setup-percent" aria-hidden="true">
+        <Show when={progress() !== undefined}>
+          <SwapLabel text={format.percent((progress() ?? 0) / 100)} />
+        </Show>
+      </span>
+    </div>
+  );
+}
+
+function ProviderHand(props: { side: "free" | "more"; disabled: boolean | undefined; onPress: () => void }) {
+  const { t } = useText();
+  const more = () => props.side === "more";
+  const popup = (): "dialog" | undefined => (more() ? "dialog" : undefined);
+  return (
+    <span class={`provider-hand provider-hand-${props.side}`}>
+      <Button
+        type="button"
+        variant="ghost"
+        class="provider-hand-button"
+        aria-haspopup={popup()}
+        disabled={props.disabled}
+        onClick={props.onPress}
+      >
+        <span class="provider-hand-label">
+          <span class="provider-hand-title">
+            {t(more() ? "onboarding.provider.moreTitle" : "onboarding.provider.tryFree")}
+          </span>
+          <span class="provider-hand-detail">
+            {t(more() ? "onboarding.provider.moreDetail" : "onboarding.provider.noSignIn")}
+          </span>
+        </span>
+      </Button>
+    </span>
+  );
 }

@@ -1,6 +1,7 @@
 import type { UpdateStatus } from "@openbot/contracts/ipc";
 import { isUpdateActivePhase, isUpdateBusyPhase } from "@openbot/contracts/ipc";
 import type { AppTextKey } from "@openbot/i18n";
+import { sourceText } from "@openbot/i18n/source-english";
 import { currentText, type TextValue } from "../../text";
 
 export interface UpdateStatusPresentation {
@@ -9,8 +10,23 @@ export interface UpdateStatusPresentation {
   busy: boolean;
   detail: string;
   supported: boolean;
-  /** The host installs updates for every tenant: status stays visible, actions stay disabled. */
   managed: boolean;
+}
+
+export function needsManualDownload(status: UpdateStatus): boolean {
+  return (
+    !status.managedByHost &&
+    status.phase === "error" &&
+    status.errorCode === "install_failed" &&
+    status.message === sourceText("error.update.macSignatureRejected")
+  );
+}
+
+export function waitsForIdleInstall(status: UpdateStatus): boolean {
+  const restart = status.idleRestart;
+  return (
+    status.phase === "ready" && !status.managedByHost && restart?.target === "update" && restart.error === undefined
+  );
 }
 
 export function presentUpdateStatus(
@@ -39,10 +55,8 @@ export function presentUpdateStatus(
       actionLabel = "update.action.restarting";
       break;
     case "error":
-      // A failed download is retried in place rather than sending the user back through a check. A
-      // failed install is not retryable: shutdown preparation has already run, so the message asks
-      // for a relaunch and the action falls back to checking.
-      if (status.errorCode === "download_failed") actionLabel = "update.action.retryDownload";
+      if (needsManualDownload(status)) actionLabel = "update.required.download";
+      else if (status.errorCode === "download_failed") actionLabel = "update.action.retryDownload";
       break;
   }
 

@@ -1,126 +1,111 @@
-import type { SpeechAudio, SpeechLanguage } from "@openbot/contracts/ipc";
+import type { SpeechAudio, SpeechInput, SpeechLanguage, SpeechSpeed, SpeechVoice } from "@openbot/contracts/ipc";
 import { createStore } from "solid-js";
 import { speechPort } from "./speech-port";
-import { speechParts } from "./speech-text";
+import { partBudget, SelectionSpeechParts, SpeechParts } from "./speech-text";
 
-/**
- * How many level samples a speaking waveform keeps, and how often a new one arrives. There are as many
- * as the voice player has bars, so that all of its bars move while a reply is read.
- */
 export const SPEECH_LEVEL_COUNT = 40;
 const SPEECH_LEVEL_INTERVAL_MS = 80;
-/** The loudness of synthesized speech that fills the waveform. The model output is normalized. */
 const SPEECH_FULL_RMS = 0.12;
 
-/**
- * Whose words a reading reads: the agent on its server, and its message when the reading started
- * from one. Agent ids repeat across servers.
- */
 export interface SpeechSource {
   serverId: string;
   agentId: string;
   messageId: string | null;
+  speakerId?: string;
 }
 
-/** What is read aloud now, for the speaking bar, the voice pane and the message that plays. */
 export interface SpeechReading {
-  /** Null for a text of no agent, such as the voice sample in Settings. */
   serverId: string | null;
   agentId: string | null;
   messageId: string | null;
-  /** The part that plays now, or the first part while it is synthesized. */
   part: string;
-  /** The loudness of the voice, oldest first, from 0 to 1. */
   levels: number[];
   paused: boolean;
-  /** For a recording: its length, in seconds. Null for a reading, which is synthesized as it plays. */
   duration: number | null;
-  /** How far the recording or the reading played, in seconds. */
   elapsed: number;
 }
 
-/** A recording of a spoken message, decoded for playback, and its shape for the waveform. */
 export interface VoiceRecordingSummary {
   duration: number;
-  /** The loudness of each slice of the recording, from 0 to 1. */
   peaks: number[];
 }
 
-/** How many bars the waveform of a recording has. */
 const RECORDING_PEAK_COUNT = 40;
-/**
- * How many replies keep their audio after a full reading, and how long they can be together, in
- * seconds. One minute of speech is about 10 MB.
- */
 const SPOKEN_AUDIO_LIMIT = 12;
-const SPOKEN_AUDIO_SECONDS = 10 * 60;
-/**
- * How many recordings stay decoded for playback. A decoded recording can be 20 MB; its waveform
- * stays after it is dropped, and a new play decodes it again.
- */
+const SPOKEN_AUDIO_SECONDS = 3 * 60;
 const DECODED_RECORDING_LIMIT = 4;
+const SYNTHESIS_AHEAD_SECONDS = 30;
+const SELECTION_BUFFER_SECONDS = 12;
 
-/** One text that is read aloud. Stopping it ends the part that plays and skips the rest. */
+export type SpeechAgent = Pick<SpeechSource, "serverId" | "agentId">;
+
+interface SelectionPlayback {
+  selectionId: number;
+  speed: SpeechSpeed;
+  onPartComplete: (characters: number) => void;
+}
+
 interface Reading {
   stopped: boolean;
-  /** A plain copy of the paused state, because a store read can lag behind its write. */
+  selection: SelectionPlayback | undefined;
+  agent: SpeechAgent | null;
+  held: boolean;
   paused: boolean;
-  source: AudioBufferSourceNode | undefined;
+  reply: boolean;
+  element: HTMLAudioElement | undefined;
+  finish: (() => void) | undefined;
   stopMeter: (() => void) | undefined;
-  /** Where the buffer that plays now started, in the recording and on the audio clock. */
-  offset: number;
-  startedAt: number;
-  /** Set by a seek: the position the recording plays from next. */
   seekTo: number | undefined;
-  /** For a reading: the length of the parts that played before the part that plays now. */
   before: number;
-  /** For a reading: the audio of the parts that played, kept to play the message again. */
   played: AudioBuffer[];
+  lastPartAsked: boolean;
+  askNext: (() => void) | undefined;
+  failure: Error | undefined;
+}
+
+interface SpokenPart {
+  audio: SpeechAudio;
+  synthesisMs: number | undefined;
+}
+
+export interface UpcomingReading extends SpeechInput {
+  first?: Promise<SpeechAudio>;
 }
 
 let audioContext: AudioContext | undefined;
 let analyser: AnalyserNode | undefined;
 let reading: Reading | undefined;
+let upcoming: UpcomingReading | undefined;
+let heldAgent: SpeechAgent | undefined;
+let replyRate = 1;
 const [state, setState] = createStore<{
   reading: SpeechReading | null;
   recordings: Record<string, VoiceRecordingSummary>;
-  /** Recordings that the user deleted, for example in Storage: their file is gone. */
   goneRecordings: Record<string, true>;
-  /** The duration and waveform of each message that was read aloud to its end. */
   spokenReplies: Record<string, VoiceRecordingSummary>;
 }>({ reading: null, recordings: {}, goneRecordings: {}, spokenReplies: {} });
 const decoded = new Map<string, Promise<AudioBuffer>>();
-/** The audio of the messages in `spokenReplies`, oldest first. It is not saved, so a reload loses it. */
 const spokenAudio = new Map<string, AudioBuffer>();
 
-/** The reading that plays now, or null. */
 export function speechReading(): SpeechReading | null {
   return state.reading;
 }
 
-/** The duration and waveform of a recording, once `loadRecording` decoded it. */
 export function recordingSummary(url: string): VoiceRecordingSummary | undefined {
   return state.recordings[url];
 }
 
-/** True when a load of the recording found no file, because the user deleted it. */
 export function recordingGone(url: string): boolean {
   return state.goneRecordings[url] === true;
 }
 
-/** The duration and waveform of a message, once a reading of it played to its end. */
 export function spokenReply(messageId: string): VoiceRecordingSummary | undefined {
   return state.spokenReplies[messageId];
 }
 
-/**
- * Decodes a recording once, for its waveform and for playback. A failure is forgotten, so the next
- * call tries again.
- */
 export function loadRecording(url: string): Promise<AudioBuffer> {
   const known = decoded.get(url);
   if (known) {
-    // The newest use goes last, so the oldest is dropped first.
     decoded.delete(url);
     decoded.set(url, known);
     return known;
@@ -167,38 +152,102 @@ function recordingPeaks(buffer: AudioBuffer): number[] {
   return peaks.map((peak) => peak / loudest);
 }
 
-/** Pauses the reading that plays now. It holds its place until `resumeSpeech`. */
+export function setReplyPlaybackRate(rate: number): void {
+  replyRate = rate;
+  if (reading?.reply && !reading.selection && reading.element) setRate(reading.element, rate);
+}
+
+export function setSelectionPlaybackRate(id: number, speed: SpeechSpeed): void {
+  if (reading?.selection?.selectionId !== id) return;
+  reading.selection.speed = speed;
+  if (reading.element) setRate(reading.element, speed);
+  reading.askNext?.();
+}
+
+function setRate(element: HTMLAudioElement, rate: number): void {
+  element.defaultPlaybackRate = rate;
+  element.playbackRate = rate;
+}
+
 export function pauseSpeech(): void {
   if (!reading || reading.paused) return;
   reading.paused = true;
-  void audioContext?.suspend();
+  reading.element?.pause();
   setState((draft) => {
     if (draft.reading) draft.reading.paused = true;
   });
 }
 
 export function resumeSpeech(): void {
-  if (!reading?.paused) return;
-  reading.paused = false;
-  void audioContext?.resume();
+  const own = reading;
+  if (!own?.paused) return;
+  own.paused = false;
+  if (own.element) startElement(own, own.element);
+  own.askNext?.();
   setState((draft) => {
     if (draft.reading) draft.reading.paused = false;
   });
 }
 
-/** Moves the recording that plays now to a position, in seconds. A paused recording stays paused. */
+function sameAgent(first: SpeechAgent | null | undefined, second: SpeechAgent | undefined): boolean {
+  return !!first && !!second && first.serverId === second.serverId && first.agentId === second.agentId;
+}
+
+export function holdSpeech(agent: SpeechAgent): void {
+  heldAgent = agent;
+  if (!reading || reading.paused || !sameAgent(reading.agent, agent)) return;
+  reading.held = true;
+  pauseSpeech();
+}
+
+export function releaseSpeech(agent: SpeechAgent, resume: boolean): void {
+  if (!sameAgent(heldAgent, agent)) return;
+  heldAgent = undefined;
+  const own = reading;
+  if (!own?.held) return;
+  own.held = false;
+  if (resume) resumeSpeech();
+}
+
 export function seekSpeech(seconds: number): void {
   const own = reading;
   const duration = state.reading?.duration;
   if (!own || duration == null) return;
-  own.seekTo = Math.min(Math.max(0, seconds), duration);
+  const to = Math.min(Math.max(0, seconds), duration);
   setState((draft) => {
-    if (draft.reading) draft.reading.elapsed = own.seekTo ?? 0;
+    if (draft.reading) draft.reading.elapsed = to;
   });
-  own.source?.stop();
+  if (own.element) own.element.currentTime = to;
+  else own.seekTo = to;
 }
 
-/** Ends the reading that plays now, if there is one. */
+export function setUpcomingReading(next: UpcomingReading | undefined): void {
+  upcoming = next;
+  if (reading?.lastPartAsked) prepareUpcoming();
+}
+
+function prepareUpcoming(): void {
+  if (upcoming) prepareFirstPart(upcoming);
+}
+
+export function prepareFirstPart(next: UpcomingReading, localOnly = false): void {
+  if (next.first) return;
+  const first = new SpeechParts(next.text, next.language ?? undefined).next();
+  if (first === undefined) return;
+  next.first = speechPort().voice.speak({
+    text: first,
+    language: next.language,
+    ...(next.voice ? { voice: next.voice } : {}),
+    ...(next.startOfVoiceReply ? { startOfVoiceReply: true } : {}),
+    localOnly,
+  });
+  next.first.catch(() => undefined);
+}
+
+export function stopSelectionSpeech(): void {
+  if (reading?.selection) stopSpeech();
+}
+
 export function stopSpeech(): void {
   if (!reading) return;
   end(reading);
@@ -206,43 +255,45 @@ export function stopSpeech(): void {
 
 function end(own: Reading): void {
   own.stopped = true;
-  own.source?.stop();
+  own.finish?.();
   own.stopMeter?.();
   if (reading !== own) return;
-  if (own.paused) void audioContext?.resume();
   reading = undefined;
   setState((draft) => {
     draft.reading = null;
   });
 }
 
-/** How a reading ended, for analytics. */
 export interface ReadAloudResult {
-  /** All parts played; false when a new reading or `stopSpeech` ended it. */
   completed: boolean;
-  /** From the call to the first part that plays, or null when none played. */
   firstAudioMs: number | null;
-  /** The length of the parts that played or started to play. */
   seconds: number;
 }
 
-/**
- * Reads a text aloud in parts, and synthesizes each part while the part before it plays. A new
- * reading, or `stopSpeech`, ends this one; the answer then comes at once. A failed part ends the
- * reading with its error.
- */
 export async function readAloud(
   text: string,
-  language: SpeechLanguage,
-  source: SpeechSource | null = null,
+  language: SpeechLanguage | null,
+  origin: SpeechSource | SelectionPlayback | null = null,
+  prepared?: UpcomingReading,
+  speaker?: SpeechVoice,
 ): Promise<ReadAloudResult> {
   const calledAt = performance.now();
   const result: ReadAloudResult = { completed: false, firstAudioMs: null, seconds: 0 };
   stopSpeech();
-  const parts = speechParts(text, language);
-  const first = parts[0];
+  const selection = origin && "selectionId" in origin ? origin : undefined;
+  const parts = selection
+    ? new SelectionSpeechParts(text, language ?? undefined)
+    : new SpeechParts(text, language ?? undefined, replyRate);
+  const first = parts.next();
   if (first === undefined) return result;
-  const own = newReading();
+  const source = origin && "serverId" in origin ? origin : null;
+  const selectionId = selection?.selectionId;
+  const own = newReading(true, source);
+  own.selection = selection;
+  if (sameAgent(own.agent, heldAgent)) {
+    own.paused = true;
+    own.held = true;
+  }
   setState((draft) => {
     draft.reading = {
       serverId: source?.serverId ?? null,
@@ -250,31 +301,85 @@ export async function readAloud(
       messageId: source?.messageId ?? null,
       part: first,
       levels: new Array(SPEECH_LEVEL_COUNT).fill(0),
-      paused: false,
+      paused: own.paused,
       duration: null,
       elapsed: 0,
     };
   });
-  const voice = speechPort().voice;
-  let next: Promise<SpeechAudio> | undefined = voice.speak({ text: first, language });
+  const port = speechPort();
+  const preparedFirst =
+    selectionId === undefined && prepared?.text === text && prepared.language === language && prepared.voice === speaker
+      ? prepared.first
+      : undefined;
+  const ask = (part: string, startOfVoiceReply = false): Promise<SpokenPart | null> => {
+    const askedAt = performance.now();
+    const request =
+      selectionId === undefined
+        ? port.voice.speak({ text: part, language, ...(speaker ? { voice: speaker } : {}), startOfVoiceReply })
+        : port.selectionSpeech.speak({ id: selectionId, text: part.replace(/\s+/gu, " ") });
+    return request.then((audio) => audio && { audio, synthesisMs: performance.now() - askedAt });
+  };
+  const queue: Promise<(SpokenPart & { text: string; seconds: number }) | null>[] = [];
+  let ahead = 0;
+  let asking = false;
+  let lastPart = first;
+  let lastSynthesisMs: number | undefined;
+  const enqueue = (part: string, spoken: Promise<SpokenPart | null>) => {
+    asking = true;
+    const ready = spoken.then((answer) => {
+      if (!answer || own.stopped) return null;
+      const seconds = answer.audio.pcm.byteLength / 2 / answer.audio.sampleRate;
+      ahead += seconds;
+      asking = false;
+      lastSynthesisMs = answer.synthesisMs;
+      own.askNext?.();
+      return { ...answer, text: part, seconds };
+    });
+    ready.catch(() => undefined);
+    queue.push(ready);
+  };
+  const askNext = (playing = 0) => {
+    const target = selection ? SELECTION_BUFFER_SECONDS * selection.speed : SYNTHESIS_AHEAD_SECONDS;
+    if (own.stopped || own.paused || own.lastPartAsked || asking || ahead >= target) return;
+    const budget =
+      lastSynthesisMs === undefined
+        ? undefined
+        : partBudget(lastPart, ahead + playing, lastSynthesisMs, selection?.speed ?? replyRate);
+    const following = parts.next(budget, selection?.speed);
+    if (following === undefined) {
+      own.lastPartAsked = true;
+      prepareUpcoming();
+      return;
+    }
+    lastPart = following;
+    enqueue(following, ask(following));
+  };
+  own.askNext = () => {
+    const element = own.element;
+    askNext(element ? element.duration - element.currentTime || 0 : 0);
+  };
+  const askFirst = () => ask(first, prepared?.startOfVoiceReply);
+  enqueue(
+    first,
+    preparedFirst ? preparedFirst.then((audio) => ({ audio, synthesisMs: undefined })).catch(askFirst) : askFirst(),
+  );
   try {
-    for (let index = 1; next; index += 1) {
-      const audio = await next;
-      if (own.stopped) return result;
-      const part = parts[index - 1];
-      if (part !== undefined)
-        setState((draft) => {
-          if (!draft.reading) return;
-          draft.reading.part = part;
-        });
-      const following = parts[index];
-      next = following === undefined ? undefined : voice.speak({ text: following, language });
-      // A reading that stops before this part plays never reads its answer.
-      next?.catch(() => undefined);
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const part = await next;
+      if (!part || own.stopped) return result;
+      const { audio, text: current, seconds } = part;
+      ahead -= seconds;
+      askNext(seconds);
+      setState((draft) => {
+        if (!draft.reading) return;
+        draft.reading.part = current;
+      });
       result.firstAudioMs ??= Math.round(performance.now() - calledAt);
-      result.seconds += audio.pcm.byteLength / 2 / audio.sampleRate;
+      result.seconds += seconds;
       await play(own, audio);
+      if (own.failure) throw own.failure;
       if (own.stopped) return result;
+      selection?.onPartComplete(current.length);
     }
     const messageId = source?.messageId;
     if (messageId) keepSpokenAudio(messageId, own.played);
@@ -285,13 +390,9 @@ export async function readAloud(
   }
 }
 
-/**
- * Plays the user's own recording of a spoken message from a position, in seconds, with the same
- * waveform as a reading. It has no agent, so the speaking bar and the voice pane do not show it.
- */
 export async function playRecording(messageId: string, url: string, from = 0): Promise<void> {
   stopSpeech();
-  const own = newReading();
+  const own = newReading(false);
   setState((draft) => {
     draft.reading = {
       serverId: null,
@@ -316,15 +417,11 @@ export async function playRecording(messageId: string, url: string, from = 0): P
   }
 }
 
-/**
- * Plays the kept audio of a message that was read aloud to its end, from a position, in seconds.
- * Returns false when no audio is kept, so the caller reads the message again.
- */
 export function playSpokenReply(messageId: string, from = 0): boolean {
   const buffer = spokenAudio.get(messageId);
   if (!buffer) return false;
   stopSpeech();
-  const own = newReading();
+  const own = newReading(true);
   setState((draft) => {
     draft.reading = {
       serverId: null,
@@ -341,7 +438,6 @@ export function playSpokenReply(messageId: string, from = 0): boolean {
   return true;
 }
 
-/** Plays a buffer from a position. A seek stops the buffer and starts it again at the new position. */
 async function playSeekable(own: Reading, buffer: AudioBuffer, from: number): Promise<void> {
   let offset = Math.min(own.seekTo ?? from, buffer.duration);
   for (;;) {
@@ -352,7 +448,6 @@ async function playSeekable(own: Reading, buffer: AudioBuffer, from: number): Pr
   }
 }
 
-/** Joins the parts of a full reading, so that the message can play again without synthesis. */
 function keepSpokenAudio(messageId: string, parts: AudioBuffer[]): void {
   const first = parts[0];
   if (!audioContext || !first || parts.some((part) => part.sampleRate !== first.sampleRate)) return;
@@ -367,7 +462,6 @@ function keepSpokenAudio(messageId: string, parts: AudioBuffer[]): void {
     channel.set(part.getChannelData(0), at);
     at += part.length;
   }
-  // A reply longer than the whole limit is not kept: it is read again when it plays.
   if (joined.duration > SPOKEN_AUDIO_SECONDS) return;
   spokenAudio.delete(messageId);
   spokenAudio.set(messageId, joined);
@@ -387,17 +481,23 @@ function keepSpokenAudio(messageId: string, parts: AudioBuffer[]): void {
   });
 }
 
-function newReading(): Reading {
+function newReading(reply: boolean, agent: SpeechAgent | null = null): Reading {
   const own: Reading = {
     stopped: false,
+    selection: undefined,
+    agent: agent && { serverId: agent.serverId, agentId: agent.agentId },
+    held: false,
     paused: false,
-    source: undefined,
+    reply,
+    element: undefined,
+    finish: undefined,
     stopMeter: undefined,
-    offset: 0,
-    startedAt: 0,
     seekTo: undefined,
     before: 0,
     played: [],
+    lastPartAsked: false,
+    askNext: undefined,
+    failure: undefined,
   };
   reading = own;
   return own;
@@ -413,14 +513,13 @@ async function play(own: Reading, audio: SpeechAudio): Promise<void> {
   await playBuffer(own, buffer);
   if (own.stopped) return;
   own.before += buffer.duration;
-  own.played.push(buffer);
+  if (!own.selection) own.played.push(buffer);
 }
 
 async function playBuffer(own: Reading, buffer: AudioBuffer, offset = 0): Promise<void> {
   audioContext ??= new AudioContext();
   const context = audioContext;
-  if (context.state === "suspended" && !own.paused) await context.resume();
-  // A seek while the clock resumed plays from the new position instead.
+  if (context.state === "suspended") await context.resume();
   if (own.stopped || own.seekTo !== undefined) return;
   if (!analyser) {
     analyser = context.createAnalyser();
@@ -428,48 +527,116 @@ async function playBuffer(own: Reading, buffer: AudioBuffer, offset = 0): Promis
     analyser.connect(context.destination);
   }
   const output = analyser;
-  const source = context.createBufferSource();
-  source.buffer = buffer;
-  source.connect(output);
+  const url = URL.createObjectURL(new Blob([wavFile(buffer)], { type: "audio/wav" }));
+  const element = new Audio();
+  element.preservesPitch = true;
+  setRate(element, own.selection?.speed ?? (own.reply ? replyRate : 1));
+  element.src = url;
+  element.currentTime = offset;
+  const node = context.createMediaElementSource(element);
+  node.connect(output);
   own.stopMeter ??= startMeter(own, output);
   await new Promise<void>((resolve) => {
-    source.addEventListener(
-      "ended",
-      () => {
-        source.disconnect();
-        if (own.source === source) own.source = undefined;
-        resolve();
-      },
-      { once: true },
-    );
-    own.source = source;
-    own.offset = offset;
-    own.startedAt = context.currentTime;
-    source.start(0, offset);
+    const finish = () => {
+      element.removeEventListener("ended", finish);
+      element.removeEventListener("error", failed);
+      element.pause();
+      node.disconnect();
+      element.removeAttribute("src");
+      element.load();
+      URL.revokeObjectURL(url);
+      if (own.element === element) {
+        own.element = undefined;
+        own.finish = undefined;
+      }
+      resolve();
+    };
+    const failed = () => {
+      const cause = element.error;
+      finish();
+      fail(own, cause);
+    };
+    element.addEventListener("ended", finish);
+    element.addEventListener("error", failed);
+    own.element = element;
+    own.finish = finish;
+    if (!own.paused) startElement(own, element);
   });
 }
 
-/** Samples the loudness of the voice for the waveform while a reading plays. */
+function startElement(own: Reading, element: HTMLAudioElement): void {
+  element.play().catch((error: unknown) => {
+    if (own.stopped || (error instanceof DOMException && error.name === "AbortError")) return;
+    fail(own, error);
+  });
+}
+
+function fail(own: Reading, cause: unknown): void {
+  own.failure ??= new Error("", { cause });
+  end(own);
+}
+
+function wavFile(buffer: AudioBuffer): ArrayBuffer {
+  const channels = buffer.numberOfChannels;
+  const bytes = buffer.length * channels * 2;
+  const file = new DataView(new ArrayBuffer(44 + bytes));
+  const ascii = (at: number, text: string) => {
+    for (let index = 0; index < text.length; index += 1) file.setUint8(at + index, text.charCodeAt(index));
+  };
+  ascii(0, "RIFF");
+  file.setUint32(4, 36 + bytes, true);
+  ascii(8, "WAVE");
+  ascii(12, "fmt ");
+  file.setUint32(16, 16, true);
+  file.setUint16(20, 1, true);
+  file.setUint16(22, channels, true);
+  file.setUint32(24, buffer.sampleRate, true);
+  file.setUint32(28, buffer.sampleRate * channels * 2, true);
+  file.setUint16(32, channels * 2, true);
+  file.setUint16(34, 16, true);
+  ascii(36, "data");
+  file.setUint32(40, bytes, true);
+  const pcm = new Int16Array(file.buffer, 44, buffer.length * channels);
+  for (let channel = 0; channel < channels; channel += 1) {
+    const samples = buffer.getChannelData(channel);
+    for (let index = 0; index < buffer.length; index += 1) {
+      const sample = Math.max(-1, Math.min(1, samples[index] ?? 0));
+      pcm[index * channels + channel] = sample < 0 ? sample * 32_768 : sample * 32_767;
+    }
+  }
+  return file.buffer;
+}
+
 function startMeter(own: Reading, output: AnalyserNode): () => void {
   const samples = new Float32Array(output.fftSize);
   let shown = 0;
+  let selectionId = own.selection?.selectionId;
   const timer = setInterval(() => {
-    // A paused reading keeps its waveform and its position.
     if (own.paused || own.seekTo !== undefined) return;
-    // Between two parts, nothing plays and the position holds.
-    const playing = own.source !== undefined;
-    const elapsed = own.before + own.offset + (output.context.currentTime - own.startedAt);
+    const element = own.element;
+    const elapsed = element ? own.before + element.currentTime : undefined;
     output.getFloatTimeDomainData(samples);
     let sum = 0;
     for (const sample of samples) sum += sample * sample;
     const level = Math.min(1, Math.sqrt(sum / samples.length) / SPEECH_FULL_RMS);
-    // Rise quickly with a word and fall back gently, as the recording waveform does.
     shown += (level - shown) * (level > shown ? 0.7 : 0.45);
     const value = shown;
+    if (selectionId !== undefined) {
+      const id = selectionId;
+      selectionId = undefined;
+      void speechPort()
+        .selectionSpeech.publishLevel({ id, level: value })
+        .then(
+          (active) => {
+            if (active) selectionId = id;
+          },
+          () => undefined,
+        );
+    }
     setState((draft) => {
       if (!draft.reading) return;
       draft.reading.levels = [...draft.reading.levels.slice(1), value];
-      if (playing) draft.reading.elapsed = Math.min(elapsed, draft.reading.duration ?? elapsed);
+      if (elapsed !== undefined) draft.reading.elapsed = Math.min(elapsed, draft.reading.duration ?? elapsed);
     });
   }, SPEECH_LEVEL_INTERVAL_MS);
   return () => clearInterval(timer);

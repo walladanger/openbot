@@ -8,25 +8,22 @@ const logger = createOpenBotLogger("set-auth-smtp-secret");
 const scriptsRoot = dirname(fileURLToPath(import.meta.url));
 const projectRoot = join(scriptsRoot, "..");
 const envKeysFile = join(projectRoot, ".env.keys");
-// Production only. Local development runs with email delivery off, so nothing there needs the
-// mailbox credential, and writing it to a development file put a live production secret in a file
-// every contributor checkout carries.
 const environmentFiles = [join(projectRoot, "apps", "auth-api", ".env.production")];
 
 async function main(): Promise<void> {
-  let appPassword = (await readStandardInput()).trim();
+  let smtpPassword = (await readStandardInput()).trim();
   try {
-    if (!/^[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){5}$/u.test(appPassword)) {
-      throw new Error("Expected a Private Email app password with six groups of four characters.");
+    if (!/^B[A-Za-z0-9+/]{43}$/u.test(smtpPassword)) {
+      throw new Error("Expected an Amazon SES SMTP password: 44 base64 characters that start with B.");
     }
 
     for (const path of environmentFiles) {
-      await set("EMAIL_SMTP_PASSWORD", appPassword, { path, envKeysFile });
+      await set("EMAIL_SMTP_PASSWORD", smtpPassword, { path, envKeysFile });
       await set("AUTH_EXPOSE_DEVELOPMENT_CODE", "false", { path, envKeysFile });
     }
     logger.info("Encrypted EMAIL_SMTP_PASSWORD for production.");
   } finally {
-    appPassword = "";
+    smtpPassword = "";
   }
 }
 

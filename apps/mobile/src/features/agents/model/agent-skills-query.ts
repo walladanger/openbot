@@ -1,8 +1,8 @@
 import type { InstalledSkill } from "@openbot/contracts/ipc";
-import type { MobileWorkspaceActions } from "@/features/workspace/context/mobile-workspace-context";
-import { type QueryScope, queryKeys } from "@/features/workspace/model/query-keys";
+import { type QueryScope, queryKeys } from "../../workspace/model/query-keys";
 
-/** The skills the user assigned, as the desktop agent settings list them: built-in skills are hidden. */
+type LoadAgentSkills = (agentId: string, serverId: string, manage?: boolean) => Promise<InstalledSkill[] | null>;
+
 function userAssignedSkills(skills: InstalledSkill[]): InstalledSkill[] {
   return skills
     .filter(
@@ -12,16 +12,12 @@ function userAssignedSkills(skills: InstalledSkill[]): InstalledSkill[] {
     .sort((left, right) => left.name.localeCompare(right.name));
 }
 
-/**
- * The read of one agent's skills. Agent info, the Marketplace and the chat composer use this one
- * query, so they write the same list under the same key. Null when the host has no skill route.
- */
 export function agentSkillsQuery(
   scope: QueryScope,
   serverId: string,
   agentId: string,
   manage: boolean,
-  loadAgentSkills: MobileWorkspaceActions["loadAgentSkills"],
+  loadAgentSkills: LoadAgentSkills,
 ) {
   return {
     queryKey: queryKeys.agentSkills(scope, serverId, agentId, manage),
@@ -30,4 +26,13 @@ export function agentSkillsQuery(
       return installed && userAssignedSkills(installed);
     },
   };
+}
+
+export function chatSkillsQuery(
+  scope: QueryScope,
+  serverId: string,
+  agentId: string,
+  loadAgentSkills: LoadAgentSkills,
+) {
+  return agentSkillsQuery(scope, serverId, agentId, false, loadAgentSkills);
 }

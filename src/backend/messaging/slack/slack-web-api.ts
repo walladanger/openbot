@@ -4,12 +4,10 @@ import { Effect, Schema } from "effect";
 import { causeHelpers } from "../../effect-boundary";
 import { MessagingAdapterError, MessagingConnectionError } from "../messaging-types";
 
-// These operations deliberately have no tracing span: provider payloads and URLs can contain secrets.
 const { io: slackIo } = causeHelpers(MessagingAdapterError);
 
 const SLACK_API_ORIGIN = "https://slack.com";
 
-/** Slack's error codes that mean the token no longer works. */
 const AUTH_ERRORS = new Set(["invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive"]);
 const RATE_LIMIT_RETRIES = 3;
 const RATE_LIMIT_NOTICE_MS = 5_000;
@@ -29,35 +27,21 @@ export class SlackApiError extends Error {
 
 export interface SlackWebApiOptions {
   token: string;
-  /** Only tests change this. The token is never sent to another origin. */
   origin?: string | undefined;
   rateLimited?(retryAt: string): void;
-  /** Waits between rate-limit retries. Only tests replace it. */
-  delay?(milliseconds: number): Promise<void>;
 }
 
-/**
- * The Slack Web API over `fetch`, with one token. A form-encoded body works for every method, so
- * each call uses it and sends a nested value as JSON text. Nothing here logs a request or a response:
- * both carry message text, and a failure names only the method and Slack's error code.
- */
 export class SlackWebApi {
   readonly #token: string;
   readonly #origin: string;
   readonly #rateLimited: (retryAt: string) => void;
-  readonly #delay: ((milliseconds: number) => Promise<void>) | undefined;
 
   constructor(options: SlackWebApiOptions) {
     this.#token = options.token;
     this.#origin = options.origin ?? SLACK_API_ORIGIN;
     this.#rateLimited = options.rateLimited ?? (() => undefined);
-    this.#delay = options.delay;
   }
 
-  /**
-   * `rateLimitRetries: 0` fails a rate-limited call at once and leaves the connection state alone,
-   * for a read that the agent asked for and can try again later.
-   */
   readonly call = Effect.fnUntraced(function* (
     this: SlackWebApi,
     method: string,
@@ -71,27 +55,6 @@ export class SlackWebApi {
     }
     const { payload } = yield* this.#send(method, body, options.rateLimitRetries ?? RATE_LIMIT_RETRIES);
     return payload;
-  });
-
-  readonly upload = Effect.fnUntraced(function* (
-    this: SlackWebApi,
-    method: string,
-    params: Record<string, string>,
-    file: { field: string; name: string; type: string; bytes: Uint8Array },
-  ) {
-    const body = new FormData();
-    for (const [key, value] of Object.entries(params)) body.set(key, value);
-    body.set(file.field, new Blob([new Uint8Array(file.bytes)], { type: file.type }), file.name);
-    return yield* slackRequest(
-      `${this.#origin}/api/${method}`,
-      {
-        method: "POST",
-        headers: { authorization: `Bearer ${this.#token}` },
-        body,
-        redirect: "error",
-      },
-      (response) => slackPayload(method, response),
-    );
   });
 
   readonly authTest = Effect.fnUntraced(function* (this: SlackWebApi) {
@@ -136,8 +99,7 @@ export class SlackWebApi {
       );
       if (!result.retry) return { payload: result.payload, response: result.response };
       if (result.waitMs > RATE_LIMIT_NOTICE_MS) this.#rateLimited(new Date(Date.now() + result.waitMs).toISOString());
-      const delay = this.#delay;
-      yield* delay ? slackIo(() => delay(result.waitMs)) : Effect.sleep(result.waitMs);
+      yield* Effect.sleep(result.waitMs);
     }
   });
 
@@ -239,7 +201,6 @@ export class SlackWebApi {
     }
   });
 
-  /** A Slack https host, or the test origin this client was built for. */
   #trusted(value: string): boolean {
     let url: URL;
     try {

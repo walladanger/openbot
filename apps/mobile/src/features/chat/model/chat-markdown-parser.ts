@@ -1,11 +1,27 @@
-import { blockChatMath, chatMathBlockStart, chatMathStart, inlineChatMath } from "@openbot/contracts/chat-math";
-import { chatTagReferences } from "@openbot/contracts/chat-tag-references";
+import {
+  blockChatMath,
+  chatMathBlockInterrupts,
+  chatMathBlockStart,
+  chatMathStart,
+  inlineChatMath,
+} from "@openbot/contracts/chat-math";
+import { chatTagReferenceAt } from "@openbot/contracts/chat-tag-references";
+import { replyTables } from "@openbot/contracts/markdown-tables";
+import { lexWrappedReply } from "@openbot/contracts/markdown-wrapper-tags";
 import { replaceEqualDeep } from "@tanstack/react-query";
-import { Marked, type Token, type TokensList } from "marked";
+import { Marked, type MarkedExtension, type Token, type TokensList } from "marked";
+import markedCjkFriendly from "marked-cjk-friendly";
+import { nextPhoneNumberIndex, phoneNumberAtStart } from "./chat-phone-number";
 
-const markdown = new Marked({
+const options: MarkedExtension = {
   gfm: true,
   breaks: true,
+  tokenizer: {
+    lheading(source) {
+      const heading = this.rules.block.lheading.exec(source);
+      return heading && chatMathBlockInterrupts(source, heading[0].length) ? undefined : false;
+    },
+  },
   extensions: [
     {
       name: "blockMath",
@@ -26,41 +42,52 @@ const markdown = new Marked({
       },
     },
     {
-      name: "agentMention",
+      name: "chatTag",
       level: "inline",
       start: (source) => source.indexOf("@["),
       tokenizer(source) {
-        const reference = chatTagReferences(source)[0];
-        if (reference?.start === 0 && reference.kind === "agent")
-          return { type: "agentMention", raw: source.slice(0, reference.end) };
+        const reference = chatTagReferenceAt(source);
+        if (!reference) return;
+        const raw = source.slice(0, reference.end);
+        switch (reference.kind) {
+          case "agent":
+            return { type: "agentMention", raw };
+          case "skill":
+          case "mcp":
+            return { type: "skillMention", raw };
+          case "tab":
+            return { type: "tabMention", raw };
+          case "quote":
+            return { type: "text", raw, text: `“${reference.name}”` };
+          case "thread":
+            return { type: "text", raw, text: reference.name };
+        }
       },
     },
     {
-      name: "chatQuote",
+      name: "phoneNumber",
       level: "inline",
-      start: (source) => source.indexOf("@["),
-      tokenizer(source) {
-        const reference = chatTagReferences(source)[0];
-        // The phone cannot open the quoted passage, so a quote reads as its text in quotation marks.
-        if (reference?.start === 0 && reference.kind === "quote")
-          return { type: "text", raw: source.slice(0, reference.end), text: `“${reference.name}”` };
-      },
-    },
-    {
-      name: "skillReference",
-      level: "inline",
-      start: (source) => source.indexOf("@["),
-      tokenizer(source) {
-        const reference = chatTagReferences(source)[0];
-        // A skill or an app that a message names, such as a Try from the Marketplace, draws as a chip.
-        if (reference?.start === 0 && (reference.kind === "skill" || reference.kind === "mcp"))
-          return { type: "skillMention", raw: source.slice(0, reference.end) };
+      start: nextPhoneNumberIndex,
+      tokenizer(source, tokens) {
+        if (this.lexer.state.inLink) return;
+        const phone = phoneNumberAtStart(source, tokens.at(-1)?.raw.at(-1) ?? "");
+        if (!phone) return;
+        return {
+          type: "link",
+          raw: phone.text,
+          href: phone.href,
+          title: null,
+          text: phone.text,
+          tokens: [{ type: "text", raw: phone.text, text: phone.text, escaped: false }],
+        };
       },
     },
   ],
-});
+};
+const markdown = new Marked(options, markedCjkFriendly());
+const replyMarkdown = new Marked(options, markedCjkFriendly(), replyTables);
 
-function parseChatMarkdown(body: string): TokensList {
+export function parseChatMarkdownDocument(body: string): TokensList {
   return markdown.lexer(body);
 }
 
@@ -69,16 +96,18 @@ const REPARSED_BLOCKS = 2;
 const ENDED_BY_BLANK_LINE = new Set(["paragraph", "heading", "hr", "table", "blockquote", "html", "code", "blockMath"]);
 const LINK_DEFINITION = /^ {0,3}\[[^\]\n]+\]:/m;
 const INLINE_STATE_TAG = /<\/?(?:a|pre|code|kbd|script)[\s>]/i;
-const streamingBodies: { body: string; tokens: TokensList }[] = [];
+interface StreamingBody {
+  body: string;
+  tokens: TokensList;
+  parser: Marked;
+  agentReply: boolean;
+}
+const streamingBodies: StreamingBody[] = [];
 
 function rawLength(tokens: readonly Token[]): number {
   return tokens.reduce((length, token) => length + token.raw.length, 0);
 }
 
-/**
- * The tokens that text added at the end cannot change: those before a blank line that ends its
- * block, with at least the last two blocks after it. A list or indented code goes on after a blank line.
- */
 function settledLength(tokens: readonly Token[]): number {
   let blocks = 0;
   for (let index = tokens.length - 1; index > 0; index -= 1) {
@@ -98,22 +127,25 @@ function settledLength(tokens: readonly Token[]): number {
   return 0;
 }
 
-/**
- * The tokens of a reply that still streams. A chunk adds text at the end, so the settled blocks
- * keep their tokens and only the rest is parsed again. The lexer reads link definitions
- * and the start of a math block in the whole body, and an inline link or raw HTML tag sets state
- * that the next blocks read, so a body with one of them is parsed in full.
- */
-export function parseStreamingChatMarkdown(body: string): TokensList {
+export function parseStreamingChatMarkdown(body: string, looseTables = false, agentReply = false): TokensList {
+  const parser = looseTables ? replyMarkdown : markdown;
   let index = -1;
   for (const [candidate, entry] of streamingBodies.entries()) {
-    if (body.startsWith(entry.body) && (index < 0 || entry.body.length > (streamingBodies[index]?.body.length ?? 0)))
+    if (
+      entry.parser === parser &&
+      entry.agentReply === agentReply &&
+      body.startsWith(entry.body) &&
+      (index < 0 || entry.body.length > (streamingBodies[index]?.body.length ?? 0))
+    )
       index = candidate;
   }
   const previous = index >= 0 ? streamingBodies.splice(index, 1)[0] : undefined;
-  const tokens = previous ? shareUnchanged(previous.tokens, continueParse(body, previous)) : parseChatMarkdown(body);
+  const unchanged = previous?.body === body ? previous.tokens : undefined;
+  const wrapped = agentReply && !unchanged ? lexWrappedReply(parser, body, { previous: previous?.tokens }) : undefined;
+  const parsed = unchanged ?? wrapped ?? (previous ? continueParse(body, previous) : parser.lexer(body));
+  const tokens = previous ? shareUnchanged(previous.tokens, parsed) : parsed;
   if (streamingBodies.length >= MAX_STREAMING_BODIES) streamingBodies.shift();
-  streamingBodies.push({ body, tokens });
+  streamingBodies.push({ body, tokens, parser, agentReply });
   return tokens;
 }
 
@@ -125,7 +157,7 @@ function shareUnchanged(previous: TokensList, tokens: TokensList): TokensList {
   );
 }
 
-function continueParse(body: string, previous: { body: string; tokens: TokensList }): TokensList {
+function continueParse(body: string, previous: StreamingBody): TokensList {
   if (body === previous.body) return previous.tokens;
   if (
     body.includes("\r") ||
@@ -133,31 +165,47 @@ function continueParse(body: string, previous: { body: string; tokens: TokensLis
     chatMathBlockStart(body) !== undefined ||
     rawLength(previous.tokens) !== previous.body.length
   )
-    return parseChatMarkdown(body);
+    return previous.parser.lexer(body);
   const stable = previous.tokens.slice(0, settledLength(previous.tokens));
-  if (stable.some((token) => INLINE_STATE_TAG.test(token.raw))) return parseChatMarkdown(body);
-  const rest = parseChatMarkdown(body.slice(rawLength(stable)));
+  if (stable.some((token) => INLINE_STATE_TAG.test(token.raw))) return previous.parser.lexer(body);
+  const rest = previous.parser.lexer(body.slice(rawLength(stable)));
   return Object.assign([...stable, ...rest], { links: rest.links });
 }
 
-const MAX_CACHED_BODIES = 300;
-const parsedBodies = new Map<string, ReturnType<typeof parseChatMarkdown>>();
+const MAX_CACHED_BODIES = 600;
+const parsedBodies = new Map<string, TokensList>();
 
-/**
- * The tokens of a finished message, parsed once for the app run rather than each time its chat
- * opens. The renderers only read the tokens. A streaming reply changes on each chunk, so it uses
- * `parseStreamingChatMarkdown` and does not fill the cache.
- */
-export function parseFinishedChatMarkdown(body: string) {
-  const cached = parsedBodies.get(body);
+function cacheKey(body: string, looseTables: boolean, agentReply: boolean) {
+  return `${looseTables ? "reply" : "text"}${agentReply ? "+agent" : ""}:${body}`;
+}
+
+export function preloadChatMarkdown(body: string, agentReply: boolean): boolean {
+  if (parsedBodies.has(cacheKey(body, true, agentReply))) return false;
+  parseFinishedChatMarkdown(body, true, agentReply);
+  return true;
+}
+
+export function parseFinishedChatMarkdown(body: string, looseTables = false, agentReply = false) {
+  const key = cacheKey(body, looseTables, agentReply);
+  const cached = parsedBodies.get(key);
   if (cached) {
-    parsedBodies.delete(body);
-    parsedBodies.set(body, cached);
+    parsedBodies.delete(key);
+    parsedBodies.set(key, cached);
     return cached;
   }
-  const tokens = parseChatMarkdown(body);
+  const parser = looseTables ? replyMarkdown : markdown;
+  const tokens = (agentReply ? lexWrappedReply(parser, body) : undefined) ?? parser.lexer(body);
   const oldest = parsedBodies.keys().next().value;
   if (parsedBodies.size >= MAX_CACHED_BODIES && oldest !== undefined) parsedBodies.delete(oldest);
-  parsedBodies.set(body, tokens);
+  parsedBodies.set(key, tokens);
   return tokens;
+}
+
+export function parseInlineChatMarkdown(body: string): Token[] {
+  const tokens = new markdown.Lexer(markdown.defaults).inlineTokens(body);
+  return [{ type: "paragraph", raw: body, text: body, tokens }];
+}
+
+export function walkChatMarkdown(tokens: Token[], visit: (token: Token) => void): void {
+  void markdown.walkTokens(tokens, visit);
 }

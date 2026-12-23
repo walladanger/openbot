@@ -1,12 +1,13 @@
 import { serializeAttachmentReference } from "@openbot/contracts/attachment-references";
 import type { AgentEvent, AttachmentSummary, DraftAttachment, QueueSnapshot } from "@openbot/contracts/ipc";
 import {
-  type ConversationUiBlock,
-  type UiChoiceBlock,
+  type UiBlockResponse,
+  type UiBlockSpec,
   type UiConfirmBlock,
   uiBlockFallbackQuestions,
+  uiBlockOutcomeText,
 } from "@openbot/contracts/ui-blocks";
-import type { AgentMessage as RendererAgentMessage, RoutineRunMarkerModel } from "@openbot/ui/data";
+import type { AgentMessage as RendererAgentMessage } from "@openbot/ui/data";
 import { BrowserTakeoverCard } from "@openbot/ui/features/conversation/ConversationPrompts";
 import type { VoicePhase } from "@openbot/ui/features/conversation/VoiceRecordingMorph";
 import { currentText } from "@openbot/ui/text";
@@ -417,6 +418,30 @@ const dataTableMessages: RendererAgentMessage[] = [
     time: "10:03",
     kind: "text",
   },
+  {
+    id: "data-table-wide-user",
+    author: "you",
+    body: "Add the form and the expected goals for each team.",
+    time: "10:04",
+    kind: "text",
+  },
+  {
+    id: "data-table-wide-agent",
+    author: "agent",
+    body: [
+      "A wide table takes more of the chat:",
+      "",
+      "| Fixture | Kickoff | Home form | Away form | Home xG | Away xG | Market odds H/D/A | Implied H/D/A | Scenario | Pick |",
+      "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+      "| Ipswich–Liverpool | Sat 12:30 | L D L W L | W W D W W | 1.02 | 2.14 | 5.25 / 4.60 / 1.57 | 18% / 21% / 61% | 20% / 22% / 58% | Liverpool win |",
+      "| Newcastle–Bournemouth | Sat 15:00 | W W L D W | D L W W L | 1.71 | 1.18 | 2.20 / 3.70 / 3.00 | 43% / 26% / 32% | 45% / 27% / 28% | Newcastle, cautiously |",
+      "| Brighton–Leeds | Sun 14:00 | W D W L W | L L D W D | 1.88 | 0.97 | 1.90 / 3.60 / 4.00 | 50% / 26% / 24% | 48% / 27% / 25% | Brighton win |",
+      "",
+      `![Remote desktop](${new URL("./assets/remote-desktop-mac-mock.png", import.meta.url).href})`,
+    ].join("\n"),
+    time: "10:05",
+    kind: "text",
+  },
 ];
 
 const codeBlockMessages: RendererAgentMessage[] = [
@@ -505,33 +530,8 @@ const markdownImageMessages: RendererAgentMessage[] = [
   },
 ];
 
-/** A reply that names a file by its full path, beside a user message, in a medium-width chat. */
-const longPathReplyMessages: RendererAgentMessage[] = [
-  {
-    id: "long-path-user",
-    author: "you",
-    body: "Clean up the old build logs, and keep a copy of what you delete first.",
-    time: "10:02",
-    kind: "text",
-  },
-  {
-    id: "long-path-agent",
-    author: "agent",
-    body: [
-      "I deleted 42 build logs older than 30 days. Together they took 3.2 GB, and none of them belonged to an open release.",
-      "",
-      "- **Nightly builds:** removed. The 28 logs of the nightly channel from before the last release are gone.",
-      "- **Disk after the clean-up:**",
-      "  - Used: 81% → **64%**. The next full rotation is due in 12 days.",
-      "  - Largest folder now: **release-candidates**, with 410 MB.",
-      "- **Copies:** I kept the list of deleted logs and their checksums in `/Users/test/OpenBot/Agents/agent-5b0c2e7a-91d4-4f3e-8a6b-2c7d9e1f0a3b/backups/build-log-cleanup-2026-10-15/deleted-build-logs-with-checksums.json`.",
-      "",
-      "Nothing else on the disk changed. Tell me if you also want the crash dumps archived.",
-    ].join("\n"),
-    time: "10:03",
-    kind: "text",
-  },
-];
+const archiveFile =
+  "/Users/demo/OpenBot/Agents/diagnostics-8f4e3a9d/maintenance/sensor-reports/annual-inspection/2026-10-19/archive-before-calibration/raw-measurement-summary-for-test-station-47.json";
 
 const replyQuoteMessages: RendererAgentMessage[] = [
   {
@@ -711,10 +711,6 @@ const readingHistoryMessages = (length: number) =>
 
 const readingHistoryStreamSentence = "I am still checking the release plan and adding each finding to this reply. ";
 
-/**
- * A reply that grows and a thinking line that changes for as long as the story is open, under a
- * history that is long enough to scroll. The reader can scroll up while the agent is working.
- */
 function StreamingWhileReadingHistoryConversation(props: {
   args: Parameters<typeof Conversation>[0];
   history: RendererAgentMessage[];
@@ -870,86 +866,79 @@ const promptChatMessages: RendererAgentMessage[] = [
   },
 ];
 
-const uiBlockLetter: UiConfirmBlock = {
-  type: "confirm",
-  title: "Send the letter to the board?",
-  danger: true,
-  fields: [
-    { label: "To", value: "board@example.com" },
-    { label: "From", select: "from", options: ["me@example.com", "team@example.com"] },
-  ],
-  preview: "Hello,\n\nThe **heating** is off in block B since Monday. Could you send someone?",
-  actions: [
-    { id: "send", label: "Send", style: "primary" },
-    { id: "cancel", label: "Do not send", style: "ghost" },
-  ],
-};
-
-const uiBlockAudience: UiChoiceBlock = {
-  type: "choice",
-  title: "Who gets the offer?",
-  options: [
-    { id: "active", label: "Active customers", meta: "1 284" },
-    { id: "sleeping", label: "Sleeping customers", meta: "3 102" },
-  ],
-};
-
-const uiBlockPendingLetter: ConversationUiBlock = {
-  version: 1,
-  blockId: "letter",
-  spec: uiBlockLetter,
-  state: { status: "pending" },
-};
-
-const uiBlockPrompt: Extract<AgentEvent, { type: "prompt" }> = {
-  type: "prompt",
-  requestId: "ui-block-letter",
-  agentId: "chief",
-  threadId: "thread-chief",
-  turnId: "turn-ui-block",
-  questions: uiBlockFallbackQuestions(uiBlockLetter),
-};
-
-const uiBlockChatMessages: RendererAgentMessage[] = [
-  {
-    id: "ui-block-chat-user",
-    author: "you",
-    body: "Write to the board about the heating, and pick who gets the spring offer.",
-    time: "10:00",
-    kind: "text",
-  },
-  {
-    id: "question-prompt:turn-ui-block-earlier:ui-block-audience",
-    turnId: "turn-ui-block-earlier",
-    author: "agent",
-    body: "",
-    time: "10:01",
-    kind: "question",
-    itemType: "question_prompt",
-    questionPrompt: {
-      requestId: "ui-block-audience",
-      questions: uiBlockFallbackQuestions(uiBlockAudience),
-      resolution: { status: "answered", responses: {} },
+function calibrationSession() {
+  const sensors: UiBlockSpec = {
+    type: "choice",
+    title: "Which sensor do you want to test?",
+    options: [
+      { id: "north", label: "North wall", meta: "24 °C" },
+      { id: "south", label: "South wall", meta: "29 °C" },
+    ],
+  };
+  const selection: UiBlockResponse = { actionId: "submit", values: { selected: ["south"] } };
+  const request: UiConfirmBlock = {
+    title: "Send the test report?",
+    type: "confirm",
+    danger: true,
+    fields: [
+      { label: "Recipient", value: "service@example.test" },
+      { label: "Sender", select: "sender", options: ["lab@example.test", "lead@example.test"] },
+    ],
+    preview: "The **south wall sensor** reads 29 °C. Please check the calibration.",
+    actions: [
+      { id: "send", style: "primary", label: "Send report" },
+      { id: "cancel", style: "ghost", label: "Cancel" },
+    ],
+  };
+  const messages: RendererAgentMessage[] = [
+    {
+      author: "you",
+      id: "inspect",
+      kind: "text",
+      time: "13:00",
+      body: "Select a sensor and send the temperature to the service team.",
     },
-    uiBlock: {
-      version: 1,
-      blockId: "audience",
-      spec: uiBlockAudience,
-      state: {
-        status: "answered",
-        response: { actionId: "submit", values: { selected: ["sleeping"] } },
-        outcome: "Sleeping customers",
+    {
+      author: "agent",
+      id: "question-prompt:inspection:sensor",
+      turnId: "inspection",
+      time: "13:01",
+      kind: "question",
+      itemType: "question_prompt",
+      body: "",
+      uiBlock: {
+        version: 1,
+        blockId: "sensor",
+        spec: sensors,
+        state: { status: "answered", response: selection, outcome: uiBlockOutcomeText(sensors, selection) },
+      },
+      questionPrompt: {
+        questions: uiBlockFallbackQuestions(sensors),
+        requestId: "sensor",
+        resolution: { status: "answered", responses: {} },
       },
     },
-  },
-  {
-    id: "ui-block-chat-agent",
-    author: "agent",
-    body: "The offer goes to sleeping customers. Here is the letter for the board.",
-    time: "10:02",
-    kind: "text",
-  },
-];
+    {
+      author: "agent",
+      id: "result",
+      kind: "text",
+      time: "13:02",
+      body: "I prepared a report for the south wall sensor.",
+    },
+  ];
+  return {
+    messages,
+    prompt: {
+      agentId: "chief",
+      threadId: "thread-chief",
+      turnId: "report",
+      requestId: "send-report",
+      type: "prompt",
+      questions: uiBlockFallbackQuestions(request),
+    },
+    promptUiBlock: { blockId: "report", spec: request, version: 1, state: { status: "pending" } },
+  } satisfies Pick<Parameters<typeof Conversation>[0], "messages" | "prompt" | "promptUiBlock">;
+}
 
 type QueueDeliveryFixture = QueueSnapshot["deliveries"][number];
 
@@ -968,10 +957,6 @@ const queuedDelivery: QueueDeliveryFixture = {
   createdAt: "2026-08-19T10:00:00.000Z",
 };
 
-/**
- * The panel shows what waits behind the work that runs now, so `presentQueueDeliveries` returns
- * nothing for a queue with no running delivery. Every queue fixture carries this one.
- */
 const runningDelivery: QueueDeliveryFixture = {
   ...queuedDelivery,
   id: "queued-running",
@@ -1036,10 +1021,6 @@ const referenceQueue: QueueSnapshot = {
 const LIVE_DICTATION =
   "Can you check the release notes for 2.18 and tell me which fixes still need a changelog entry before Friday?";
 
-/**
- * Live dictation as the app shows it: a partial pass about once a second, a few words longer each
- * time, then the final pass (darker text) and the transcript in the draft. The animated story loops.
- */
 function playLiveDictation(
   controller: ReturnType<typeof createConversationController>,
   target: { agentId: string; serverId: string },
@@ -1126,8 +1107,6 @@ function MockedConversation(props: {
       controller.setVoicePhase(voicePhase);
     });
   }
-  // The same keyed entry `agent-event-bridge` writes when a provider reports an error, so the
-  // story shows the banner where the chat it belongs to actually renders it.
   if (initialAgentId && props.conversationError) {
     onSettled(() => {
       controller.setConversationErrors({
@@ -1283,7 +1262,6 @@ export const RichConversation: Story = {};
 
 const contextStoryAgent = requireFixture(args.agent, "Context story agent");
 
-/** The real conversation composer receives the same numeric snapshot as the desktop host. */
 export const ContextIndication: Story = {
   args: {
     contextState: {
@@ -1314,7 +1292,6 @@ export const ContextCompactionFailed: Story = {
   },
 };
 
-/** The real composer with a signed-out provider: the notice takes the queue's place above the input. */
 export const ProviderSignInRequired: Story = {
   name: "Provider sign in required",
   args: {
@@ -1328,28 +1305,17 @@ export const ProviderSignInRequired: Story = {
   },
 };
 
-/** The real composer with a spent plan window and a dismissible notice. */
+function exhaustedWindow() {
+  const hour = 60 * 60;
+  const resetsAt = Math.trunc(Date.now() / 1000) + hour;
+  return { id: "codex", secondary: null, primary: { resetsAt, windowDurationMins: 5 * 60, usedPercent: 100 } };
+}
+
 export const UsageLimitReached: Story = {
   name: "Usage limit reached",
-  args: {
-    accountUsage: {
-      limits: [
-        {
-          id: "codex",
-          primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1_000) + 3_600 },
-          secondary: null,
-        },
-      ],
-    },
-  },
+  args: { accountUsage: { limits: [exhaustedWindow()] } },
 };
 
-/**
- * The real composer after a provider reported an error. The report stands above the input, in the
- * same column as the usage-limit and sign-in notices, rather than as a bubble in the transcript:
- * a provider that retries a dropped transport reports the same failure once per attempt, and one
- * banner stands for the whole run. One press clears it.
- */
 export const ProviderErrorBanner: Story = {
   name: "Provider error banner",
   render: (storyArgs) => (
@@ -1391,7 +1357,6 @@ export const VoiceRequestingMicrophone: Story = {
   render: (storyArgs) => <MockedConversation args={storyArgs} voicePhase="requesting" />,
 };
 
-/** After Stop: the last live text shows in full colour until the final pass replaces the draft. */
 export const VoiceTranscribing: Story = {
   name: "Voice transcribing",
   render: (storyArgs) => (
@@ -1465,7 +1430,6 @@ export const ScrollToLatest: Story = {
   },
 };
 
-/** Five days of history, 120 messages: the scroll rail is on the right edge. */
 export const LongHistory: Story = {
   args: {
     messages: Array.from({ length: 120 }, (_, index): RendererAgentMessage => {
@@ -1487,7 +1451,6 @@ export const LongHistory: Story = {
   },
 };
 
-/** One agent chat on a team: two other people write, their runs group, and a reply quotes one. */
 export const SeveralPeople: Story = {
   name: "Several people",
   args: {
@@ -1596,18 +1559,41 @@ export const MarkdownInChat: Story = {
 };
 
 export const LongFilePathInReply: Story = {
-  name: "Long file path in a reply",
   args: {
-    messages: longPathReplyMessages,
+    messages: [
+      {
+        id: "archive-request",
+        kind: "text",
+        author: "you",
+        time: "11:43",
+        body: "Save the latest readings. Show me where you put them.",
+      },
+      {
+        id: "archive-summary",
+        kind: "text",
+        author: "agent",
+        time: "11:44",
+        body: [
+          "I saved the readings for all **47 stations**.",
+          "",
+          "- Each station has a separate folder.",
+          "- The summary includes these measurements.",
+          "  - The temperature at noon.",
+          "  - The average temperature for the day.",
+          `- Open the report for station 47 at \`${archiveFile}\`.`,
+          "",
+          "All stations passed the calibration check.",
+        ].join("\n"),
+      },
+    ],
   },
-  render: (storyArgs) => (
-    <section style={{ width: "720px", height: "820px", overflow: "hidden" }}>
-      <MockedConversation args={storyArgs} />
+  render: (props) => (
+    <section style={{ overflow: "hidden", height: "820px", width: "720px" }}>
+      <MockedConversation args={props} />
     </section>
   ),
 };
 
-/** The composer and the sent reply quote the same Markdown message, and render it the same way. */
 export const MarkdownReplyQuote: Story = {
   name: "Markdown reply quote",
   args: {
@@ -1637,7 +1623,6 @@ export const StreamingWhileReadingHistory: Story = {
   render: (storyArgs) => <StreamingWhileReadingHistoryConversation args={storyArgs} history={shortReadingHistory} />,
 };
 
-/** More than 100 rows, so the timeline draws only the rows near the screen. */
 const longReadingHistory = readingHistoryMessages(120);
 
 export const StreamingWhileReadingLongHistory: Story = {
@@ -1650,10 +1635,6 @@ export const StreamingWhileReadingLongHistory: Story = {
   render: (storyArgs) => <StreamingWhileReadingHistoryConversation args={storyArgs} history={longReadingHistory} />,
 };
 
-/**
- * A new agent message arrives every 400ms for as long as the story is open, and the newest one is still
- * streaming, as when several agents report in a row. The reader can scroll up and read.
- */
 function ReplyBurstConversation(props: { args: Parameters<typeof Conversation>[0]; history: RendererAgentMessage[] }) {
   const [count, setCount] = createSignal(1);
   const replies = () =>
@@ -1689,7 +1670,6 @@ export const ReplyBurstWhileReadingHistory: Story = {
   render: (storyArgs) => <ReplyBurstConversation args={storyArgs} history={shortReadingHistory} />,
 };
 
-/** More than 100 rows, so the timeline draws only the rows near the screen. */
 export const ReplyBurstWhileReadingLongHistory: Story = {
   args: {
     messages: longReadingHistory,
@@ -1698,6 +1678,82 @@ export const ReplyBurstWhileReadingLongHistory: Story = {
     firstUnreadMessageId: null,
   },
   render: (storyArgs) => <ReplyBurstConversation args={storyArgs} history={longReadingHistory} />,
+};
+
+const progressReplyTurn = "progress-reply-turn";
+const progressReplyAnswerId = `${progressReplyTurn}:assistant`;
+const progressReplyUpdates = Array.from(
+  { length: 10 },
+  (_, index) =>
+    `I check part ${index + 1} of the release plan. I compare each owner with the team list, I look at the date of each step, and I write down each open risk that I find so that the final answer can name it.`,
+);
+const progressReplyMessages: RendererAgentMessage[] = [
+  {
+    id: `thinking:${progressReplyTurn}`,
+    author: "agent",
+    body: "",
+    time: "10:05",
+    turnId: progressReplyTurn,
+    kind: "thinking",
+    items: progressReplyUpdates,
+    itemIds: progressReplyUpdates.map((_, index) => `${progressReplyTurn}:narration:${index}`),
+  },
+  {
+    id: progressReplyAnswerId,
+    author: "agent",
+    body: "The release plan is ready. Each step has an owner and a date.",
+    time: "10:05",
+    turnId: progressReplyTurn,
+    kind: "text",
+  },
+];
+
+function ProgressReplyWhileReadingHistoryConversation(props: {
+  args: Parameters<typeof Conversation>[0];
+  history: RendererAgentMessage[];
+}) {
+  const [replied, setReplied] = createSignal(false);
+  const [focusRequest, setFocusRequest] = createSignal<Parameters<typeof Conversation>[0]["messageFocusRequest"]>(null);
+  const messages = () => (replied() ? [...props.history, ...progressReplyMessages] : props.history);
+  const replyAtTop = (event: Event) => {
+    if (
+      event.target instanceof HTMLElement &&
+      event.target.matches(".conversation-scroll") &&
+      event.target.scrollTop < 200
+    )
+      setReplied(true);
+  };
+  document.addEventListener("scroll", replyAtTop, true);
+  onCleanup(() => document.removeEventListener("scroll", replyAtTop, true));
+  const openMessage = async (messageId: string) => {
+    const agentId = props.args.agent?.id;
+    if (!agentId || !messages().some((message) => message.id === messageId)) return;
+    setFocusRequest({ agentId, messageId, nonce: Date.now() });
+  };
+
+  return (
+    <MockedConversation
+      args={{
+        ...props.args,
+        responseStyle: "natural",
+        unreadCount: replied() ? 1 : 0,
+        firstUnreadMessageId: replied() ? progressReplyAnswerId : null,
+        messageFocusRequest: focusRequest(),
+        onOpenSearchMessage: openMessage,
+      }}
+      messages={messages()}
+    />
+  );
+}
+
+export const ProgressReplyWhileReadingLongHistory: Story = {
+  args: {
+    messages: longReadingHistory,
+    activeTurnId: null,
+    unreadCount: 0,
+    firstUnreadMessageId: null,
+  },
+  render: (storyArgs) => <ProgressReplyWhileReadingHistoryConversation args={storyArgs} history={longReadingHistory} />,
 };
 
 export const ComparisonTableInChat: Story = {
@@ -1774,7 +1830,6 @@ export const BrowserTakeover: Story = {
   render: (storyArgs) => <MockedConversation args={storyArgs} takeoverStateGallery />,
 };
 
-/** The message box and its queue stay under a browser takeover too. */
 export const QueuedDuringBrowserTakeover: Story = {
   ...BrowserTakeover,
   name: "Queued during browser takeover",
@@ -1792,12 +1847,148 @@ export const PromptQuestionsInChat: Story = {
   },
 };
 
-export const UiBlocksInChat: Story = {
-  name: "Agent UI blocks in chat",
+export const AnsweredQuestionsInChat: Story = {
+  name: "Answered questions in chat",
   args: {
-    messages: uiBlockChatMessages,
-    prompt: uiBlockPrompt,
-    promptUiBlock: uiBlockPendingLetter,
+    messages: [
+      ...promptChatMessages,
+      {
+        id: "question-prompt:turn-answered:answered-auth",
+        turnId: "turn-answered",
+        author: "agent",
+        body: "",
+        time: "10:02",
+        kind: "question",
+        itemType: "question_prompt",
+        questionPrompt: {
+          requestId: "answered-auth",
+          questions: promptQuestions.questions.slice(0, 1),
+          resolution: { status: "answered", responses: { approach: { status: "skipped" } } },
+        },
+      },
+      {
+        id: "answered-chat-agent",
+        author: "agent",
+        body: "Session cookies it is. I will keep the secrets where they are and ship to everyone.",
+        time: "10:03",
+        kind: "text",
+      },
+    ],
+  },
+};
+
+export const UiBlocksInChat: Story = {
+  args: calibrationSession(),
+  name: "Answered choice and pending report",
+};
+
+const uiBlockEpicTable = [
+  "Recommendation: **Sunday — reliability and finish**, with 7 items.",
+  "",
+  "| Issue | Proposed delivery | Size | Area |",
+  "| --- | --- | --- | --- |",
+  "| #5476 | Isolate the test foundation contention; accept 10 runs in a row without a timeout | M | Backend tests |",
+  "| #5258 | Make the auth connection and cache lock tests deterministic; 20 runs without a failure | M | Tests/CI |",
+  "| #5454 | Make the actions test really exercise the kept snapshot during a failure and API recovery | M | Frontend cache |",
+  "| #4700 | Count every FETCH miss without a double hit or miss | S | Observability |",
+  "| #4703 | Limit the memory of the PDF extraction subprocess; keep the parent alive | M | Backend security |",
+  "| #4720 | Remove duplicate historical alerts and keep new anomalies, repairs and repeats | M | Data quality |",
+  "| #4722 | Document reference_date of the options hub, also for an old trading session | S | API contract |",
+].join("\n");
+
+const uiBlockEpic: UiConfirmBlock = {
+  type: "confirm",
+  title: "Approve the Sunday epic before I open it?",
+  preview: uiBlockEpicTable,
+  actions: [
+    { id: "open", label: "Open the epic", style: "primary" },
+    { id: "change", label: "Change items" },
+  ],
+};
+
+const uiBlockEarlierEpic: UiConfirmBlock = {
+  ...uiBlockEpic,
+  title: "Approve the Saturday epic before I open it?",
+  preview: [
+    "| Issue | Proposed delivery | Size | Area | Owner | Risk | Tests | Docs | Release |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| #5476 | Isolate the test foundation contention | M | Backend tests | Ana | Low | 10 runs | None | 0.71 |",
+    "| #5258 | Make the auth and cache lock tests deterministic | M | Tests/CI | Rui | Low | 20 runs | None | 0.71 |",
+  ].join("\n"),
+};
+
+const uiBlockEpicScript: UiConfirmBlock = {
+  type: "confirm",
+  title: "Run the script that opens the epics?",
+  preview: [
+    "```sh",
+    'gh issue create --title "Sunday — reliability and finish" --label epic --body-file sunday-epic.md --milestone 0.71',
+    "```",
+  ].join("\n"),
+  actions: [{ id: "run", label: "Run", style: "primary" }],
+};
+
+export const UiBlockWithTable: Story = {
+  name: "Agent UI block with a table",
+  args: {
+    messages: [
+      {
+        id: "ui-block-table-user",
+        author: "you",
+        body: "Plan the weekend epics from the open issues.",
+        time: "10:00",
+        kind: "text",
+      },
+      {
+        id: "question-prompt:turn-ui-block-table-earlier:ui-block-saturday",
+        turnId: "turn-ui-block-table-earlier",
+        author: "agent",
+        body: "",
+        time: "10:01",
+        kind: "question",
+        itemType: "question_prompt",
+        questionPrompt: {
+          requestId: "ui-block-saturday",
+          questions: uiBlockFallbackQuestions(uiBlockEarlierEpic),
+          resolution: { status: "answered", responses: {} },
+        },
+        uiBlock: {
+          version: 1,
+          blockId: "saturday",
+          spec: uiBlockEarlierEpic,
+          state: { status: "answered", response: { actionId: "open" }, outcome: "Open the epic" },
+        },
+      },
+      {
+        id: "question-prompt:turn-ui-block-table-script:ui-block-script",
+        turnId: "turn-ui-block-table-script",
+        author: "agent",
+        body: "",
+        time: "10:02",
+        kind: "question",
+        itemType: "question_prompt",
+        questionPrompt: {
+          requestId: "ui-block-script",
+          questions: uiBlockFallbackQuestions(uiBlockEpicScript),
+          resolution: { status: "answered", responses: {} },
+        },
+        uiBlock: {
+          version: 1,
+          blockId: "script",
+          spec: uiBlockEpicScript,
+          state: { status: "answered", response: { actionId: "run" }, outcome: "Run" },
+        },
+      },
+    ],
+    prompt: {
+      type: "prompt",
+      requestId: "ui-block-sunday",
+      agentId: "chief",
+      threadId: "thread-chief",
+      turnId: "turn-ui-block-table",
+      questions: uiBlockFallbackQuestions(uiBlockEpic),
+    },
+    promptUiBlock: { version: 1, blockId: "sunday", spec: uiBlockEpic, state: { status: "pending" } },
   },
 };
 
@@ -1805,10 +1996,6 @@ export const Queued: Story = {
   args: { queue },
 };
 
-/**
- * An approval stands at the end of the chat, and the message box and its queue stay under it, so a
- * message sent while the agent works stays in view (#1745).
- */
 export const QueuedDuringApproval: Story = {
   args: {
     activeTurnId: "turn-active",
@@ -1828,10 +2015,6 @@ export const QueuedDuringApproval: Story = {
   },
 };
 
-/**
- * Chief asked Research and Sales. Research answered while Chief worked, so its answer waits above
- * the composer with the question, not in the queue panel. The person's own message stays queued.
- */
 export const WaitingForReplies: Story = {
   args: {
     queue: { agentId: "chief", deliveries: [...(STORY_QUEUES.chief ?? []), queuedDelivery, runningDelivery] },
@@ -1839,12 +2022,10 @@ export const WaitingForReplies: Story = {
   },
 };
 
-/** Every card above the input at once: one card with a line between each part, and no gaps. */
 export const WaitingForRepliesWithUsageLimit: Story = {
   args: { ...WaitingForReplies.args, accountUsage: UsageLimitReached.args?.accountUsage },
 };
 
-/** The plan of the turn that runs: the block is open and the running step shimmers. */
 export const PlanInProgress: Story = {
   args: {
     activeTurnId: "turn-plan-live",
@@ -1883,7 +2064,6 @@ export const ThreeQueuedMessages: Story = {
   args: { queue: queueWithItems(3), activeTurnId: "turn-active" },
 };
 
-/** Messages sent to steer that wait in the queue instead, each with the reason on its row. */
 export const QueuedAfterSteerFallback: Story = {
   args: {
     activeTurnId: "turn-active",
@@ -2192,8 +2372,6 @@ export const ActionMarkerSpacing: Story = {
   args: actionMarkerArgs,
 };
 
-/* The history opens and closes inside a real timeline, where the messages under
-   the marker move with it. The isolated marker story cannot show that. */
 export const ActionMarkerHistory: Story = {
   name: "Action marker history",
   args: {
@@ -2267,7 +2445,6 @@ function agentExchangeMessage(
   };
 }
 
-/* Consecutive messages with other agents show as one row in the chat. Each message opens its text under its marker. */
 export const AgentMessageGroupInChat: Story = {
   name: "Agent message group in chat",
   args: {
@@ -2311,55 +2488,161 @@ export const AgentMessageGroupInChat: Story = {
   },
 };
 
-/** One routine run as the host stores it: a "running" marker, then the final state a minute later. */
-function routineRunMessages(
-  hour: number,
-  minute: number,
-  status: RoutineRunMarkerModel["status"] = "succeeded",
-): RendererAgentMessage[] {
-  const runId = `watch-${hour}-${minute}`;
-  return (["running", status] as const).map((markerStatus, offset) => {
-    const timestamp = new Date(Date.UTC(2026, 7, 19, hour, minute + offset)).toISOString();
-    return {
-      id: `${runId}-${markerStatus}`,
-      author: "agent",
-      body: "Watchdog",
-      time: timestamp.slice(11, 16),
-      createdAt: timestamp,
-      kind: "action-marker",
-      actionMarker: {
-        kind: "routine-run",
-        sourceAgentId: null,
-        routineId: "routine-watch",
-        runId,
-        routineName: "Watchdog",
-        status: markerStatus,
-        timestamp,
-      },
-    };
-  });
+function inspectionLog(): RendererAgentMessage[] {
+  const start = Date.UTC(2026, 10, 2, 14);
+  const rows: RendererAgentMessage[] = [
+    {
+      author: "you",
+      body: "Check the sensors every 15 minutes. Report any failures.",
+      time: "14:00",
+      createdAt: new Date(start).toISOString(),
+      kind: "text",
+      id: "monitor",
+    },
+  ];
+  for (let index = 1; index <= 7; index++) {
+    const runId = `inspection-${index}`;
+    const final = index === 5 ? "failed" : "succeeded";
+    for (const status of ["running", final] as const) {
+      const elapsedMinutes = index * 15 + Number(status !== "running");
+      const timestamp = new Date(start + elapsedMinutes * 60_000).toISOString();
+      rows.push({
+        kind: "action-marker",
+        time: timestamp.slice(11, 16),
+        createdAt: timestamp,
+        id: `${runId}-${status}`,
+        author: "agent",
+        body: "Sensor check",
+        actionMarker: {
+          status,
+          timestamp,
+          runId,
+          kind: "routine-run",
+          routineName: "Sensor check",
+          routineId: "sensors",
+          sourceAgentId: null,
+        },
+      });
+    }
+  }
+  return rows;
 }
 
-/* Consecutive completed runs of one routine show as one row. A failed run keeps its own row. */
 export const RoutineRunGroupInChat: Story = {
-  name: "Routine run group in chat",
-  args: {
-    messages: [
-      {
-        id: "watch-user",
-        author: "you",
-        body: "Check the site every 15 minutes and tell me only when something breaks.",
-        time: "17:00",
-        createdAt: "2026-08-19T17:00:00.000Z",
-        kind: "text",
-      },
-      ...routineRunMessages(17, 15),
-      ...routineRunMessages(17, 30),
-      ...routineRunMessages(17, 45),
-      ...routineRunMessages(18, 0),
-      ...routineRunMessages(18, 15, "failed"),
-      ...routineRunMessages(18, 30),
-      ...routineRunMessages(18, 45),
-    ],
-  },
+  args: { messages: inspectionLog() },
+  name: "Repeated checks with one failure",
+};
+
+function NaturalSendLoopConversation(props: { args: Parameters<typeof Conversation>[0]; historyRows: number }) {
+  const [chat, setChat] = createSignal<RendererAgentMessage[]>(readingHistoryMessages(props.historyRows));
+  const [activeTurnId, setActiveTurnId] = createSignal<string | null>(null);
+  const [deliveries, setDeliveries] = createSignal<QueueSnapshot["deliveries"]>([]);
+  const timers = new Set<number>();
+  const later = (delay: number, step: () => void) => {
+    const timer = window.setTimeout(() => {
+      timers.delete(timer);
+      step();
+    }, delay);
+    timers.add(timer);
+  };
+  onCleanup(() => {
+    for (const timer of timers) window.clearTimeout(timer);
+  });
+  let sends = 0;
+  const sendMessage = async (body: string) => {
+    sends += 1;
+    const id = `natural-send-${sends}`;
+    const delivery = {
+      ...queuedDelivery,
+      id,
+      messageId: id,
+      text: body,
+      status: "queued" as const,
+      position: 0,
+      createdAt: new Date().toISOString(),
+    };
+    setDeliveries((current) => [...current, delivery]);
+    later(220, () => {
+      setDeliveries((current) =>
+        current.map((item) => (item.id === id ? { ...item, status: "running" as const, turnId: id } : item)),
+      );
+      setActiveTurnId(id);
+      setChat((current) => [
+        ...current,
+        { id, author: "you", body, time: "10:02", createdAt: new Date().toISOString(), kind: "text" },
+      ]);
+    });
+    later(500, () =>
+      setChat((current) => [
+        ...current,
+        {
+          id: `thinking:${id}`,
+          author: "agent",
+          body: "",
+          time: "10:02",
+          kind: "thinking",
+          items: ["Read the message", "Checked the release plan"],
+          streaming: true,
+        },
+      ]),
+    );
+    const reply = `I checked it. The owner, the date and the open risk for "${body}" are in the plan now.`;
+    later(1600, () =>
+      setChat((current) => [
+        ...current,
+        {
+          id: `${id}:assistant`,
+          author: "agent",
+          body: reply.slice(0, 20),
+          time: "10:02",
+          kind: "text",
+          streaming: true,
+        },
+      ]),
+    );
+    later(2200, () =>
+      setChat((current) =>
+        current.map((message) => {
+          if (message.id === `${id}:assistant`) return { ...message, body: reply, streaming: false };
+          if (message.id === `thinking:${id}`) return { ...message, streaming: false };
+          return message;
+        }),
+      ),
+    );
+    later(2260, () => {
+      setActiveTurnId((current) => (current === id ? null : current));
+      setDeliveries((current) =>
+        current.map((item) => (item.id === id ? { ...item, status: "completed" as const, position: null } : item)),
+      );
+    });
+    await new Promise<void>((resolve) => later(200, resolve));
+    return { messageId: id };
+  };
+  return (
+    <MockedConversation
+      args={{
+        ...props.args,
+        responseStyle: "natural",
+        activeTurnId: activeTurnId(),
+        queue: { agentId: queuedDelivery.recipientAgentId, deliveries: deliveries() },
+        onSendMessage: sendMessage,
+      }}
+      messages={chat()}
+    />
+  );
+}
+
+export const NaturalSendLoop: Story = {
+  args: { messages: [], activeTurnId: null, queue: undefined, unreadCount: 0, firstUnreadMessageId: null },
+  render: (storyArgs) => <NaturalSendLoopConversation args={storyArgs} historyRows={20} />,
+};
+
+export const NaturalSendLoopAtRowLimit: Story = {
+  args: NaturalSendLoop.args,
+  render: (storyArgs) => <NaturalSendLoopConversation args={storyArgs} historyRows={99} />,
+};
+
+export const NaturalSendLoopLongHistory: Story = {
+  args: NaturalSendLoop.args,
+  render: (storyArgs) => <NaturalSendLoopConversation args={storyArgs} historyRows={300} />,
 };

@@ -12,63 +12,38 @@ import {
   SelectValue,
 } from "@openbot/ui";
 import { useText } from "@openbot/ui/text";
-import { createEffect, createSignal, Show, untrack } from "solid-js";
+import { Show } from "solid-js";
+import { defineServerSettingStore, type RunServerSettingAction } from "./server-setting-store";
 
-/** The memory limit calls of one server's host. The desktop reaches them through main. */
 export type HostMemoryLimitCalls = Pick<OpenBotDesktopApi["hostAdmin"], "getAgentMemoryLimit" | "setAgentMemoryLimit">;
 
 export interface ServerMemoryLimitOptions {
-  /** The calls of a client with no `window.openbot`, such as the web client. */
   calls?: HostMemoryLimitCalls;
 }
 
-/**
- * Server Settings > General: how many memories each agent of this computer or a joined server can
- * keep (`agent-memory-limit-v1`). The values come from the host. The host checks the role again.
- */
+const createSetting = defineServerSettingStore<HostAgentMemoryLimit>();
+
 export function ServerMemoryLimitSetting(
   props: ServerMemoryLimitOptions & {
     serverId: string;
     disabled: boolean;
     menuMount: HTMLElement | undefined;
-    run: (key: string, action: () => Promise<void>) => Promise<boolean>;
+    run: RunServerSettingAction;
   },
 ) {
-  const { t, errorMessage } = useText();
+  const { t } = useText();
   const calls = (): HostMemoryLimitCalls => props.calls ?? window.openbot.hostAdmin;
-  const [settings, setSettings] = createSignal<HostAgentMemoryLimit | null>(null);
-  const [loadError, setLoadError] = createSignal<string | null>(null);
-  /** Bumped for each server, so an answer for an earlier one is dropped. */
-  let generation = 0;
-
-  createEffect(
-    () => props.serverId,
-    (serverId) => {
-      const current = ++generation;
-      setSettings(null);
-      setLoadError(null);
-      untrack(calls)
-        .getAgentMemoryLimit(serverId)
-        .then(
-          (next) => {
-            if (current === generation) setSettings(next);
-          },
-          (error: unknown) => {
-            if (current === generation) setLoadError(errorMessage(error, t("server.settings.memoryLimitLoadFailed")));
-          },
-        );
-    },
-  );
+  const { settings, loadError, save } = createSetting({
+    serverId: () => props.serverId,
+    read: (serverId) => calls().getAgentMemoryLimit(serverId),
+    loadFailed: () => t("server.settings.memoryLimitLoadFailed"),
+    run: (key, action) => props.run(key, action),
+  });
 
   function choose(limit: number | null): void {
     const current = settings();
     if (limit === null || !current || limit === current.limit) return;
-    const serverId = props.serverId;
-    const request = generation;
-    void props.run("memoryLimit", async () => {
-      const next = await calls().setAgentMemoryLimit(limit, serverId);
-      if (request === generation) setSettings(next);
-    });
+    save("memoryLimit", (serverId) => calls().setAgentMemoryLimit(limit, serverId));
   }
 
   return (
@@ -81,7 +56,7 @@ export function ServerMemoryLimitSetting(
         {(current) => (
           <ItemActions>
             <Select<number>
-              // A host that no longer permits its stored value still shows it.
+              class="settings-modal-select"
               options={
                 current().choices.includes(current().limit)
                   ? current().choices

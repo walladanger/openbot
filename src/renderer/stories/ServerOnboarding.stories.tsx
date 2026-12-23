@@ -1,15 +1,20 @@
 import type { AgentStatus, ProviderRuntimeStatus } from "@openbot/contracts/ipc";
 import { Toaster, toast } from "@openbot/ui";
-import { onCleanup } from "solid-js";
+import { merge, onCleanup } from "solid-js";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { hostSetupProviderProps } from "../src/features/onboarding/host-setup-provider-props";
 import { ServerOnboarding } from "../src/features/onboarding/ServerOnboarding";
 import type { HostProviderSettings } from "../src/features/settings/ProviderSettingsSection";
 import { STORY_AGENT_STATUS } from "./fixtures";
+import {
+  FakeProviderDownloads,
+  lazyProviderAgentStatus,
+  lazyProviders,
+  MockedOnboardingApi,
+} from "./onboarding-fixture";
 import { createFakeConnection } from "./provider-connection-fixture";
 
-/** A new hosted server: every CLI is on the host, and none is signed in. */
 const newHostStatus: AgentStatus = {
   ...STORY_AGENT_STATUS,
   phase: "blocked",
@@ -32,9 +37,11 @@ const connectedHostStatus: AgentStatus = {
 
 const ready = (version: string): ProviderRuntimeStatus => ({ phase: "ready", progress: 100, message: null, version });
 
-function host(agentStatus: AgentStatus): HostProviderSettings {
+function host(agentStatus: () => AgentStatus): HostProviderSettings {
   return {
-    agentStatus,
+    get agentStatus() {
+      return agentStatus();
+    },
     providerRuntimeStatuses: {
       codex: ready("0.149.1"),
       claude: ready("2.1.263"),
@@ -58,7 +65,7 @@ function Story(props: {
     <div style={{ height: "100vh" }}>
       <ServerOnboarding
         serverName="Ada’s server"
-        setup={hostSetupProviderProps(host(props.agentStatus))}
+        setup={hostSetupProviderProps(host(() => props.agentStatus))}
         onContinue={props.onContinue}
         onClose={props.onClose}
       />
@@ -77,10 +84,62 @@ const meta = {
 export default meta;
 type StoryEntry = StoryObj<typeof meta>;
 
-/** Nothing is signed in on the host. Connect on the Claude row opens the paste sign-in. */
+const freeInstalled: AgentStatus = {
+  ...lazyProviderAgentStatus,
+  providers: lazyProviders.map((option) =>
+    option.id === "opencode" ? { ...option, state: "sign-in-required", version: "1.18.27" } : option,
+  ),
+};
+
+export const ProviderSetup: StoryEntry = {
+  render: (args) => (
+    <MockedOnboardingApi>
+      <FakeProviderDownloads
+        initialAgentStatus={freeInstalled}
+        failOnce="grok"
+        render={(settings) => (
+          <ServerOnboarding
+            serverName="OpenBot"
+            setup={hostSetupProviderProps(settings)}
+            onContinue={args.onContinue}
+            onClose={args.onClose}
+          />
+        )}
+      />
+    </MockedOnboardingApi>
+  ),
+};
+
+export const CustomProviderDownload: StoryEntry = {
+  render: (args) => (
+    <MockedOnboardingApi>
+      <FakeProviderDownloads
+        render={(settings) => {
+          const setup = hostSetupProviderProps(
+            merge(settings, {
+              customProviders: [
+                {
+                  id: "studio-local",
+                  name: "Studio Local",
+                  baseUrl: "http://127.0.0.1:11434/v1",
+                  hasApiKey: false,
+                  models: [{ id: "qwen3-coder:30b", name: "Qwen3 Coder 30B" }],
+                },
+              ],
+              onAddCustomProvider: fn(async () => "restarted" as const),
+            }),
+          );
+          return (
+            <ServerOnboarding serverName="OpenBot" setup={setup} onContinue={args.onContinue} onClose={args.onClose} />
+          );
+        }}
+      />
+    </MockedOnboardingApi>
+  ),
+};
+
 export const NothingConnected: StoryEntry = {};
 
-/** The host is signed in to Claude, so Continue opens the agent form. */
 export const Connected: StoryEntry = {
   args: { agentStatus: connectedHostStatus },
 };

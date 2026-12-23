@@ -1,28 +1,20 @@
-import { readFile } from "node:fs/promises";
 import type {
-  AgentPublicationPreview,
-  AgentSubmission,
   AgentSummary,
   AvatarImageInput,
+  InstalledSkill,
   InstallMarketplaceAgentInput,
   InstallMarketplaceAgentResult,
   MarketplaceAgentDetail,
   MarketplaceAgentPage,
   MarketplaceAgentQuery,
-  MarketplaceAgentSkill,
   RoutineSchedule,
-  SubmitMarketplaceAgentInput,
 } from "@openbot/contracts/ipc";
 import {
   decodeMarketplaceAgentDetail,
   decodeMarketplaceAgentPage,
-  isAvatarHue,
-  isAvatarSeed,
-  isReleasedRoutineSchedule,
-  isSkillCategory,
   marketplaceQueryParams,
 } from "@openbot/contracts/ipc";
-import { isBoolean, isDynamicRecord, isNumber, isOneOf, isString } from "@openbot/contracts/runtime-values";
+import { isDynamicRecord } from "@openbot/contracts/runtime-values";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect, Result, Schema } from "effect";
 import type { AgentLifecycleFailed } from "../backend/agent-service";
@@ -49,8 +41,9 @@ interface AgentMarketplaceAgents {
     instruction: string;
     active: boolean;
     trigger: { schedule: RoutineSchedule };
+    createdAt: string;
+    updatedAt: string;
   }>;
-  resolveAvatar(agentId: string): { path: string; mimeType: AvatarImageInput["mimeType"] } | null;
   createAgentProfile(input: {
     name: string;
     title?: string;
@@ -87,7 +80,7 @@ interface AgentMarketplaceAgents {
 }
 
 interface AgentMarketplaceSkills {
-  listPublishable(agentId: string): Effect.Effect<MarketplaceAgentSkill[], SkillMarketplaceFailure>;
+  listInstalled(agentId: string): Effect.Effect<InstalledSkill[], SkillMarketplaceFailure>;
   installVersion(input: {
     agentId: string;
     skillId: string;
@@ -126,11 +119,6 @@ export class AgentMarketplaceService {
     });
   }
 
-  /**
-   * The agent a shared link names: the approved version, else the version that waits for its first
-   * review, marked `pending`. The listing page shows it, and Add installs it, so that Add works on a
-   * pending agent that its creator shared.
-   */
   getListing(agentId: string): Effect.Effect<MarketplaceAgentDetail, AgentMarketplaceFailure> {
     return Effect.gen({ self: this }, function* (): Effect.fn.Return<MarketplaceAgentDetail, AgentMarketplaceFailure> {
       const detail = yield* this.auth
@@ -141,60 +129,6 @@ export class AgentMarketplaceService {
         )
         .pipe(toAgentMarketplaceFailure);
       return this.withAbsoluteAvatar(detail);
-    });
-  }
-
-  listMine(): Effect.Effect<AgentSubmission[], AgentMarketplaceFailure> {
-    return Effect.gen({ self: this }, function* (): Effect.fn.Return<AgentSubmission[], AgentMarketplaceFailure> {
-      const values = yield* this.auth
-        .requestAuthorized("/v1/marketplace/agents/mine", { method: "GET" }, decodeAgentSubmissions)
-        .pipe(toAgentMarketplaceFailure);
-      return values.map((value) => this.withAbsoluteAvatar(value));
-    });
-  }
-
-  preview(agentId: string): Effect.Effect<AgentPublicationPreview, AgentMarketplaceFailure> {
-    return Effect.gen({ self: this }, function* (): Effect.fn.Return<AgentPublicationPreview, AgentMarketplaceFailure> {
-      const agent = this.agents.listAgents().find((candidate) => candidate.id === agentId);
-      if (!agent)
-        return yield* new AgentMarketplaceFailure({ cause: new Error(sourceText("error.skill.chooseLocalAgent")) });
-      const skills = yield* this.skills.listPublishable(agentId).pipe(toAgentMarketplaceFailure);
-      const routines = this.agents.listRoutines(agentId).flatMap(({ name, instruction, active, trigger }) =>
-        // A `once` routine names one date, so it is not part of a template.
-        isReleasedRoutineSchedule(trigger.schedule) ? [{ name, instruction, active, schedule: trigger.schedule }] : [],
-      );
-      return {
-        agentId: agentId,
-        name: agent.name,
-        title: agent.title,
-        description: agent.description,
-        avatarSeed: agent.avatarSeed,
-        avatarHue: agent.avatarHue,
-        avatarUrl: agent.avatarUrl,
-        skills,
-        routines,
-      };
-    });
-  }
-
-  submit(input: SubmitMarketplaceAgentInput): Effect.Effect<AgentSubmission, AgentMarketplaceFailure> {
-    return Effect.gen({ self: this }, function* (): Effect.fn.Return<AgentSubmission, AgentMarketplaceFailure> {
-      const snapshot = yield* this.preview(input.agentId);
-      const form = new FormData();
-      if (input.category) form.set("category", input.category);
-      if (input.showCreatorAvatar !== undefined) form.set("showCreatorAvatar", String(input.showCreatorAvatar));
-      form.set("snapshot", JSON.stringify(toMarketplaceSnapshotWire(snapshot)));
-      // The multipart field names the marketplace listing being updated, and is the deployed spelling.
-      if (input.listingId) form.set("agentId", input.listingId);
-      const avatar = this.agents.resolveAvatar(input.agentId);
-      if (avatar) {
-        const bytes = new Uint8Array(yield* marketplaceIO(() => readFile(avatar.path)));
-        form.set("avatar", new Blob([toArrayBuffer(bytes)], { type: avatar.mimeType }), "avatar");
-      }
-      const submission = yield* this.auth
-        .requestAuthorized("/v1/marketplace/agents/", { method: "POST", body: form }, decodeAgentSubmission, 30_000)
-        .pipe(toAgentMarketplaceFailure);
-      return this.withAbsoluteAvatar(submission);
     });
   }
 
@@ -245,16 +179,37 @@ export class AgentMarketplaceService {
             avatarHue: detail.avatarHue,
           })
           .pipe(toAgentMarketplaceFailure));
+      const modified = existing
+        ? new Set(
+            (yield* this.skills.listInstalled(agent.id).pipe(toAgentMarketplaceFailure))
+              .filter((skill) => skill.state === "modified")
+              .map((skill) => skill.skillId),
+          )
+        : new Set<string>();
+      const ownedRoutineIds = new Set(existing?.marketplaceSource?.routineIds ?? []);
+      const currentRoutines = existing ? this.agents.listRoutines(agent.id) : [];
+      const unmatchedOwnedRoutines = currentRoutines.filter((routine) => ownedRoutineIds.has(routine.id));
+      const userRoutineNames = new Set(
+        currentRoutines.filter((routine) => !ownedRoutineIds.has(routine.id)).map((routine) => routine.name),
+      );
       const createdRoutineIds: string[] = [];
+      const nextRoutineIds: string[] = [];
       {
         const outcome = yield* Effect.result(
           Effect.gen({ self: this }, function* () {
             for (const skill of detail.skills) {
+              if (modified.has(skill.skillId)) continue;
               yield* this.skills
                 .installVersion({ agentId: agent.id, skillId: skill.skillId, versionId: skill.versionId })
                 .pipe(toAgentMarketplaceFailure);
             }
             for (const routine of detail.routines) {
+              const keptIndex = unmatchedOwnedRoutines.findIndex((owned) => owned.name === routine.name);
+              if (keptIndex >= 0) {
+                nextRoutineIds.push(...unmatchedOwnedRoutines.splice(keptIndex, 1).map((owned) => owned.id));
+                continue;
+              }
+              if (userRoutineNames.has(routine.name)) continue;
               const created = yield* marketplaceSync(() =>
                 this.agents.createRoutine(
                   {
@@ -269,6 +224,7 @@ export class AgentMarketplaceService {
                 ),
               );
               createdRoutineIds.push(created.id);
+              nextRoutineIds.push(created.id);
             }
             if (existing) {
               agent = yield* this.agents
@@ -285,7 +241,7 @@ export class AgentMarketplaceService {
             agent = yield* this.agents.setAvatar(agent.id, avatar).pipe(toAgentMarketplaceFailure);
             const nextSkillIds = new Set(detail.skills.map((skill) => skill.skillId));
             for (const skillId of existing?.marketplaceSource?.skillIds ?? []) {
-              if (!nextSkillIds.has(skillId))
+              if (!nextSkillIds.has(skillId) && !modified.has(skillId))
                 yield* this.skills.uninstall({ agentId: agent.id, skillId }).pipe(toAgentMarketplaceFailure);
             }
             agent = yield* marketplaceSync(() =>
@@ -294,10 +250,13 @@ export class AgentMarketplaceService {
                 versionId: detail.versionId,
                 version: detail.version,
                 skillIds: [...nextSkillIds],
-                routineIds: createdRoutineIds,
+                routineIds: nextRoutineIds,
               }),
             );
-            for (const routineId of existing?.marketplaceSource?.routineIds ?? []) {
+            const nextRoutineNames = new Set(detail.routines.map((routine) => routine.name));
+            for (const { id: routineId } of unmatchedOwnedRoutines.filter(
+              (owned) => !nextRoutineNames.has(owned.name) && owned.updatedAt === owned.createdAt,
+            )) {
               yield* this.agents
                 .deleteRoutine({ agentId: agent.id, routineId }, { recordConversationEvent: false })
                 .pipe(Effect.catch(() => Effect.void));
@@ -321,7 +280,6 @@ export class AgentMarketplaceService {
           return yield* new AgentMarketplaceFailure({ cause: error });
         }
       }
-      // The agent is saved at this point. A failed install-count receipt does not make the install fail.
       if (!existing) {
         yield* this.auth
           .requestAuthorized(
@@ -369,60 +327,9 @@ export function imageMimeType(bytes: Uint8Array): AvatarImageInput["mimeType"] |
   return null;
 }
 
-function decodeAgentSubmissions(value: unknown): AgentSubmission[] {
-  if (!Array.isArray(value) || !value.every(isAgentSubmissionWire)) throw new Error("Invalid agent submissions.");
-  return value.map(toCurrentSubmission);
-}
-
-function decodeAgentSubmission(value: unknown): AgentSubmission {
-  if (!isAgentSubmissionWire(value)) throw new Error("Invalid agent submission.");
-  return toCurrentSubmission(value);
-}
-
-function toCurrentSubmission({ agentId, ...rest }: AgentSubmissionWire): AgentSubmission {
-  return { ...rest, listingId: agentId };
-}
-
 function decodeInstallReceipt(value: unknown): { installed: true } {
   if (!isDynamicRecord(value) || value.installed !== true) throw new Error("Invalid agent install receipt.");
   return { installed: true };
-}
-
-/**
- * The published snapshot and the submission the account Worker returns still spell the two ids the way
- * the deployed Worker does: `agentId` for the local agent inside a snapshot, `agentId` for the
- * marketplace listing. A Worker deploy can land either side of a desktop release, so the two
- * converters here are the only place the desktop's `agentId`/`listingId` vocabulary meets that wire.
- */
-type AgentSubmissionWire = Omit<AgentSubmission, "listingId"> & { agentId: string };
-
-type MarketplaceSnapshotWire = Omit<AgentPublicationPreview, "agentId"> & { botId: string };
-
-function toMarketplaceSnapshotWire({ agentId, ...rest }: AgentPublicationPreview): MarketplaceSnapshotWire {
-  return { ...rest, botId: agentId, avatarUrl: null };
-}
-
-function isAgentSubmissionWire(value: unknown): value is AgentSubmissionWire {
-  return (
-    isDynamicRecord(value) &&
-    isString(value.id) &&
-    isString(value.agentId) &&
-    (value.category === undefined || isSkillCategory(value.category)) &&
-    (value.showCreatorAvatar === undefined || isBoolean(value.showCreatorAvatar)) &&
-    isString(value.name) &&
-    isString(value.title) &&
-    isString(value.description) &&
-    isNumber(value.version) &&
-    isOneOf(["pending", "approved", "rejected"], value.status) &&
-    (value.rejectionNote === null || isString(value.rejectionNote)) &&
-    isAvatarSeed(value.avatarSeed) &&
-    (value.avatarHue === null || isAvatarHue(value.avatarHue)) &&
-    (value.avatarUrl === null || isString(value.avatarUrl)) &&
-    isNumber(value.skillCount) &&
-    isNumber(value.routineCount) &&
-    isNumber(value.activeRoutineCount) &&
-    isString(value.createdAt)
-  );
 }
 
 export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -433,8 +340,4 @@ export class AgentMarketplaceFailure extends Schema.TaggedError<AgentMarketplace
   cause: Schema.Defect(),
 }) {}
 
-const {
-  io: marketplaceIO,
-  sync: marketplaceSync,
-  rewrap: toAgentMarketplaceFailure,
-} = causeHelpers(AgentMarketplaceFailure);
+const { sync: marketplaceSync, rewrap: toAgentMarketplaceFailure } = causeHelpers(AgentMarketplaceFailure);

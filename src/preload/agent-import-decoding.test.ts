@@ -3,13 +3,10 @@
 import {
   decodeAgentImportResult,
   decodeInstanceTransferResult,
+  decodeInstanceTransferUploadProgress,
   decodeRemoteInstanceTransferResult,
 } from "@openbot/contracts/ipc";
 import { describe, expect, it } from "vitest";
-
-// The preload decodes these results with the same contracts decoders. A remote import or transfer
-// lists the host's agents, and a newer host can run an agent on a provider that this OpenBot does not
-// know. The host has already done the import, so the result must still decode.
 
 const AGENT = {
   id: "agent-1",
@@ -79,4 +76,33 @@ describe("instance transfer result decoding", () => {
       decodeRemoteInstanceTransferResult({ ...TRANSFER_RESULT, agents: [], signIn: ["claude", "Not An Id"] }),
     ).toThrow("Invalid transfer result.");
   });
+});
+
+describe("instance transfer progress decoding", () => {
+  it("keeps upload progress without a copy step", () => {
+    expect(decodeInstanceTransferUploadProgress({ serverId: "server-1", sent: 1, total: 2 })).toEqual({
+      serverId: "server-1",
+      sent: 1,
+      total: 2,
+    });
+  });
+
+  it("keeps the step and the source server of a copy", () => {
+    const progress = {
+      serverId: "server-1",
+      sent: 0,
+      total: 0,
+      copy: { fromServerId: "server-2", step: "preparing" },
+    };
+    expect(decodeInstanceTransferUploadProgress(progress)).toEqual(progress);
+  });
+
+  it.each([{ fromServerId: "server-2", step: "other" }, { step: "preparing" }, "preparing"])(
+    "rejects a copy that this build does not know: %j",
+    (copy) => {
+      expect(() => decodeInstanceTransferUploadProgress({ serverId: "server-1", sent: 0, total: 0, copy })).toThrow(
+        "Invalid transfer upload progress.",
+      );
+    },
+  );
 });

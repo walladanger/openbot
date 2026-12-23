@@ -1,25 +1,18 @@
 import { spawn } from "node:child_process";
-import { dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { createOpenBotLogger } from "@openbot/logging";
-import { cliSpawnTarget } from "../src/backend/cli";
 import { withoutElectronRuntimeFlags } from "./electron-spawn-env";
-import { resolvePackageBin } from "./package-bin";
+import { packageCommand, resolvePackageBin } from "./package-bin";
 
 const logger = createOpenBotLogger("preview");
 
-const projectRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const projectRoot = resolve(import.meta.dirname, "..");
 const executable = resolvePackageBin(projectRoot, "electron-vite");
-const target = cliSpawnTarget(executable, ["preview", ...process.argv.slice(2)]);
-const child = spawn(target.command, target.args, {
+const { command, args, options } = packageCommand(executable, ["preview", ...process.argv.slice(2)]);
+const child = spawn(command, args, {
+  ...options,
   cwd: projectRoot,
-  // The parent shell may run inside an Electron harness with
-  // ELECTRON_RUN_AS_NODE=1, which would make the spawned Electron run as
-  // plain Node instead of opening the preview app.
   env: { ...withoutElectronRuntimeFlags(process.env), OPENBOT_APP_VARIANT: "preview" },
-  stdio: "inherit",
-  shell: false,
-  windowsVerbatimArguments: target.windowsVerbatimArguments,
 });
 
 child.once("error", (error) => {

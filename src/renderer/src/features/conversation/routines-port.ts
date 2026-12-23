@@ -1,43 +1,46 @@
-// The routines twin of `memories-port.ts`: one settings panel, two owners.
-
-import type {
-  OpenBotDesktopApi,
-  RoutineFields,
-  RoutineLimitPolicy,
-  RoutineMissedPolicy,
-  RoutineResultConnectionOption,
-  RoutineResultDelivery,
-  RoutineResultDestination,
-  RoutineRunFields,
-  RoutineSchedule,
+import {
+  LOCAL_SERVER_ID,
+  type OpenBotDesktopApi,
+  type RoutineFields,
+  type RoutineLimitPolicy,
+  type RoutineMissedPolicy,
+  type RoutineResultConnectionOption,
+  type RoutineResultDelivery,
+  type RoutineResultDestination,
+  type RoutineResultRoutineInput,
+  type RoutineRunFields,
+  type RoutineRunPlace,
+  type RoutineSchedule,
+  type SetRoutineResultDestinationInput,
+  type TestRoutineInput,
 } from "@openbot/contracts/ipc";
 import type { EventRoutine, EventRoutineOwner, EventRoutineTriggerInput } from "@openbot/contracts/ipc-events";
+import { ROUTINES_SYNC_COLLECTION } from "@openbot/contracts/team-protocol/sync-collections";
+import { parseSyncName } from "@openbot/contracts/team-protocol/sync-v1";
 import type { EventRoutinesApi, RoutineWebhooksApi } from "./routine-webhooks-api";
 
-interface RoutineSaveInput {
+export interface RoutineSaveInput {
   routineId: string | null;
   name: string;
   instruction: string;
   active: boolean;
   timezone: string;
   schedule: RoutineSchedule;
-  /** Left out, an update keeps the saved policy. */
   limitPolicy?: RoutineLimitPolicy;
-  /** Left out, an update keeps the saved policy. */
   missedPolicy?: RoutineMissedPolicy;
-  /** Only the event API reads it. Schedule-only adapters save `schedule`. */
+  runIn?: RoutineRunPlace;
   trigger?: EventRoutineTriggerInput;
+  endsAt?: string | null;
 }
 
-export type RoutineEditorRecord = RoutineFields | EventRoutine;
+export type RoutineEditorRecord = RoutineFields | (EventRoutine & Pick<RoutineFields, "checkScript">);
 
 interface RoutineSaveResult {
   routine: RoutineEditorRecord;
-  /** The webhook signing secret, set only when this save made a new webhook trigger. It is not shown again. */
   secret: string | null;
+  urlToken?: string | undefined;
 }
 
-/** The place an agent routine sends its answers to, and what became of each one. */
 interface RoutineResultsPort {
   options: () => Promise<RoutineResultConnectionOption[]>;
   destination: (routineId: string) => Promise<RoutineResultDestination | null>;
@@ -45,100 +48,165 @@ interface RoutineResultsPort {
     routineId: string,
     destination: { connectionId: string; placeId: string; placeName: string } | null,
   ) => Promise<RoutineResultDestination | null>;
-  deliveries: (routineId: string) => Promise<RoutineResultDelivery[]>;
-  resend: (runId: string) => Promise<void>;
+  deliveries?: (routineId: string) => Promise<RoutineResultDelivery[]>;
+  resend?: (runId: string) => Promise<void>;
 }
 
 export interface RoutinesPort {
   ownerId: string;
-  /** The word the editor reads in its placeholder: "Describe what this agent should do." */
   ownerNoun: "agent" | "channel";
-  /**
-   * Whether the host keeps what a routine does at a spent plan: this computer's host, and a remote
-   * host through `events-v1`. The released schedule routes drop the field.
-   */
   limitPolicy: boolean;
-  /**
-   * Whether the host keeps what a routine does with a run that came due while OpenBot was closed:
-   * this computer's host, and a remote host with `routine-recovery-v1`. `events-v1` drops the field.
-   */
   missedPolicy: boolean;
-  /**
-   * Whether the host saves a one-time schedule. Only this computer's host does: the released Team
-   * API cannot carry the `once` kind, so a remote host hides such routines.
-   */
   onceSchedule: boolean;
+  runIn: boolean;
+  routineCards?: boolean | undefined;
+  checkScripts: boolean;
+  endTimes: boolean;
+  endTimeInSave?: boolean;
   list: () => Promise<RoutineEditorRecord[]>;
   listRuns: (routineId: string, limit: number) => Promise<RoutineRunFields[]>;
   save: (input: RoutineSaveInput) => Promise<RoutineSaveResult>;
   remove: (routineId: string) => Promise<void>;
   test: (routineId: string) => Promise<void>;
-  /** Only for an agent on this computer that allows local scripts. */
+  removeCheckScript?: (routineId: string) => Promise<void>;
+  setEndTime?: (routineId: string, endsAt: string | null) => Promise<void>;
   runCommand?: (routineId: string) => Promise<string>;
   subscribe: (reload: () => void) => () => void;
-  /** Webhook triggers and activity, for a host with event support. */
   events?: { owner: EventRoutineOwner; api: RoutineWebhooksApi };
-  /** Only for an agent on this computer: the released Team API has no routine destinations. */
   results?: RoutineResultsPort;
 }
 
-function agentRoutineResults(agentId: string): RoutineResultsPort {
+export interface RoutineResultsCalls {
+  options: () => Promise<RoutineResultConnectionOption[]>;
+  destination: (input: RoutineResultRoutineInput) => Promise<RoutineResultDestination | null>;
+  setDestination: (input: SetRoutineResultDestinationInput) => Promise<RoutineResultDestination | null>;
+}
+
+function agentRoutineResults(agentId: string, serverId?: string | RoutineResultsCalls): RoutineResultsPort {
+  if (typeof serverId === "object")
+    return {
+      options: () => serverId.options(),
+      destination: (routineId) => serverId.destination({ agentId, routineId }),
+      setDestination: (routineId, destination) => serverId.setDestination({ agentId, routineId, destination }),
+    };
   const api = window.openbot.routineResults;
+  const server = serverId ?? LOCAL_SERVER_ID;
+  const destinations: RoutineResultsPort = {
+    options: () => api.options(server),
+    destination: (routineId) => api.destination({ agentId, routineId }, server),
+    setDestination: (routineId, destination) => api.setDestination({ agentId, routineId, destination }, server),
+  };
+  if (serverId) return destinations;
   return {
-    options: () => api.options(),
-    destination: (routineId) => api.destination({ agentId, routineId }),
-    setDestination: (routineId, destination) => api.setDestination({ agentId, routineId, destination }),
+    ...destinations,
     deliveries: (routineId) => api.deliveries({ agentId, routineId }),
     resend: (runId) => api.resend({ agentId, runId }),
   };
 }
 
-/** The host calls an agent's routines make. The desktop sends them through preload. */
 export type AgentRoutinesApi = Pick<
   OpenBotDesktopApi["agent"],
   "listRoutines" | "listRoutineRuns" | "createRoutine" | "updateRoutine" | "deleteRoutine" | "testRoutine" | "onEvent"
->;
+> &
+  Partial<Pick<OpenBotDesktopApi["agent"], "onSyncChanged">>;
 
-export function agentRoutinesPort(
-  agentId: string,
-  automation = false,
-  localHost = false,
-  api: AgentRoutinesApi = window.openbot.agent,
-): RoutinesPort {
+interface AgentRoutinesOptions {
+  runCommand?: ((input: TestRoutineInput) => Promise<string>) | undefined;
+  localHost?: boolean | undefined;
+  api?: AgentRoutinesApi | undefined;
+  runPlace?: boolean | undefined;
+  resultsServerId?: string | RoutineResultsCalls | undefined;
+  onceSchedule?: boolean | undefined;
+  checkScripts?: boolean | undefined;
+  endTimes?: boolean | undefined;
+  routineCards?: boolean | undefined;
+}
+
+export function agentRoutinesPort(agentId: string, options: AgentRoutinesOptions = {}): RoutinesPort {
+  const { localHost = false, api = window.openbot.agent, runCommand, resultsServerId } = options;
+  const runPlace = localHost || options.runPlace === true;
+  const checkScripts = localHost || options.checkScripts === true;
+  const endTimes = localHost || options.endTimes === true;
+  const results = localHost || resultsServerId ? agentRoutineResults(agentId, resultsServerId) : undefined;
   return {
     ownerId: agentId,
     ownerNoun: "agent",
     limitPolicy: localHost,
     missedPolicy: localHost,
-    onceSchedule: localHost,
+    onceSchedule: localHost || options.onceSchedule === true,
+    runIn: runPlace,
+    routineCards: localHost || options.routineCards === true,
+    checkScripts,
+    endTimes,
     list: () => api.listRoutines(agentId),
     listRuns: (routineId, limit) => api.listRoutineRuns({ agentId, routineId, limit }),
-    save: ({ routineId, name, instruction, active, timezone, schedule, limitPolicy, missedPolicy }) => {
-      const policy = localHost
-        ? { ...(limitPolicy ? { limitPolicy } : {}), ...(missedPolicy ? { missedPolicy } : {}) }
-        : {};
+    endTimeInSave: localHost,
+    save: ({ routineId, name, instruction, active, timezone, schedule, limitPolicy, missedPolicy, runIn, endsAt }) => {
+      const policy = {
+        ...(localHost && limitPolicy ? { limitPolicy } : {}),
+        ...(localHost && missedPolicy ? { missedPolicy } : {}),
+        ...(runPlace && runIn ? { runIn } : {}),
+      };
       return (
         routineId
-          ? api.updateRoutine({ agentId, routineId, name, instruction, active, schedule, ...policy })
-          : api.createRoutine({ agentId, name, instruction, active, timezone, schedule, ...policy })
+          ? api.updateRoutine({
+              agentId,
+              routineId,
+              name,
+              instruction,
+              active,
+              schedule,
+              ...policy,
+              ...(localHost && endsAt !== undefined ? { endsAt } : {}),
+            })
+          : api.createRoutine({
+              agentId,
+              name,
+              instruction,
+              active,
+              timezone,
+              schedule,
+              ...policy,
+              ...(localHost && endsAt ? { endsAt } : {}),
+            })
       ).then((routine) => ({ routine, secret: null }));
     },
     remove: (routineId) => api.deleteRoutine({ agentId, routineId }),
     test: async (routineId) => {
       await api.testRoutine({ agentId, routineId });
     },
-    ...(automation
-      ? { runCommand: (routineId: string) => window.openbot.agent.automationRunCommand({ agentId, routineId }) }
+    ...(checkScripts
+      ? {
+          removeCheckScript: async (routineId: string) => {
+            await api.updateRoutine({ agentId, routineId, checkScript: null });
+          },
+        }
       : {}),
-    ...(localHost ? { results: agentRoutineResults(agentId) } : {}),
-    subscribe: (reload) =>
-      api.onEvent((event) => {
+    ...(endTimes
+      ? {
+          setEndTime: async (routineId: string, endsAt: string | null) => {
+            await api.updateRoutine({ agentId, routineId, endsAt });
+          },
+        }
+      : {}),
+    ...(runCommand ? { runCommand: (routineId: string) => runCommand({ agentId, routineId }) } : {}),
+    ...(results ? { results } : {}),
+    subscribe: (reload) => {
+      const stopEvents = api.onEvent((event) => {
         if (event.type === "routines-changed" && event.agentId === agentId) reload();
-      }),
+      });
+      const stopSync = api.onSyncChanged?.((change) => {
+        const synced = parseSyncName(change.name);
+        if (synced?.base === ROUTINES_SYNC_COLLECTION.name && synced.param === agentId) reload();
+      });
+      return () => {
+        stopEvents();
+        stopSync?.();
+      };
+    },
   };
 }
 
-/** The host calls a channel's routines make. The desktop sends them through preload. */
 export type ChannelRoutinesApi = Pick<
   OpenBotDesktopApi["agent"],
   | "listChannelRoutines"
@@ -154,13 +222,17 @@ export function channelRoutinesPort(
   channelId: string,
   api: ChannelRoutinesApi = window.openbot.agent,
   localHost = false,
+  onceSchedule = localHost,
 ): RoutinesPort {
   return {
     ownerId: channelId,
     ownerNoun: "channel",
     limitPolicy: localHost,
     missedPolicy: localHost,
-    onceSchedule: localHost,
+    onceSchedule,
+    runIn: false,
+    checkScripts: false,
+    endTimes: false,
     list: () => api.listChannelRoutines(channelId),
     listRuns: (routineId, limit) => api.listChannelRoutineRuns({ channelId, routineId, limit }),
     save: ({ routineId, name, instruction, active, timezone, schedule, limitPolicy, missedPolicy }) => {
@@ -184,19 +256,31 @@ export function channelRoutinesPort(
   };
 }
 
-/**
- * Creates a routine port backed by the event API.
- *
- * The event API carries routine records, while the released schedule APIs still own change
- * notifications, the local run command, and the run history of a host without `routine-recovery-v1`.
- * Callers pass the legacy port so that switching to this adapter keeps those views.
- */
 export function eventRoutinesPort(
   owner: EventRoutineOwner,
   api: EventRoutinesApi,
-  legacy: Pick<RoutinesPort, "listRuns" | "subscribe" | "runCommand" | "missedPolicy" | "onceSchedule" | "results">,
+  legacy: Pick<
+    RoutinesPort,
+    | "list"
+    | "listRuns"
+    | "subscribe"
+    | "runCommand"
+    | "missedPolicy"
+    | "onceSchedule"
+    | "runIn"
+    | "routineCards"
+    | "checkScripts"
+    | "removeCheckScript"
+    | "setEndTime"
+    | "endTimeInSave"
+    | "results"
+  >,
 ): RoutinesPort {
   const { runCommand, results } = legacy;
+  const removeCheckScript = legacy.checkScripts && owner.kind === "agent" ? legacy.removeCheckScript : undefined;
+  const checkScripts = removeCheckScript !== undefined;
+  const setEndTime = owner.kind === "agent" ? legacy.setEndTime : undefined;
+  const endTimeInSave = setEndTime !== undefined && legacy.endTimeInSave === true;
   const recoveryRuns = api.listRuns;
   const missedPolicyKept = legacy.missedPolicy || recoveryRuns !== undefined;
   return {
@@ -205,9 +289,16 @@ export function eventRoutinesPort(
     limitPolicy: true,
     missedPolicy: missedPolicyKept,
     onceSchedule: legacy.onceSchedule,
-    list: () => api.listRoutines({ owner }),
-    // The released run routes leave out the records of missed occurrences.
-    // An agent run names its agent so that the history opens the message the run posted.
+    runIn: legacy.runIn,
+    routineCards: legacy.routineCards,
+    checkScripts,
+    endTimes: setEndTime !== undefined,
+    list: checkScripts
+      ? async () => {
+          const [routines, scripted] = await Promise.all([api.listRoutines({ owner }), legacy.list().catch(() => [])]);
+          return withCheckScripts(routines, scripted);
+        }
+      : () => api.listRoutines({ owner }),
     listRuns: recoveryRuns
       ? async (routineId, limit) => {
           const runs = await recoveryRuns({ owner, routineId, limit });
@@ -217,7 +308,20 @@ export function eventRoutinesPort(
         }
       : legacy.listRuns,
     events: { owner, api },
-    save: ({ routineId, name, instruction, active, timezone, schedule, trigger, limitPolicy, missedPolicy }) =>
+    endTimeInSave,
+    save: ({
+      routineId,
+      name,
+      instruction,
+      active,
+      timezone,
+      schedule,
+      trigger,
+      limitPolicy,
+      missedPolicy,
+      runIn,
+      endsAt,
+    }) =>
       api.saveRoutine({
         ...(routineId ? { id: routineId } : {}),
         owner,
@@ -228,11 +332,25 @@ export function eventRoutinesPort(
         trigger: trigger ?? { kind: "schedule", schedule },
         ...(limitPolicy ? { limitPolicy } : {}),
         ...(missedPolicyKept && missedPolicy ? { missedPolicy } : {}),
+        ...(legacy.runIn && runIn ? { runIn } : {}),
+        ...(endTimeInSave && endsAt !== undefined ? { endsAt } : {}),
       }),
     remove: (routineId) => api.deleteRoutine({ id: routineId, owner }),
     test: (routineId) => api.testRoutine({ id: routineId, owner }),
     ...(runCommand ? { runCommand } : {}),
+    ...(removeCheckScript ? { removeCheckScript } : {}),
+    ...(setEndTime ? { setEndTime } : {}),
     ...(results ? { results } : {}),
     subscribe: legacy.subscribe,
   };
+}
+
+function withCheckScripts(routines: EventRoutine[], scripted: RoutineEditorRecord[]): RoutineEditorRecord[] {
+  const scriptOf = new Map(
+    scripted.flatMap(({ id, checkScript }) => (checkScript ? [[id, checkScript] as const] : [])),
+  );
+  return routines.map((routine) => {
+    const checkScript = scriptOf.get(routine.id);
+    return checkScript ? { ...routine, checkScript } : routine;
+  });
 }

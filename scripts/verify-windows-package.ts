@@ -1,11 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { access, lstat, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, lstat, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { FuseV1Options, getCurrentFuseWire } from "@electron/fuses";
-import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
+import { type DynamicRecord, isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
 import { createOpenBotLogger, toLogValue } from "@openbot/logging";
 import { parse as parseYaml } from "yaml";
 import { isMissingFileError } from "../src/backend/file-errors";
@@ -14,9 +14,8 @@ const logger = createOpenBotLogger("verify-windows-package");
 
 const FUSE_DISABLED = 48;
 const FUSE_ENABLED = 49;
+const MICROSOFT_LIBRARY_SIGNERS = ["Microsoft Windows", "Microsoft Corporation"];
 
-// Each launch step ends on a state or an event. This limit only turns a real hang into a clear failure:
-// a slow release runner can need much more time than usual to start the first instance.
 const launchStepLimitMs = 5 * 60_000;
 
 if (process.platform !== "win32") {
@@ -24,7 +23,6 @@ if (process.platform !== "win32") {
 }
 
 const requireUpdateMetadata = process.argv.includes("--require-update-metadata");
-// A tag build signs with `electron-builder.windows-signing.yml`. Local and dry-run builds stay unsigned.
 const requireSignature = process.argv.includes("--require-signature");
 const appPathArgument = process.argv.slice(2).find((argument) => !argument.startsWith("--"));
 const appPath = resolve(appPathArgument ?? "dist/win-unpacked");
@@ -36,26 +34,41 @@ const voiceRuntimeFiles = [
   "sherpa-onnx-c-api.dll",
   "onnxruntime.dll",
   "onnxruntime_providers_shared.dll",
+  "no-arena.cfg",
+  "silero_vad_v5.onnx",
 ];
 const voiceHostPath = resolve(resourcesPath, "app.asar.unpacked/out/main/voice-transcription-host.js");
 const speechHostPath = resolve(resourcesPath, "app.asar.unpacked/out/main/voice-speech-host.js");
+const processLauncherHostPath = resolve(resourcesPath, "app.asar.unpacked/out/main/process-launcher-host.js");
 
 await Promise.all([
   access(executablePath),
   access(resolve(resourcesPath, "app.asar.unpacked/node_modules/effect/package.json")),
   access(resolve(resourcesPath, "app.asar.unpacked/node_modules/effect/dist/index.js")),
+  ...["conpty.node", "conpty_console_list.node"].map((name) =>
+    access(resolve(resourcesPath, "app.asar.unpacked/node_modules/@lydell/node-pty-win32-x64", name)),
+  ),
+  access(
+    resolve(
+      resourcesPath,
+      "app.asar.unpacked/node_modules/@indutny/simple-windows-notifications/prebuilds/win32-x64/@indutny+simple-windows-notifications.node",
+    ),
+  ),
   access(resolve(resourcesPath, "app.asar")),
   access(resolve(resourcesPath, "licenses/Electron-LICENSE")),
   access(resolve(resourcesPath, "licenses/LICENSES.chromium.html")),
   access(resolve(resourcesPath, "licenses/sherpa-onnx-LICENSE")),
   access(resolve(resourcesPath, "licenses/onnxruntime-LICENSE")),
   access(resolve(resourcesPath, "licenses/NVIDIA-Parakeet-TDT-0.6B-v3-LICENSE")),
+  access(resolve(resourcesPath, "licenses/NVIDIA-Parakeet-Unified-EN-0.6B-LICENSE")),
   access(resolve(resourcesPath, "licenses/Underdog-Bark-3.0-Plus-LICENSE")),
   access(resolve(resourcesPath, "licenses/OpenAI-Whisper-LICENSE")),
+  access(resolve(resourcesPath, "licenses/Cohere-Transcribe-LICENSE")),
   access(resolve(resourcesPath, "licenses/Supertone-Supertonic-3-LICENSE")),
   ...voiceRuntimeFiles.map((name) => access(resolve(voiceRuntimePath, name))),
   access(voiceHostPath),
   access(speechHostPath),
+  access(processLauncherHostPath),
   access(resolve(resourcesPath, "remote-desktop-runtime/licenses/Sunshine-GPL-3.0.txt")),
   access(resolve(resourcesPath, "remote-desktop-runtime/licenses/moonlight-web-stream-GPL-3.0.txt")),
   access(resolve(resourcesPath, "remote-desktop-runtime/source-manifest.json")),
@@ -64,6 +77,13 @@ await Promise.all([
   access(resolve(resourcesPath, "remote-desktop-runtime/sources/sunshine-v2026.516.143833-openbot.patch")),
   access(resolve(resourcesPath, "remote-desktop-runtime/sources/moonlight-web-stream-v2.10.0-openbot-source.tar.gz")),
   access(resolve(resourcesPath, "remote-desktop-runtime/sources/moonlight-web-stream-v2.10.0-openbot.patch")),
+  access(
+    resolve(
+      resourcesPath,
+      "remote-desktop-runtime/sources/webrtc-rs-c9675e222245e95c056e2dcc0195fb076ffa9b89-openbot-source.tar.gz",
+    ),
+  ),
+  access(resolve(resourcesPath, "remote-desktop-runtime/sources/webrtc-rs-0.17.1-openbot.patch")),
   access(resolve(resourcesPath, "remote-desktop-runtime/win32/x64/sunshine.exe")),
   access(resolve(resourcesPath, "remote-desktop-runtime/win32/x64/web-server.exe")),
   access(resolve(resourcesPath, "remote-desktop-runtime/win32/x64/streamer.exe")),
@@ -78,17 +98,25 @@ await Promise.all([
   access(resolve(resourcesPath, "cua-driver/win32/x64/cua-driver.exe")),
   access(resolve(resourcesPath, "cua-driver/win32/x64/LICENSE.md")),
 ]);
-// Only this platform's driver ships, so a shared `extraResources` entry is a loud failure.
 await Promise.all(["darwin", "linux"].map((name) => assertAbsent(resolve(resourcesPath, "cua-driver", name))));
 await Promise.all(["codex", "claude", "grok"].map((name) => assertAbsent(resolve(resourcesPath, name))));
 await assertAbsent(resolve(resourcesPath, "cloudflared"));
 await assertAbsent(resolve(resourcesPath, "app.asar.unpacked/node_modules/@anthropic-ai/claude-agent-sdk-win32-x64"));
 
-// The Parakeet, Bark, Whisper and Supertonic models are downloaded on demand.
 if (
-  ["voice/model", "voice/bark-3.0-plus-int8", "voice/whisper-turbo-int8", "voice/supertonic-3-int8"].some((path) =>
-    existsSync(resolve(resourcesPath, path)),
-  ) ||
+  [
+    "voice/model",
+    "voice/parakeet-unified-en-0.6b-int8",
+    "voice/bark-3.0-plus-int8",
+    "voice/whisper-turbo-int8",
+    "voice/cohere-transcribe-14-lang-int8",
+    "voice/parakeet-ultra-int8",
+    "voice/qwen3-asr-0.6b-int8-2026-03-25",
+    "voice/sense-voice-small-int8-2024-07-17",
+    "voice/zipformer-thai-2024-06-20",
+    "voice/lomasub-open-int8",
+    "voice/supertonic-3-int8",
+  ].some((path) => existsSync(resolve(resourcesPath, path))) ||
   ["encoder.int8.onnx", "turbo-encoder.int8.onnx", "vocoder.int8.onnx"].some((name) =>
     existsSync(resolve(voiceRuntimePath, name)),
   )
@@ -144,19 +172,23 @@ const ownExecutables = [
   ),
 ];
 if (requireSignature) {
-  // An installed signed build accepts an update only from this publisher, so every executable must
-  // carry the name that app-update.yml gives to the updater.
   const metadata = updateMetadata === null ? null : parseYaml(updateMetadata);
   const publisherNames = isDynamicRecord(metadata) ? metadata.publisherName : undefined;
   if (!Array.isArray(publisherNames) || publisherNames.length !== 1 || !isString(publisherNames[0])) {
     throw new Error("app-update.yml must name exactly one publisher.");
   }
   const publisherName = publisherNames[0];
-  for (const path of [...ownExecutables, resolve(resourcesPath, "cua-driver/win32/x64/cua-driver.exe")]) {
-    verifyAuthenticode(path, "Valid", publisherName);
-  }
+  const signatureProblems = [
+    ...[...ownExecutables, resolve(resourcesPath, "cua-driver/win32/x64/cua-driver.exe")].map((path) =>
+      signatureProblem(path, [publisherName]),
+    ),
+    ...(await nativeLibraries(appPath)).map((path) =>
+      signatureProblem(path, [publisherName, ...MICROSOFT_LIBRARY_SIGNERS]),
+    ),
+  ].filter(isString);
+  if (signatureProblems.length > 0) throw new Error(signatureProblems.join("\n"));
 } else {
-  for (const path of ownExecutables) verifyAuthenticode(path, "NotSigned");
+  for (const path of ownExecutables) verifyUnsigned(path);
 }
 
 const fuses = await getCurrentFuseWire(executablePath);
@@ -198,14 +230,22 @@ async function assertAbsent(path: string): Promise<void> {
   throw new Error(`Provider runtime must not be packaged: ${path}`);
 }
 
+async function nativeLibraries(root: string): Promise<string[]> {
+  const libraries = (await readdir(root, { recursive: true }))
+    .filter((path) => /\.(dll|node)$/i.test(path))
+    .map((path) => resolve(root, path));
+  for (const name of ["ffmpeg.dll", "vk_swiftshader.dll"]) {
+    if (!libraries.includes(resolve(root, name))) throw new Error(`The package has no ${name}.`);
+  }
+  return libraries;
+}
+
 function powerShellLiteral(value: string): string {
   return value.replaceAll("'", "''");
 }
 
 function runWindowsPowerShell(command: string): string {
   const environment = { ...process.env };
-  // GitHub's pwsh runner exports its PowerShell 7 module path. Windows PowerShell
-  // must rebuild its own path so built-in modules such as Security can load.
   delete environment.PSModulePath;
   return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
     encoding: "utf8",
@@ -213,8 +253,17 @@ function runWindowsPowerShell(command: string): string {
   }).trim();
 }
 
-function verifyAuthenticode(path: string, expectedStatus: "NotSigned" | "Valid", publisherName?: string): void {
-  // Windows PowerShell writes the console code page by default, which would garble a non-ASCII name.
+function signatureProblem(path: string, signers: readonly string[]): string | undefined {
+  const signature = readAuthenticode(path);
+  if (signature.Status !== "Valid") {
+    return `Unexpected signature status for ${path}: ${String(signature.Status)} (expected Valid)`;
+  }
+  const subject = String(signature.Subject);
+  if (signers.some((signer) => subject.startsWith(`CN=${signer},`))) return undefined;
+  return `Unexpected signer for ${path}: ${subject} (expected ${signers.map((signer) => `CN=${signer}`).join(" or ")})`;
+}
+
+function readAuthenticode(path: string): DynamicRecord {
   const signature = JSON.parse(
     runWindowsPowerShell(
       "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
@@ -223,13 +272,13 @@ function verifyAuthenticode(path: string, expectedStatus: "NotSigned" | "Valid",
     ),
   );
   if (!isDynamicRecord(signature)) throw new Error(`Signature metadata is invalid for ${path}.`);
-  if (signature.Status !== expectedStatus) {
-    throw new Error(
-      `Unexpected signature status for ${path}: ${String(signature.Status)} (expected ${expectedStatus})`,
-    );
-  }
-  if (publisherName !== undefined && !String(signature.Subject).startsWith(`CN=${publisherName},`)) {
-    throw new Error(`Unexpected signer for ${path}: ${String(signature.Subject)} (expected CN=${publisherName})`);
+  return signature;
+}
+
+function verifyUnsigned(path: string): void {
+  const signature = readAuthenticode(path);
+  if (signature.Status !== "NotSigned") {
+    throw new Error(`Unexpected signature status for ${path}: ${String(signature.Status)} (expected NotSigned)`);
   }
 }
 
@@ -262,18 +311,12 @@ async function verifyLaunch(executable: string): Promise<void> {
   });
 
   try {
-    // Chromium on Windows keeps `lockfile` in userData open while main holds its single-instance lock. A
-    // second instance that starts before that does not forward to the first one: it takes the lock and stays open.
     await waitForFirstInstance(
       launchExit,
       () => pathExists(join(userDataPath, "lockfile")),
       "take its lock",
       () => stderr,
     );
-    // The lock is not enough. The second instance waits about 20 seconds for the first one to answer, and
-    // the answer needs a free main thread; with no answer, Chromium can kill the first instance. Main
-    // answers only after its start, and a launch that stops during the start must fail here. So this
-    // waits until the window has loaded and called main (`trace.ndjson`, see `rendererCalledMain`).
     await waitForFirstInstance(
       launchExit,
       () => rendererCalledMain(userDataPath),
@@ -304,12 +347,9 @@ function terminateProcessTree(pid: number | undefined): void {
   if (pid === undefined) return;
   try {
     execFileSync("taskkill.exe", ["/pid", String(pid), "/t", "/f"], { stdio: "ignore" });
-  } catch {
-    // The application can finish before taskkill reads the process tree.
-  }
+  } catch {}
 }
 
-/** Waits for a state of the first instance. It fails immediately when the first instance exits. */
 async function waitForFirstInstance(
   launchExit: Promise<never>,
   reached: () => Promise<boolean>,
@@ -343,11 +383,6 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Whether the window of the first instance has called main. The renderer asks main for `getAppInfo` when
- * it mounts (src/renderer/src/platform.tsx), main records each trusted call in `logs/trace.ndjson`
- * (`setIpcCallObserver` in src/main/index.ts), and a main-thread timer writes the line about one second later.
- */
 async function rendererCalledMain(userDataPath: string): Promise<boolean> {
   try {
     return (await readFile(join(userDataPath, "logs", "trace.ndjson"), "utf8")).includes('"kind":"ipc"');
@@ -381,8 +416,6 @@ async function verifySecondInstanceExits(
   });
   const stop = new AbortController();
   try {
-    // The second instance exits only after the first one accepts its arguments. A busy first instance
-    // accepts them later, so this waits for the exit and not for a fixed time.
     const result = await Promise.race([
       new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
         second.once("exit", (code, signal) => resolveExit({ code, signal }));

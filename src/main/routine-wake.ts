@@ -1,16 +1,12 @@
-/**
- * Holds routines while the computer sleeps, and starts them again only when the network is back.
- * A routine that fires in the first seconds after a wake runs before Wi-Fi joins and fails.
- */
 export interface RoutineWakeOptions {
   routines: { suspendRoutines(): void; resumeRoutines(): void };
   isOnline: () => boolean;
   pollMs?: number;
-  /** Consecutive online reads before routines resume. One read can be true before the link is up. */
   onlineReads?: number;
-  /** Routines resume after this even when the computer stays offline, so they never stay held. */
   maxWaitMs?: number;
 }
+
+const LOST_RESUME_MS = 10 * 60_000;
 
 export class RoutineWake {
   readonly #routines: RoutineWakeOptions["routines"];
@@ -18,7 +14,7 @@ export class RoutineWake {
   readonly #pollMs: number;
   readonly #onlineReads: number;
   readonly #maxWaitMs: number;
-  #poll: NodeJS.Timeout | null = null;
+  #timer: NodeJS.Timeout | undefined;
 
   constructor(options: RoutineWakeOptions) {
     this.#routines = options.routines;
@@ -31,27 +27,40 @@ export class RoutineWake {
   suspend(): void {
     this.dispose();
     this.#routines.suspendRoutines();
+    this.#schedule(LOST_RESUME_MS, () => this.#resumeWhenOnline(this.#lostResumeWaitMs()));
   }
 
   resume(): void {
+    this.#resumeWhenOnline(this.#maxWaitMs);
+  }
+
+  #lostResumeWaitMs(): number {
+    return process.platform === "darwin" ? Number.POSITIVE_INFINITY : this.#maxWaitMs;
+  }
+
+  #resumeWhenOnline(maxWaitMs: number): void {
     this.dispose();
-    const deadline = Date.now() + this.#maxWaitMs;
+    const deadline = performance.now() + maxWaitMs;
     let reads = 0;
     const check = () => {
       reads = this.#isOnline() ? reads + 1 : 0;
-      if (reads >= this.#onlineReads || Date.now() >= deadline) {
-        this.#poll = null;
+      if (reads >= this.#onlineReads || performance.now() >= deadline) {
+        this.#timer = undefined;
         this.#routines.resumeRoutines();
         return;
       }
-      this.#poll = setTimeout(check, this.#pollMs);
-      this.#poll.unref?.();
+      this.#schedule(this.#pollMs, check);
     };
     check();
   }
 
+  #schedule(delay: number, callback: () => void): void {
+    this.#timer = setTimeout(callback, delay);
+    this.#timer.unref?.();
+  }
+
   dispose(): void {
-    if (this.#poll) clearTimeout(this.#poll);
-    this.#poll = null;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
   }
 }

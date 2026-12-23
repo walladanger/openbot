@@ -1,12 +1,11 @@
 import { ONE_TIME_CODE_ALPHABET, ONE_TIME_CODE_LENGTH } from "@openbot/contracts/validation";
-import { Input } from "@openbot/ui";
+import { Check, Input } from "@openbot/ui";
 import { prefersReducedMotion } from "@openbot/ui/utils";
 import { createEffect, createMemo, createSignal, createUniqueId, For, flush, Show, untrack } from "solid-js";
 import { useText } from "../../text";
 
 export type OtpInputStatus = "idle" | "verifying" | "error" | "success";
 
-/** `compact` fits the slots to the width of a card and puts them and the message at its start. */
 export type OtpInputSize = "default" | "compact";
 
 interface OtpInputProps {
@@ -33,15 +32,14 @@ export function OtpInput(props: OtpInputProps) {
   const groupAt = () => Math.ceil(length() / 2);
   const inputId = `openbot-otp-${createUniqueId()}`;
   const messageId = `${inputId}-message`;
-  const initialSlots = toSlots(untrack(() => props.value));
+  const incomingSlots = () => toSlots(props.value);
+  const initialSlots = untrack(incomingSlots);
   const [slots, setSlots] = createSignal(initialSlots);
   const [active, setActive] = createSignal(firstEmptySlot(initialSlots));
   const [focused, setFocused] = createSignal(false);
   let inputElement: HTMLInputElement | undefined;
   let slotsElement: HTMLDivElement | undefined;
   let composing = false;
-  // An IME can still change composed text, so a code that it completes is
-  // submitted at `compositionend`, not before.
   let completeAfterComposition = false;
 
   const status = () => props.status ?? "idle";
@@ -62,26 +60,22 @@ export function OtpInput(props: OtpInputProps) {
   );
 
   createEffect(
-    () => props.value,
-    (value) => {
-      const incoming = sanitize(value);
-      if (incoming === untrack(() => slots().join(""))) return;
-      const next = toSlots(incoming);
+    () => {
+      const next = incomingSlots();
+      const current = untrack(slots);
+      if (next.length !== current.length || next.join("") !== current.join("")) return next;
+    },
+    (next) => {
+      if (!next) return;
       setSlots(next);
       setActive(firstEmptySlot(next));
     },
   );
 
-  // The native input keeps the code as its value. iOS and Android autofill and
-  // keyboard suggestions read and replace that value, and a soft keyboard that
-  // sends no key name edits it in place. An IME owns the value while it
-  // composes, so the copy waits for `compositionend`. A masked code is a
-  // browser secret: its field is cleared after each input, so the DOM never
-  // holds it.
-  createEffect(
-    () => slots().join(""),
-    () => syncNativeValue(),
-  );
+  const nativeValue = () => (props.masked ? "" : slots().join(""));
+  createEffect(nativeValue, (value) => {
+    syncNativeValue(value);
+  });
 
   createEffect(
     () => status(),
@@ -145,8 +139,7 @@ export function OtpInput(props: OtpInputProps) {
     setActive(Math.min(index, length() - 1));
   }
 
-  function syncNativeValue(): void {
-    const value = props.masked ? "" : slots().join("");
+  function syncNativeValue(value = nativeValue()): void {
     if (!inputElement || composing || inputElement.value === value) return;
     inputElement.value = value;
     inputElement.setSelectionRange(value.length, value.length);
@@ -167,35 +160,26 @@ export function OtpInput(props: OtpInputProps) {
       syncNativeValue();
       return;
     }
-    // Android keyboards send `Unidentified` keydown events, so one typed
-    // character or a backspace arrives here and edits the active slot.
     const typed = event.inputType === "insertText" && !event.isComposing ? sanitize(event.data ?? "") : "";
     if (typed.length === 1) {
       insert(typed);
     } else if (event.inputType === "deleteContentBackward") {
       backspace();
     } else {
-      // Autofill, a suggestion, or IME text: the inserted text can be the full
-      // code, with its hyphen.
       const inserted = sanitize(event.data ?? "");
       if (inserted.length === length()) applyCode(inserted);
       else applyFieldValue(event.currentTarget.value);
     }
-    // The field can hold text that the code drops, such as a hyphen or a
-    // ninth character, and then the slots do not change to start the effect.
     flush();
     syncNativeValue();
   }
 
   function applyFieldValue(raw: string): void {
     const value = sanitize(raw);
-    // A masked field holds only the text of this input.
     if (props.masked) {
       insert(value, 0);
       return;
     }
-    // The field does not show empty slots, so text that adds no code
-    // character, such as a hyphen, must not move the characters after one.
     if (value !== slots().join("")) applyCode(value);
   }
 
@@ -241,7 +225,7 @@ export function OtpInput(props: OtpInputProps) {
     }
     if (event.key === "ArrowRight") {
       event.preventDefault();
-      setActive((index) => Math.min(index + 1, length() - 1));
+      setActive((index) => Math.min(index + 1, lastReachableSlot()));
       return;
     }
     if (event.key === "Home") {
@@ -251,7 +235,7 @@ export function OtpInput(props: OtpInputProps) {
     }
     if (event.key === "End") {
       event.preventDefault();
-      setActive(length() - 1);
+      setActive(lastReachableSlot());
     }
   }
 
@@ -260,7 +244,7 @@ export function OtpInput(props: OtpInputProps) {
     event.preventDefault();
     const slot = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-otp-index]") : null;
     const requested = slot ? Number.parseInt(slot.dataset.otpIndex ?? "0", 10) : slotIndexAtX(event.clientX);
-    setActive(Math.min(Math.max(Number.isFinite(requested) ? requested : 0, 0), length() - 1));
+    setActive(Math.min(Math.max(Number.isFinite(requested) ? requested : 0, 0), lastReachableSlot()));
     inputElement?.focus();
   }
 
@@ -281,13 +265,6 @@ export function OtpInput(props: OtpInputProps) {
 
   return (
     <div class="otp-input" data-status={status()} data-size={props.size ?? "default"}>
-      {/*
-        The slot characters below are loose text in the accessibility tree.
-        Naming this group is what lets both consumers tell what they are:
-        assistive tech announces the context, and `dev:automation` recognizes
-        the subtree whose text and control values it must not print into an
-        agent transcript.
-      */}
       <fieldset
         class="otp-input-fieldset"
         aria-label={t("account.otp.entry")}
@@ -363,9 +340,7 @@ export function OtpInput(props: OtpInputProps) {
             aria-live={status() === "error" ? "assertive" : "polite"}
           >
             <Show when={status() === "success"}>
-              <svg class="otp-input-success" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M5 13l4 4L19 7" />
-              </svg>
+              <Check class="otp-input-success" />
             </Show>
             {content()}
           </p>
@@ -388,8 +363,12 @@ export function OtpInput(props: OtpInputProps) {
     return Array.from({ length: length() }, (_, index) => characters[index] ?? "");
   }
 
+  function lastReachableSlot(): number {
+    return Math.min(slots().findLastIndex(Boolean) + 1, length() - 1);
+  }
+
   function firstEmptySlot(slots: string[]): number {
     const index = slots.findIndex((character) => !character);
-    return index === -1 ? length() - 1 : index;
+    return index === -1 ? slots.length - 1 : index;
   }
 }

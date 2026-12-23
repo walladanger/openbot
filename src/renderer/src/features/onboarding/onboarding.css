@@ -78,17 +78,10 @@
   line-height: 1.45;
 }
 
-.onboarding-computer-visual svg {
-  display: block;
-  width: 100%;
-  height: auto;
-  overflow: visible;
-}
-
 .onboarding-provider {
   width: min(100%, 480px);
   margin-top: 26px;
-  text-align: left;
+  text-align: start;
 }
 
 .onboarding-provider .provider-picker-standalone {
@@ -111,237 +104,6 @@
   color: var(--openbot-text-muted);
 }
 
-.onboarding-computer-visual {
-  position: relative;
-  width: min(100%, 400px);
-  margin-top: 20px;
-}
-
-.onboarding-computer-stop-mist,
-.onboarding-computer-highlight-start {
-  stop-color: var(--openbot-onboarding-desktop-mist);
-}
-
-.onboarding-computer-stop-blue,
-.onboarding-computer-highlight-end {
-  stop-color: var(--openbot-onboarding-desktop-blue);
-}
-
-.onboarding-computer-stop-indigo {
-  stop-color: var(--openbot-onboarding-desktop-indigo);
-}
-
-.onboarding-computer-highlight-start {
-  stop-opacity: 0.92;
-}
-
-.onboarding-computer-highlight-end {
-  stop-opacity: 0;
-}
-
-.onboarding-computer-desktop {
-  stroke: var(--openbot-paper-border);
-  stroke-width: 1;
-  filter: drop-shadow(0 16px 22px var(--openbot-shadow-popover-ambient));
-}
-
-.onboarding-computer-desktop-highlight {
-  pointer-events: none;
-}
-
-.onboarding-computer-desktop-beam {
-  fill: var(--openbot-onboarding-desktop-mist);
-  opacity: 0.16;
-  pointer-events: none;
-}
-
-.onboarding-computer-window-shadow {
-  fill: var(--openbot-shadow-dialog);
-  opacity: 0.46;
-}
-
-.onboarding-computer-window {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: onboarding-computer-window-drag 4.6s var(--openbot-ease-in-out) infinite;
-}
-
-.onboarding-computer-window-body {
-  fill: var(--openbot-onboarding-window);
-  stroke: var(--openbot-paper-border);
-  stroke-width: 1;
-}
-
-.onboarding-computer-window-bar,
-.onboarding-computer-window-bar-fill {
-  fill: var(--openbot-paper-text-muted);
-  opacity: 0.24;
-}
-
-.onboarding-computer-window-bar {
-  stroke: var(--openbot-paper-border);
-  stroke-width: 1;
-}
-
-.onboarding-computer-window-pane {
-  fill: var(--openbot-paper-text-dim);
-  opacity: 0.18;
-}
-
-.onboarding-computer-window-card {
-  fill: var(--openbot-paper-text-dim);
-  opacity: 0.24;
-}
-
-.onboarding-computer-window-line {
-  fill: var(--openbot-paper-text-dim);
-  opacity: 0.54;
-}
-
-.onboarding-computer-window-line-short {
-  opacity: 0.44;
-}
-
-.onboarding-computer-dot-danger {
-  fill: var(--openbot-danger);
-}
-
-.onboarding-computer-dot-warning {
-  fill: var(--openbot-warning);
-}
-
-.onboarding-computer-dot-success {
-  fill: var(--openbot-success);
-}
-
-.onboarding-computer-cursor {
-  transform-box: fill-box;
-  transform-origin: 0 0;
-  animation: onboarding-computer-cursor-drag 4.6s var(--openbot-ease-in-out) infinite;
-}
-
-.onboarding-computer-cursor path {
-  fill: var(--openbot-paper-text);
-  stroke: var(--openbot-onboarding-window);
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.8;
-  filter: drop-shadow(0 2px 3px var(--openbot-shadow-popover-ambient));
-  paint-order: stroke fill;
-}
-
-.onboarding-computer-avatar {
-  position: absolute;
-  z-index: 1;
-  top: 40%;
-  left: 73%;
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  pointer-events: none;
-  animation: onboarding-computer-avatar-drag 4.6s var(--openbot-ease-in-out) infinite;
-}
-
-.onboarding-computer-avatar .agent-avatar {
-  width: 34px;
-  height: 34px;
-}
-
-.onboarding-computer-avatar .agent-avatar > svg {
-  width: 128%;
-  height: 128%;
-  filter: drop-shadow(0 2px 4px var(--openbot-shadow-popover-ambient));
-}
-
-@keyframes onboarding-computer-window-drag {
-  0%,
-  34% {
-    transform: translate(0, 0);
-  }
-
-  56%,
-  78% {
-    transform: translate(18px, 8px);
-  }
-
-  100% {
-    transform: translate(0, 0);
-  }
-}
-
-@keyframes onboarding-computer-cursor-drag {
-  0%,
-  8% {
-    opacity: 0;
-    transform: translate(352px, 190px) scale(0.68);
-  }
-
-  18%,
-  32% {
-    opacity: 1;
-    transform: translate(282px, 72px) scale(0.76);
-  }
-
-  38% {
-    opacity: 1;
-    transform: translate(282px, 72px) scale(0.71);
-  }
-
-  56%,
-  70% {
-    opacity: 1;
-    transform: translate(300px, 80px) scale(0.71);
-  }
-
-  78% {
-    opacity: 1;
-    transform: translate(300px, 80px) scale(0.76);
-  }
-
-  92%,
-  100% {
-    opacity: 0;
-    transform: translate(352px, 190px) scale(0.68);
-  }
-}
-
-@keyframes onboarding-computer-avatar-drag {
-  0%,
-  8% {
-    opacity: 0;
-    transform: translate(68px, 112px) scale(0.88);
-  }
-
-  18%,
-  32% {
-    opacity: 1;
-    transform: translate(0, 0) scale(1);
-  }
-
-  38% {
-    opacity: 1;
-    transform: translate(0, 0) scale(0.94);
-  }
-
-  56%,
-  70% {
-    opacity: 1;
-    transform: translate(18px, 8px) scale(0.94);
-  }
-
-  78% {
-    opacity: 1;
-    transform: translate(18px, 8px) scale(1);
-  }
-
-  92%,
-  100% {
-    opacity: 0;
-    transform: translate(68px, 112px) scale(0.88);
-  }
-}
-
 .onboarding-error {
   width: min(100%, 480px);
   margin: 12px 0 0;
@@ -356,10 +118,6 @@
   display: grid;
   gap: var(--openbot-space-2);
   margin-top: 22px;
-}
-
-.onboarding-screen[data-step="computer"] .onboarding-actions {
-  margin-top: 16px;
 }
 
 .onboarding-actions .ui-button {
@@ -392,21 +150,6 @@
   .onboarding-description {
     font-size: var(--openbot-text-md);
   }
-
-  .onboarding-computer-visual {
-    width: min(100%, 320px);
-    margin-top: 16px;
-  }
-
-  .onboarding-computer-avatar {
-    width: 30px;
-    height: 30px;
-  }
-
-  .onboarding-computer-avatar .agent-avatar {
-    width: 30px;
-    height: 30px;
-  }
 }
 
 @media (max-width: 460px) {
@@ -418,40 +161,15 @@
     grid-column: 3;
     justify-self: start;
   }
-
-  .onboarding-computer-visual {
-    width: min(100%, 320px);
-    margin-top: 14px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .onboarding-progress span,
-  .onboarding-computer-window,
-  .onboarding-computer-cursor,
-  .onboarding-computer-avatar {
+  .onboarding-progress span {
     animation: none;
     transition: none;
   }
-
-  .onboarding-computer-window {
-    transform: translate(18px, 8px);
-  }
-
-  .onboarding-computer-cursor {
-    opacity: 1;
-    transform: translate(300px, 80px) scale(0.76);
-  }
-
-  .onboarding-computer-avatar {
-    opacity: 1;
-    transform: translate(18px, 8px);
-  }
 }
 
-/* The OpenCode note sits outside the list, so the list lets it through and its first and last rows
-   round their own corners instead of relying on the clip. The first run and the setup dialog both
-   show the note; without the row as its containing block, it points at a different row. */
 :is(.onboarding-provider, .setup-local-content) .provider-picker-list {
   overflow: visible;
 }
@@ -478,84 +196,18 @@
   position: relative;
 }
 
-/* Drawn like the drag hint of the macOS installer: a note, then a thin arrow into the row. */
-.provider-picker-callout {
-  position: absolute;
-  right: calc(100% + 10px);
-  bottom: 50%;
-  width: 150px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  color: var(--openbot-onboarding-desktop-indigo);
-  pointer-events: none;
-  animation: provider-picker-callout-in 420ms cubic-bezier(0.23, 1, 0.32, 1) both;
-}
-
-.provider-picker-callout-title {
-  font-size: var(--openbot-text-md);
-  font-weight: 620;
-  line-height: 18px;
-}
-
-.provider-picker-callout-detail {
-  color: var(--openbot-text-muted);
-  font-size: var(--openbot-text-sm);
-  line-height: 16px;
-}
-
-.provider-picker-callout-arrow {
-  width: 92px;
-  height: 40px;
-  align-self: flex-end;
-  margin-top: 2px;
-  /* The note ends at the middle of its target; this puts the arrowhead (y 30 of 40) there too. */
-  margin-bottom: -10px;
-}
-
-@keyframes provider-picker-callout-in {
-  from {
-    opacity: 0;
-  }
-}
-
-/* The same note on the right of the list, for "More providers": the text aligns right and the
-   arrow is mirrored to point left. */
-.provider-picker-callout-end {
-  right: auto;
-  left: calc(100% + 10px);
-  align-items: flex-end;
-  text-align: right;
-}
-
-.provider-picker-callout-end .provider-picker-callout-arrow {
-  align-self: flex-start;
+:is(.setup-route-arrow, .first-run-choice-row-chevron):dir(rtl) {
   transform: scaleX(-1);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .provider-picker-callout {
-    animation: none;
-  }
-}
-
-/* No room beside the list: the row's own description says the same. */
-@media (max-width: 860px) {
-  .provider-picker-callout {
-    display: none;
-  }
-}
-
-/* The setup dialog is 620px wide, and a note needs 160px on each side of it. */
-@media (max-width: 960px) {
-  .setup-local-content .provider-picker-callout {
-    display: none;
-  }
-}
-
-/* The provider step of a joined server covers the window, over the rail and the sidebar. */
 .server-onboarding-screen {
   position: fixed;
+}
+
+.server-onboarding-screen .ui-button.onboarding-next:disabled {
+  background: var(--openbot-hover);
+  color: var(--openbot-text-muted);
+  opacity: 1;
 }
 
 .server-onboarding-close {
@@ -565,17 +217,10 @@
   -webkit-app-region: no-drag;
 }
 
-/* The first question of first run. The team rises in from the sides to the large agent in the
-   middle; the two answers are rows of one grouped list. */
-
 .first-run-screen[data-step="choose"] .onboarding-shell {
   width: min(100%, 960px);
 }
 
-/* First run changes steps in a view transition (`first-run-transition.ts`). The old step blurs and
-   fades out while the next one comes into focus in the same place; the progress and the actions
-   move to their new place. Opening the app blurs the setup screen away into
-   the app. The motion stays small: blur and fade carry the change, not travel. */
 .first-run-screen .onboarding-shell > .onboarding-step {
   view-transition-name: first-run-step;
 }
@@ -589,16 +234,16 @@
 }
 
 ::view-transition-group(first-run-step),
+::view-transition-group(first-run-team),
 ::view-transition-group(first-run-progress),
 ::view-transition-group(first-run-actions) {
   animation-duration: 440ms;
   animation-timing-function: var(--openbot-ease-out);
 }
 
-/* The steps are not the same width. Each image keeps its own size in the middle, so none stretches. */
 ::view-transition-old(first-run-step),
 ::view-transition-new(first-run-step) {
-  inset-inline-start: 50%;
+  left: 50%;
   inline-size: auto;
   translate: -50% 0;
 }
@@ -611,7 +256,6 @@ html:active-view-transition-type(step)::view-transition-new(first-run-step) {
   animation: first-run-step-in 440ms var(--openbot-ease-out) 40ms both;
 }
 
-/* The live dots animate their own width, so the old picture of them is not needed. */
 ::view-transition-old(first-run-progress):not(:only-child) {
   animation: none;
   opacity: 0;
@@ -626,7 +270,6 @@ html:active-view-transition-type(step)::view-transition-new(first-run-step) {
   animation: first-run-step-rise 440ms var(--openbot-ease-out) 40ms both;
 }
 
-/* The buttons change their labels in place, so the old ones blur away under the new ones. */
 ::view-transition-old(first-run-actions),
 ::view-transition-old(first-run-progress):only-child {
   animation: first-run-blur-out 220ms var(--openbot-ease-out) both;
@@ -707,6 +350,7 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   justify-content: center;
   gap: var(--openbot-space-3);
   margin-bottom: 40px;
+  view-transition-name: first-run-team;
 }
 
 .first-run-choice-avatar {
@@ -796,7 +440,7 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   gap: var(--openbot-space-3);
   border-radius: 0;
   padding: var(--openbot-space-3) var(--openbot-space-4);
-  text-align: left;
+  text-align: start;
   white-space: normal;
 }
 
@@ -822,16 +466,25 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   font-weight: var(--openbot-weight-medium);
 }
 
-.first-run-choice-logos {
+.first-run-existing-mark {
+  --server-plush-logo-size: 32px;
+  flex: none;
   display: flex;
-  gap: 6px;
 }
 
-.first-run-choice-logo {
-  width: 16px;
-  height: 16px;
-  overflow: visible;
-  fill: var(--openbot-provider-current);
+.first-run-existing-mark .server-rail-logo {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--openbot-radius-md);
+}
+
+.first-run-choice-rows.first-run-existing-servers {
+  max-height: 330px;
+  overflow-y: auto;
+}
+
+.first-run-choice-rows.first-run-existing-new {
+  margin-top: var(--openbot-space-3);
 }
 
 .first-run-choice-row-chevron {
@@ -841,11 +494,6 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   color: var(--openbot-text-dim);
 }
 
-.first-run-choice-reason {
-  margin-top: var(--openbot-space-3);
-}
-
-/* The product analytics choice is the last line of the answer list, lighter than the answers. */
 .first-run-choice-improve {
   position: relative;
   display: flex;
@@ -853,7 +501,7 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   gap: var(--openbot-space-2);
   border-top: 1px solid var(--openbot-border-grouped);
   padding: var(--openbot-space-3) var(--openbot-space-4);
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -872,11 +520,23 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   font-weight: var(--openbot-weight-medium);
 }
 
-/* Three of the team rise beside the title line, which is short, so they never cover the detail. */
+.first-run-choice-improve[data-swapped] .first-run-choice-improve-title {
+  display: inline-block;
+  animation: first-run-improve-swap var(--text-swap-dur) var(--text-swap-ease) both;
+}
+
+@keyframes first-run-improve-swap {
+  from {
+    opacity: 0;
+    filter: blur(var(--text-swap-blur));
+    translate: 0 var(--text-swap-translate-y);
+  }
+}
+
 .first-run-choice-improve-pop {
   position: absolute;
   top: var(--openbot-space-2);
-  right: var(--openbot-space-4);
+  inset-inline-end: var(--openbot-space-4);
   display: flex;
   align-items: flex-end;
   gap: var(--openbot-space-1);
@@ -964,18 +624,15 @@ html:active-view-transition-type(open)::view-transition-new(*) {
     animation: none;
   }
 
-  /* The title still says thanks, and the toast still shows. */
   .first-run-choice-improve-pop {
     display: none;
   }
+
+  .first-run-choice-improve[data-swapped] .first-run-choice-improve-title {
+    animation: none;
+  }
 }
 
-/*
- * The agents of the first screen and of the splash watch the pointer with their eyes (see
- * `followPointer`). A hovered agent grows a little and a pressed one squeezes, then both spring back.
- * The `scale` property leaves `transform` and `translate` to the arc and to the jumps. On the splash
- * the hover is on the member, which stays still: a jump under a still pointer must not start it.
- */
 @media (prefers-reduced-motion: no-preference) {
   .first-run-choice-avatar,
   .first-run-launch-avatar {
@@ -1016,11 +673,6 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   }
 }
 
-/*
- * While first run waits to open the app, a splash covers it. The team from the first screen stands
- * in the same arc and jumps in a slow wave, one agent after the other. The scribble under the team
- * fills with the download; a wait with no percent draws and erases it.
- */
 .first-run-launch {
   --first-run-launch-accent: var(--openbot-logo-production);
   position: absolute;
@@ -1065,7 +717,6 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   height: 52px;
 }
 
-/* The same arc as the team on the first screen. */
 .first-run-launch-member:nth-child(1),
 .first-run-launch-member:nth-child(7) {
   translate: 0 24px;
@@ -1135,6 +786,10 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   font-size: var(--openbot-text-md);
 }
 
+.first-run-launch-cancel {
+  -webkit-app-region: no-drag;
+}
+
 @media (max-width: 760px) {
   .first-run-launch-team {
     gap: var(--openbot-space-1-5);
@@ -1182,7 +837,6 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   }
 }
 
-/* A short jump, then a rest, so the wave reads as one team and not as noise. */
 @keyframes first-run-launch-hop {
   0%,
   36%,
@@ -1203,7 +857,6 @@ html:active-view-transition-type(open)::view-transition-new(*) {
   }
 }
 
-/* The read error reuses the sign-in screen; its one secondary action sits under the primary button. */
 .setup-read-error-actions {
   justify-content: center;
   margin-top: var(--openbot-space-3);

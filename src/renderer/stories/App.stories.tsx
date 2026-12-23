@@ -1,12 +1,27 @@
-import type { AgentEvent } from "@openbot/contracts/ipc";
+import { OPENCODE_DEFAULT_FREE_MODEL } from "@openbot/contracts/agent-providers";
+import type { AgentEvent, WorkflowNode } from "@openbot/contracts/ipc";
 import type { ServerView } from "@openbot/ui/features/servers/ServerMenu";
+import { currentText } from "@openbot/ui/text";
 import { onCleanup } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { App } from "../src/App";
-import { LEFT_PANEL_COLLAPSED_STORAGE_KEY, SERVER_VIEW_STORAGE_KEY } from "../src/layout-constants";
+import { LANGUAGE_STEP_STORAGE_KEY } from "../src/features/onboarding/language-step";
+import {
+  LEFT_PANEL_COLLAPSED_STORAGE_KEY,
+  RAIL_PINS_STORAGE_KEY,
+  SERVER_VIEW_STORAGE_KEY,
+} from "../src/layout-constants";
 import { createMockOpenBot, type MockOpenBotOptions } from "../src/preview/mock-openbot";
 import { OpenBotPlayground } from "../src/preview/OpenBotPlayground";
-import { STORY_AGENT_STATUS, STORY_AGENT_SUMMARIES, STORY_APP_INFO, STORY_SERVERS } from "./fixtures";
+import {
+  STORY_AGENT_STATUS,
+  STORY_AGENT_SUMMARIES,
+  STORY_APP_INFO,
+  STORY_MODELS,
+  STORY_SERVERS,
+  STORY_UPDATE_STATUS,
+} from "./fixtures";
+import { MANY_AGENTS } from "./marketplace-story-support";
 
 const [storyLocalServer, storyRemoteServer] = STORY_SERVERS;
 if (!storyLocalServer || !storyRemoteServer) throw new Error("Story server fixtures need a local and a remote server.");
@@ -22,10 +37,10 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** Sets one stored layout value for the story, and puts the old value back when the story ends. */
-function useStoredLayoutValue(key: string, value: string): void {
+function useStoredLayoutValue(key: string, value: string | null): void {
   const previous = window.localStorage.getItem(key);
-  window.localStorage.setItem(key, value);
+  if (value === null) window.localStorage.removeItem(key);
+  else window.localStorage.setItem(key, value);
   onCleanup(() => {
     if (previous === null) window.localStorage.removeItem(key);
     else window.localStorage.setItem(key, previous);
@@ -46,9 +61,109 @@ export const ExpandedSidebar: Story = {
   render: () => <SidebarStatePlayground compact={false} />,
 };
 
-/** The servers in a rail at the left of the sidebar, instead of the server menu. */
+export const ProviderAccounts: Story = {
+  render: () => {
+    const now = Math.floor(Date.now() / 1000);
+    const providers = [
+      {
+        id: "claude",
+        remaining: [
+          [95, 82],
+          [78, 94],
+          [100, 92],
+          [91, 63],
+          [67, 54],
+          [87, 80],
+          [42, 68],
+          [16, 46],
+          [2, 42],
+        ],
+      },
+      {
+        id: "codex",
+        remaining: [
+          [71, 64],
+          [94, 78],
+        ],
+      },
+    ] as const;
+    const accountId = (index: number) => (index ? `a1a2b3c4d5e6f708${index}` : "default");
+    return (
+      <SidebarStatePlayground
+        compact={false}
+        options={{
+          agentStatus: {
+            ...STORY_AGENT_STATUS,
+            providers: providers.map(({ id, remaining }) => ({
+              id,
+              state: "available",
+              version: null,
+              message: null,
+              ...(id === "claude" ? { accountPool: { leftOut: [accountId(0)], inUse: accountId(1) } } : {}),
+              accounts: remaining.map((_, index) => ({
+                id: accountId(index),
+                label: index === 1 ? "Work" : null,
+                email:
+                  index === 3
+                    ? null
+                    : index === 6
+                      ? "alexandra.morgan+client@example.org"
+                      : `alex+${index + 1}@example.org`,
+                state: "connected",
+                message: null,
+              })),
+            })),
+          },
+          usage: {
+            limits: providers.flatMap(({ id, remaining }) =>
+              remaining.map(([session, week], index) => ({
+                id,
+                ...(index ? { accountId: accountId(index) } : {}),
+                primary: { usedPercent: 100 - session, windowDurationMins: 300, resetsAt: now + 10200 - 600 * index },
+                secondary: {
+                  usedPercent: 100 - week,
+                  windowDurationMins: 10080,
+                  resetsAt: now + 414000 - 19800 * index,
+                },
+              })),
+            ),
+          },
+        }}
+      />
+    );
+  },
+};
+
 export const ServerRailView: Story = {
   render: () => <SidebarStatePlayground compact={false} serverView="rail" />,
+};
+
+const SLOW_REMOTE_LOAD_MS = 15_000;
+
+function SlowRemotePlayground() {
+  useStoredLayoutValue(LEFT_PANEL_COLLAPSED_STORAGE_KEY, "false");
+  useStoredLayoutValue(SERVER_VIEW_STORAGE_KEY, "rail");
+  return (
+    <OpenBotPlayground
+      dependencies={{
+        createMock: (options) => {
+          const mock = createMockOpenBot(options);
+          const listAgents = mock.api.agent.listAgents;
+          mock.api.agent.listAgents = async (serverId) => {
+            if (serverId === storyRemoteServer?.id)
+              await new Promise((resolve) => setTimeout(resolve, SLOW_REMOTE_LOAD_MS));
+            return listAgents(serverId);
+          };
+          return mock;
+        },
+        renderApp: () => <App />,
+      }}
+    />
+  );
+}
+
+export const SlowRemoteServer: Story = {
+  render: () => <SlowRemotePlayground />,
 };
 
 export const CompactSidebar: Story = {
@@ -58,6 +173,68 @@ export const CompactSidebar: Story = {
 export const LinuxWindow: Story = {
   render: () => (
     <SidebarStatePlayground compact={false} options={{ appInfo: { ...STORY_APP_INFO, platform: "linux" } }} />
+  ),
+};
+
+function mediaStep(id: string, column: number, fields: WorkflowNode["fields"]): WorkflowNode {
+  return { kind: "image", id, at: { x: column * 460, y: 0 }, fields };
+}
+
+export const CanvasMediaSteps: Story = {
+  render: () => (
+    <SidebarStatePlayground
+      compact={false}
+      options={{
+        workflows: [
+          {
+            id: "launch-media",
+            title: "Launch media",
+            graph: {
+              nodes: [
+                mediaStep("poster", 0, {
+                  media: "image",
+                  model: "higgsfield-gpt_image_2_6",
+                  prompt: "The product box on a white table, soft light, no text",
+                  aspect: "4:3",
+                }),
+                mediaStep("teaser", 1, {
+                  media: "video",
+                  model: "higgsfield-seedance_2_0",
+                  prompt: "A slow push-in on the product window at dusk, soft city sounds",
+                  aspect: "21:9",
+                  duration: 7,
+                  resolution: "720p",
+                }),
+                mediaStep("clip", 2, {
+                  media: "video",
+                  model: "sunra-veo-3.1",
+                  prompt: "A hand opens the box; the camera follows the lid",
+                  aspect: "16:9",
+                }),
+                mediaStep("unboxing", 3, {
+                  media: "video",
+                  model: "higgsfield-kling4_0",
+                  prompt: "The product turns slowly on a stand; the light moves across it",
+                  aspect: "16:9",
+                  duration: 12,
+                }),
+                mediaStep("banner", 4, {
+                  media: "image",
+                  model: "sunra-nano-banana-pro",
+                  prompt: "A wide banner of the product on a city street at night",
+                  aspect: "16:9",
+                }),
+              ],
+              edges: [
+                { id: "poster>teaser:image", from: "poster", to: "teaser", type: "image" },
+                { id: "clip>unboxing:file", from: "clip", to: "unboxing", type: "file" },
+              ],
+              strokes: [],
+            },
+          },
+        ],
+      }}
+    />
   ),
 };
 
@@ -139,7 +316,6 @@ export const DifferentRemoteVersions: Story = {
   ),
 };
 
-/** A joined server has a new OpenBot version. Entering it opens the update dialog each time. */
 export const RemoteHostUpdate: Story = {
   render: () => (
     <OpenBotPlayground
@@ -160,6 +336,107 @@ export const RemoteHostUpdate: Story = {
             connectionSequence: 1,
           },
         ],
+      }}
+    />
+  ),
+};
+
+const firstRun: MockOpenBotOptions = {
+  setupState: { completed: false, preferredProvider: null, preferredModel: null },
+  analyticsPreference: { enabled: false },
+  welcomeReply: (prompt) => prompt.split("\n\n").slice(1).join("\n\n") || currentText().t("onboarding.chat.title"),
+  agents: [],
+  servers: STORY_SERVERS.filter((server) => server.kind === "local"),
+  presence: { serverId: "local", updatedAt: "2026-08-24T12:00:00.000Z", members: [] },
+  directThreads: [],
+  teamMembers: [],
+  channels: [],
+  browserTabs: [],
+  remoteDesktopSessions: [],
+  voiceModelsReady: [],
+  email: { enabled: true, accounts: [] },
+  agentStatus: {
+    ...STORY_AGENT_STATUS,
+    providers: [
+      ...(STORY_AGENT_STATUS.providers ?? []),
+      { id: "opencode", state: "available", message: null, version: null },
+    ],
+  },
+  models: [
+    ...STORY_MODELS,
+    {
+      provider: "opencode",
+      id: OPENCODE_DEFAULT_FREE_MODEL,
+      name: "Beam",
+      description: "",
+      defaultReasoningEffort: "medium",
+      supportedReasoningEfforts: ["medium"],
+    },
+  ],
+  updateStatus: { ...STORY_UPDATE_STATUS, phase: "up-to-date", availableVersion: null },
+};
+
+function FirstRunPlayground(props: { options?: MockOpenBotOptions }) {
+  useStoredLayoutValue(LANGUAGE_STEP_STORAGE_KEY, "false");
+  useStoredLayoutValue(LEFT_PANEL_COLLAPSED_STORAGE_KEY, null);
+  useStoredLayoutValue(RAIL_PINS_STORAGE_KEY, null);
+  return <OpenBotPlayground options={{ ...firstRun, ...props.options }} />;
+}
+
+export const FirstLaunch: Story = {
+  render: () => <FirstRunPlayground options={{ authState: { status: "signed_out" } }} />,
+};
+
+export const NewWorkspace: Story = {
+  render: () => <FirstRunPlayground options={{ appInfo: { ...STORY_APP_INFO, platform: "linux" } }} />,
+};
+
+export const NewWorkspaceWithSlowGreeting: Story = {
+  render: () => (
+    <FirstRunPlayground options={{ appInfo: { ...STORY_APP_INFO, platform: "linux" }, welcomeReplyMs: 10 * 60_000 }} />
+  ),
+};
+
+export const NewWorkspaceWithGemini: Story = {
+  render: () => (
+    <FirstRunPlayground
+      options={{
+        appInfo: { ...STORY_APP_INFO, platform: "linux" },
+        agentStatus: {
+          ...STORY_AGENT_STATUS,
+          providers: [
+            ...(firstRun.agentStatus?.providers ?? []),
+            { id: "antigravity", state: "available", message: null, version: "1.3.0" },
+          ],
+        },
+      }}
+    />
+  ),
+};
+
+export const NewWorkspaceMac: Story = {
+  render: () => <FirstRunPlayground />,
+};
+
+export const FirstRunWithAgents: Story = {
+  render: () => (
+    <FirstRunPlayground
+      options={{
+        appInfo: { ...STORY_APP_INFO, platform: "linux" },
+        analyticsDefault: true,
+        analyticsPreference: { enabled: true },
+        agents: MANY_AGENTS.map((agent, index) => (index === 0 ? { ...agent, name: "OpenBot" } : agent)),
+      }}
+    />
+  ),
+};
+
+export const FirstRunOnJoinedServer: Story = {
+  render: () => (
+    <FirstRunPlayground
+      options={{
+        appInfo: { ...STORY_APP_INFO, platform: "linux" },
+        servers: STORY_SERVERS.map((server) => ({ ...server, active: server.id === storyRemoteServer.id })),
       }}
     />
   ),
@@ -190,10 +467,6 @@ export const AgentStarting: Story = {
   ),
 };
 
-/**
- * The signed-out provider in the real shell. `sign-in-required` is the only input: the notice, the
- * model picker's label and the suppressed usage chip all read that one field.
- */
 export const ProviderSignInRequired: Story = {
   render: () => (
     <OpenBotPlayground
@@ -217,7 +490,6 @@ export const ProviderSignInRequired: Story = {
   ),
 };
 
-/** One agent for each wait: a question, a command approval and a browser takeover. */
 const STORY_WAITING_EVENTS: AgentEvent[] = [
   {
     type: "prompt",
@@ -265,11 +537,6 @@ const STORY_WAITING_EVENTS: AgentEvent[] = [
   },
 ];
 
-/**
- * The "Needs you" group in the real shell. The waits arrive as agent events, so the sidebar reads
- * them through the same bridge as on desktop. Each subscriber gets them again, which is harmless:
- * a wait is kept per agent.
- */
 function WaitingForInputPlayground(props: { compact: boolean }) {
   useStoredLayoutValue(LEFT_PANEL_COLLAPSED_STORAGE_KEY, props.compact ? "true" : "false");
   return (
@@ -299,4 +566,42 @@ export const AgentsWaitingForInput: Story = {
 
 export const CompactAgentsWaitingForInput: Story = {
   render: () => <WaitingForInputPlayground compact />,
+};
+
+function paywallServers(role: "owner" | "member"): MockOpenBotOptions {
+  if (!storyLocalServer || !storyRemoteServer) return {};
+  return {
+    servers: [
+      { ...storyLocalServer, active: false },
+      {
+        ...storyRemoteServer,
+        active: true,
+        role,
+        paymentRequired: true,
+        ...(role === "owner"
+          ? {
+              customPlan: {
+                name: "Business",
+                amount: 89_000,
+                currency: "eur",
+                interval: "month",
+                vcpu: 16,
+                memoryGb: 64,
+                storageGb: 500,
+                personalizedSupport: true,
+              },
+            }
+          : {}),
+      },
+    ],
+    agents: [],
+  };
+}
+
+export const CustomServerPaywall: Story = {
+  render: () => <SidebarStatePlayground compact={false} serverView="menu" options={paywallServers("owner")} />,
+};
+
+export const CustomServerPaywallMember: Story = {
+  render: () => <SidebarStatePlayground compact={false} serverView="menu" options={paywallServers("member")} />,
 };

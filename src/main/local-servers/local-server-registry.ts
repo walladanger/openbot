@@ -1,13 +1,3 @@
-// The servers on this computer that the desktop app starts as child processes, and the owner
-// password of each one.
-//
-// The password is the one secret here, and it is sealed with the secret storage cipher. The rest of
-// a row is plaintext, so a computer that loses its keychain still knows which folders belong to which
-// server. The child's own identity is pinned at its first start: a later start that names another
-// key is refused, as for a joined server.
-//
-// Electron-free, with the cipher injected.
-
 import { readFile } from "node:fs/promises";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect, Result, Schema, Semaphore } from "effect";
@@ -20,7 +10,6 @@ import {
 
 export const LOCAL_SERVERS_FILE = "openbot-local-servers-v1.json";
 
-/** The folder names come from this id, so a changed file cannot name a path outside the two roots. */
 const folderId = Schema.String.check(
   Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u),
 );
@@ -30,7 +19,6 @@ const storedLocalServerSchema = Schema.Struct({
   name: Schema.String,
   createdAt: Schema.String,
   encryptedSecret: Schema.String,
-  /** Null until the first start reports the identity of the server. */
   serverId: Schema.NullOr(Schema.String),
   fingerprint: Schema.NullOr(Schema.String),
   publicKey: Schema.NullOr(Schema.String),
@@ -39,6 +27,7 @@ const storedLocalServerSchema = Schema.Struct({
 const registryFileSchema = Schema.Struct({
   version: Schema.Literal(1),
   servers: Schema.Array(storedLocalServerSchema),
+  removedHostIds: Schema.optional(Schema.Array(Schema.String)),
 });
 
 export type StoredLocalServer = typeof storedLocalServerSchema.Type;
@@ -53,7 +42,7 @@ const decodeRegistryFile = Schema.decodeUnknownSync(registryFileSchema);
 export class LocalServerRegistry {
   readonly #path: string;
   #servers: readonly StoredLocalServer[] = [];
-  /** Set when the file exists and this build cannot read it. Every write is then refused. */
+  #removedHostIds: readonly string[] = [];
   #readOnly = false;
   readonly #writes = Semaphore.makeUnsafe(1);
 
@@ -65,14 +54,14 @@ export class LocalServerRegistry {
     return this.#servers;
   }
 
+  get removedHostIds(): readonly string[] {
+    return this.#removedHostIds;
+  }
+
   get readOnly(): boolean {
     return this.#readOnly;
   }
 
-  /**
-   * A missing file is a first run, and an empty one is moved aside. A file this build cannot read
-   * keeps its servers on disk: no server starts, and no write replaces it.
-   */
   readonly load = Effect.fn("LocalServerRegistry.load")(function* (this: LocalServerRegistry) {
     const contents = yield* Effect.tryPromise({
       try: () => readFile(this.#path, "utf8"),
@@ -90,6 +79,7 @@ export class LocalServerRegistry {
       catch: (cause) => new LocalServerRegistryError({ cause }),
     }).pipe(Effect.tapError(() => Effect.sync(() => (this.#readOnly = true))));
     this.#servers = file.servers;
+    this.#removedHostIds = file.removedHostIds ?? [];
   });
 
   find(id: string): StoredLocalServer | undefined {
@@ -100,7 +90,6 @@ export class LocalServerRegistry {
     return this.#servers.find((server) => server.serverId === serverId);
   }
 
-  /** The check of the limit and the write hold one permit, so two creates cannot both pass the check. */
   add(server: StoredLocalServer, limit: number): Effect.Effect<void, LocalServerRegistryError> {
     return this.#write((servers) =>
       servers.length < limit
@@ -113,12 +102,23 @@ export class LocalServerRegistry {
     return this.#write((servers) => servers.map((server) => (server.id === id ? { ...server, ...change } : server)));
   }
 
-  remove(id: string): Effect.Effect<void, LocalServerRegistryError> {
-    return this.#write((servers) => servers.filter((server) => server.id !== id));
+  remove(id: string, removedHostId: string | null = null): Effect.Effect<void, LocalServerRegistryError> {
+    return this.#write(
+      (servers) => servers.filter((server) => server.id !== id),
+      (removed) => (removedHostId === null || removed.includes(removedHostId) ? removed : [...removed, removedHostId]),
+    );
+  }
+
+  forgetRemovedHost(hostId: string): Effect.Effect<void, LocalServerRegistryError> {
+    return this.#write(
+      (servers) => servers,
+      (removed) => removed.filter((candidate) => candidate !== hostId),
+    );
   }
 
   #write(
     change: (servers: readonly StoredLocalServer[]) => readonly StoredLocalServer[] | LocalServerRegistryError,
+    changeRemoved: (removedHostIds: readonly string[]) => readonly string[] = (removedHostIds) => removedHostIds,
   ): Effect.Effect<void, LocalServerRegistryError> {
     return this.#writes.withPermit(
       Effect.suspend(() => {
@@ -128,9 +128,16 @@ export class LocalServerRegistry {
           );
         const servers = change(this.#servers);
         if (servers instanceof LocalServerRegistryError) return Effect.fail(servers);
-        return writeJsonFileAtomically(this.#path, { version: 1, servers }, { createDirectory: true }).pipe(
+        const removedHostIds = changeRemoved(this.#removedHostIds);
+        const file = removedHostIds.length ? { version: 1, servers, removedHostIds } : { version: 1, servers };
+        return writeJsonFileAtomically(this.#path, file, { createDirectory: true }).pipe(
           Effect.mapError(({ cause }) => new LocalServerRegistryError({ cause })),
-          Effect.tap(() => Effect.sync(() => (this.#servers = servers))),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              this.#servers = servers;
+              this.#removedHostIds = removedHostIds;
+            }),
+          ),
         );
       }),
     );

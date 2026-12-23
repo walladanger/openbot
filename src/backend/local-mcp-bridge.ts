@@ -1,11 +1,14 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
   type CallToolResult,
   CancelledNotificationSchema,
+  ErrorCode,
+  isJSONRPCRequest,
   type JSONRPCMessage,
   JSONRPCMessageSchema,
   ListToolsRequestSchema,
@@ -16,7 +19,7 @@ import { isString } from "@openbot/contracts/runtime-values";
 import { Deferred, Effect, Exit } from "effect";
 import { runCauseEffect } from "./effect-boundary";
 import { type McpOperationError, mcpCall, mcpFailure, mcpResult, mcpSync } from "./mcp-effects";
-import type { DynamicToolResult } from "./protocol";
+import { type DynamicToolResult, PROVIDER_STOPPED_WAITING } from "./protocol";
 import type { ProviderClientOperationError } from "./provider-client-effects";
 
 interface DynamicToolDefinition {
@@ -41,46 +44,99 @@ export interface LocalMcpSession {
     headers: Array<{ name: string; value: string }>;
   }>;
   setThreadId(threadId: string): void;
-  /** Whether the client sent a request to each of `servers` since the session opened. */
   reached(): boolean;
+  dropped(sentAt: number, limitMs: number): boolean;
+  unlistedSince(sentAt: number): boolean;
+  listedWithin(from: number, limitMs: number): boolean;
+  calledSince(from: number): boolean;
+  renew(): LocalMcpSession["servers"];
+  trace(from: number): LocalMcpTrace;
   close(): void;
 }
 
-/**
- * How often a tool call that is still running tells the client it is alive. An MCP client times out
- * a call that sends nothing: opencode after 60 seconds, unless a progress notification resets the
- * deadline. `ask_user` waits for the user, which can take much longer.
- */
+type TrafficKind =
+  | "connections"
+  | "closedWithoutRequest"
+  | "refusedWithoutHeader"
+  | "refusedNotBearer"
+  | "refusedWrongToken";
+
+export type LocalMcpTrace = { [kind in TrafficKind]: number } & {
+  port: number | null;
+  connectionsWithoutRequest: number;
+  servers: Array<{ name: string; listed: boolean; requests: string[] }>;
+};
+
+interface BridgeExchange {
+  at: number;
+  httpMethod: string;
+  rpcMethods: string[];
+  current: boolean;
+  status: number | null;
+  closedAt: number | null;
+}
+
 const LOCAL_MCP_PROGRESS_INTERVAL_MS = 20_000;
 
-/**
- * The `_meta` key in which OpenCode 2.1.4 names the session that makes a tool call. Its ACP session
- * id is that session id, so a call on a token that a directory's sessions share finds its own thread.
- */
+const LOCAL_MCP_UNEXTENDED_DETACH_MS = 45_000;
+
 const OPENCODE_SESSION_META = "ai.opencode/sessionID";
 
-/** One session that a token serves. A token shared by a directory serves each session in it. */
-interface BridgeMember {
-  threadId: string;
-  activeTurnId: () => string | null;
-  /** The tools of this session, by server name. Sessions in one directory can have different tools. */
-  namespaces: ReadonlyMap<string, DynamicToolNamespace>;
+const DROP_JUDGE_MARGIN_MS = 2_000;
+
+const LISTED_TIMES_KEPT = 16;
+
+const LIST_RECEIVED_CURSOR = "openbot-list-received";
+
+const LOCAL_MCP_KEEP_ALIVE_MS = 95_000;
+
+const EXCHANGES_KEPT = 12;
+
+const MAX_CLOSED_ROUTES = 256;
+
+const TRAFFIC_EVENTS_KEPT = 64;
+
+const RPC_METHOD_PATTERN = /^[a-z][a-z/_]{0,63}$/i;
+const DISCOVER_METHOD = "server/discover";
+
+function keepIdleConnections(server: HttpServer): HttpServer {
+  server.keepAliveTimeout = LOCAL_MCP_KEEP_ALIVE_MS;
+  const inFlight = new WeakMap<object, number>();
+  server.on("request", (request: IncomingMessage, response: ServerResponse) => {
+    const socket = request.socket;
+    inFlight.set(socket, (inFlight.get(socket) ?? 0) + 1);
+    response.once("close", () => {
+      const left = (inFlight.get(socket) ?? 1) - 1;
+      inFlight.set(socket, left);
+      if (left === 0 && !server.listening) socket.end();
+    });
+  });
+  return server;
+}
+
+class BridgeMember {
+  readonly namespaces: ReadonlyMap<string, DynamicToolNamespace>;
+  calledAt: number | null = null;
+
+  constructor(
+    public threadId: string,
+    readonly activeTurnId: () => string | null,
+    tools: DynamicToolNamespace[],
+  ) {
+    this.namespaces = new Map(tools.map((group) => [group.name, group]));
+  }
+
+  invocation() {
+    return { threadId: this.threadId, turnId: this.activeTurnId() ?? randomUUID(), callId: randomUUID() };
+  }
 }
 
 interface BridgeRoute {
   namespace: DynamicToolNamespace;
-  /**
-   * The sessions in the order they opened. A call goes to the one that the client names, else to the
-   * one in a turn, else to the last. With more than one in a turn and no name, the call is refused.
-   */
   members: BridgeMember[];
-  /** The key in `#shared`, for a token that a directory's sessions share. */
   shareKey: string | null;
-  /**
-   * `signal` aborts when the client abandons the call: it sent `notifications/cancelled` (an MCP
-   * client does this when its own timeout ends) or closed the response stream. Nothing reads the
-   * result after that, so the owner must stop waiting for the user.
-   */
+  streamsProgress: boolean;
+  confirmsLists: boolean;
   call: (
     params: {
       threadId: string;
@@ -91,33 +147,32 @@ interface BridgeRoute {
       arguments: unknown;
     },
     signal: AbortSignal,
+    detachAfterMs: number | undefined,
+    subagent: boolean,
   ) => Effect.Effect<DynamicToolResult, ProviderClientOperationError>;
-  /**
-   * The calls still running, by JSON-RPC id. Each POST gets a new MCP server, so the POST that
-   * carries `notifications/cancelled` cannot reach the call through the SDK and finds it here.
-   */
   running: Map<RequestId, AbortController>;
-  /** Whether the client sent a request with this token. */
   reached: boolean;
+  tokens: string[];
+  sentBy: BridgeMember;
+  listedAt: number | null;
+  listedTimes: number[];
+  receivedTimes: number[];
+  dropped: boolean;
+  exchanges: BridgeExchange[];
 }
 
 export class LocalMcpBridge {
   #server: HttpServer | null = null;
   #port: number | null = null;
   #listening: Deferred.Deferred<void, McpOperationError> | null = null;
-  /** Counts the closes, so a session asked for before a close does not register after it. */
   #closes = 0;
   #closing: Deferred.Deferred<void, McpOperationError> | null = null;
   readonly #routes = new Map<string, BridgeRoute>();
-  /** The token of each shared route, by directory and server name. */
-  readonly #shared = new Map<string, string>();
+  readonly #openShared = new Map<string, BridgeRoute>();
+  readonly #closedShared = new Map<string, BridgeRoute>();
+  #trafficEvents: Array<{ at: number; kind: TrafficKind }> = [];
+  readonly #silentSockets = new Map<Socket, number>();
 
-  /**
-   * `directory` is set for an agent that keeps one MCP server of each name for a directory, not for
-   * a session. Its sessions in that directory then get one token, which lasts until the last of them
-   * closes: a token of their own would be replaced by the newest session's, and closing that session
-   * would leave the others with a token that is refused.
-   */
   readonly createSession = Effect.fn("LocalMcpBridge.createSession")(function* (
     this: LocalMcpBridge,
     threadId: string,
@@ -125,65 +180,170 @@ export class LocalMcpBridge {
     activeTurnId: () => string | null,
     call: BridgeRoute["call"],
     directory?: string,
+    streamsProgress = true,
+    confirmsLists = false,
   ): Effect.fn.Return<LocalMcpSession, McpOperationError> {
     const closes = this.#closes;
     if (this.#closing) return yield* mcpFailure(new Error("The local OpenBot MCP bridge closed."));
     yield* this.#listen();
     if (closes !== this.#closes) return yield* mcpFailure(new Error("The local OpenBot MCP bridge closed."));
-    const member: BridgeMember = {
-      threadId,
-      activeTurnId,
-      namespaces: new Map(namespaces.map((namespace) => [namespace.name, namespace])),
-    };
-    const tokens: string[] = [];
-    const servers = namespaces.map((namespace) => {
-      const shareKey = directory === undefined ? null : JSON.stringify([directory, namespace.name]);
-      const sharedToken = shareKey === null ? undefined : this.#shared.get(shareKey);
-      const shared = sharedToken === undefined ? undefined : this.#routes.get(sharedToken);
-      let token: string;
-      if (sharedToken !== undefined && shared) {
-        token = sharedToken;
-        // The server takes the name and description of the session that opened last.
-        shared.namespace = namespace;
-        shared.members.push(member);
-      } else {
-        token = randomBytes(32).toString("base64url");
-        this.#routes.set(token, { namespace, members: [member], shareKey, call, running: new Map(), reached: false });
-        if (shareKey !== null) this.#shared.set(shareKey, token);
-      }
-      tokens.push(token);
-      return {
-        type: "http" as const,
-        name: namespace.name,
-        url: `http://127.0.0.1:${this.#port}/mcp`,
-        headers: [{ name: "Authorization", value: `Bearer ${token}` }],
-      };
-    });
-    return {
-      servers,
-      setThreadId: (nextThreadId) => {
-        member.threadId = nextThreadId;
-      },
-      reached: () => tokens.every((token) => this.#routes.get(token)?.reached === true),
-      close: () => {
-        for (const token of tokens) {
-          const route = this.#routes.get(token);
-          if (!route) continue;
-          route.members = route.members.filter((candidate) => candidate !== member);
-          if (route.members.length > 0) continue;
-          this.#routes.delete(token);
-          if (route.shareKey !== null && this.#shared.get(route.shareKey) === token)
-            this.#shared.delete(route.shareKey);
+    const member = new BridgeMember(threadId, activeTurnId, namespaces);
+    const directoryKey = directory === undefined ? null : JSON.stringify(directory);
+    const routes = namespaces.map((namespace) => {
+      const shareKey = directoryKey === null ? null : `${directoryKey}:${namespace.name}`;
+      if (shareKey !== null) {
+        const route = this.#openShared.get(shareKey);
+        if (route) {
+          route.members.push(member);
+          route.namespace = namespace;
+          if (route.dropped) this.#renewToken(route, member);
+          return route;
         }
+      }
+      const closed = shareKey === null ? undefined : this.#closedShared.get(shareKey);
+      const closedToken = closed?.tokens.at(-1);
+      if (shareKey !== null && closed && closedToken !== undefined) {
+        this.#closedShared.delete(shareKey);
+        closed.namespace = namespace;
+        closed.members = [member];
+        closed.call = call;
+        closed.sentBy = member;
+        closed.tokens = [closedToken];
+        this.#routes.set(closedToken, closed);
+        this.#openShared.set(shareKey, closed);
+        if (closed.dropped) this.#renewToken(closed, member);
+        return closed;
+      }
+      const token = randomBytes(32).toString("base64url");
+      const route: BridgeRoute = {
+        namespace,
+        members: [member],
+        shareKey,
+        streamsProgress,
+        confirmsLists,
+        call,
+        running: new Map(),
+        reached: false,
+        tokens: [token],
+        sentBy: member,
+        listedAt: null,
+        listedTimes: [],
+        receivedTimes: [],
+        dropped: false,
+        exchanges: [],
+      };
+      this.#routes.set(token, route);
+      if (shareKey !== null) this.#openShared.set(shareKey, route);
+      return route;
+    });
+    const servers = () =>
+      routes.map((route) => ({
+        type: "http" as const,
+        name: route.namespace.name,
+        url: `http://127.0.0.1:${this.#port}/mcp`,
+        headers: [{ name: "Authorization", value: `Bearer ${route.tokens.at(-1)}` }],
+      }));
+    const current = servers();
+    return {
+      servers: current,
+      setThreadId(threadId) {
+        member.threadId = threadId;
+      },
+      reached: () => routes.every((route) => route.reached),
+      dropped: (sentAt, limitMs) => {
+        const now = Date.now();
+        let dropped = false;
+        for (const route of routes) {
+          if (route.sentBy !== member || route.dropped) continue;
+          route.dropped =
+            route.listedAt === null
+              ? now - sentAt >= limitMs - DROP_JUDGE_MARGIN_MS
+              : route.listedAt - sentAt >= limitMs;
+          dropped ||= route.dropped;
+        }
+        return dropped;
+      },
+      unlistedSince: (sentAt) => {
+        let dropped = false;
+        for (const route of routes) {
+          if (route.sentBy !== member || route.dropped) continue;
+          const times = route.confirmsLists ? route.receivedTimes : route.listedTimes;
+          route.dropped = !times.some((at) => at >= sentAt);
+          dropped ||= route.dropped;
+        }
+        return dropped;
+      },
+      listedWithin: (from, limitMs) =>
+        routes.some((route) => route.listedTimes.some((at) => at >= from && at - from <= limitMs)),
+      calledSince: (from) => member.calledAt !== null && member.calledAt >= from,
+      renew: () => {
+        for (const route of routes) if (route.dropped) this.#renewToken(route, member);
+        current.splice(0, current.length, ...servers());
+        return current;
+      },
+      trace: (from) => {
+        const since = (kind: TrafficKind) =>
+          this.#trafficEvents.filter((event) => event.kind === kind && event.at >= from).length;
+        return {
+          port: this.#port,
+          connections: since("connections"),
+          connectionsWithoutRequest: [...this.#silentSockets.values()].filter((at) => at >= from).length,
+          closedWithoutRequest: since("closedWithoutRequest"),
+          refusedWithoutHeader: since("refusedWithoutHeader"),
+          refusedNotBearer: since("refusedNotBearer"),
+          refusedWrongToken: since("refusedWrongToken"),
+          servers: routes.map((route) => ({
+            name: route.namespace.name,
+            listed: route.listedTimes.some((at) => at >= from),
+            requests: route.exchanges
+              .filter((exchange) => exchange.at >= from)
+              .map((exchange) => describeExchange(exchange, from)),
+          })),
+        };
+      },
+      close: () => {
+        for (const route of routes) this.#leaveRoute(route, member);
       },
     };
   });
+
+  #leaveRoute(route: BridgeRoute, member: BridgeMember): void {
+    const { shareKey, tokens, members } = route;
+    for (let index = members.length - 1; index >= 0; index--) {
+      if (members[index] === member) members.splice(index, 1);
+    }
+    if (members.length) return;
+    for (const token of tokens) this.#routes.delete(token);
+    if (shareKey === null || this.#openShared.get(shareKey) !== route) return;
+    this.#openShared.delete(shareKey);
+    this.#closedShared.set(shareKey, route);
+    for (const oldest of this.#closedShared.keys()) {
+      if (this.#closedShared.size <= MAX_CLOSED_ROUTES) break;
+      this.#closedShared.delete(oldest);
+    }
+  }
+
+  #renewToken(route: BridgeRoute, member: BridgeMember): void {
+    const token = randomBytes(32).toString("base64url");
+    route.tokens.push(token);
+    route.sentBy = member;
+    route.listedAt = null;
+    route.listedTimes = [];
+    route.receivedTimes = [];
+    route.dropped = false;
+    member.calledAt = null;
+    this.#routes.set(token, route);
+    if (route.shareKey !== null) this.#openShared.set(route.shareKey, route);
+  }
 
   readonly close = Effect.fn("LocalMcpBridge.close")(function* (this: LocalMcpBridge) {
     if (this.#closing) return yield* Deferred.await(this.#closing);
     this.#closes += 1;
     this.#routes.clear();
-    this.#shared.clear();
+    this.#openShared.clear();
+    this.#closedShared.clear();
+    this.#trafficEvents = [];
+    this.#silentSockets.clear();
     const closing = Deferred.makeUnsafe<void, McpOperationError>();
     this.#closing = closing;
     yield* this.#shutDown().pipe(
@@ -199,7 +359,6 @@ export class LocalMcpBridge {
   readonly #shutDown = Effect.fn("LocalMcpBridge.shutDown")(function* (
     this: LocalMcpBridge,
   ): Effect.fn.Return<void, McpOperationError> {
-    // A bind still in flight sets the server when it ends, so it is awaited before the close.
     if (this.#listening) yield* Deferred.await(this.#listening).pipe(Effect.ignore);
     const server = this.#server;
     this.#server = null;
@@ -208,7 +367,6 @@ export class LocalMcpBridge {
     this.#listening = null;
   });
 
-  /** One bind, however many sessions ask for it at once: a second would leave a server listening. */
   readonly #listen = Effect.fn("LocalMcpBridge.listen")(function* (this: LocalMcpBridge) {
     if (this.#listening) return yield* Deferred.await(this.#listening);
     const listening = Deferred.makeUnsafe<void, McpOperationError>();
@@ -228,7 +386,13 @@ export class LocalMcpBridge {
   ): Effect.fn.Return<void, McpOperationError> {
     let retained = false;
     yield* Effect.acquireUseRelease(
-      mcpSync(() => createServer((request, response) => void runCauseEffect(this.#handle(request, response)))),
+      mcpSync(() =>
+        this.#countTraffic(
+          keepIdleConnections(
+            createServer((request, response) => void runCauseEffect(this.#handle(request, response))),
+          ),
+        ),
+      ),
       (server) =>
         Effect.gen({ self: this }, function* () {
           yield* mcpCall(
@@ -260,13 +424,23 @@ export class LocalMcpBridge {
     request: IncomingMessage,
     response: ServerResponse,
   ): Effect.fn.Return<void, McpOperationError> {
-    const route = this.#authorize(request);
-    if (!route) {
+    const authorized = this.#authorize(request);
+    if (!authorized) {
+      const header = request.headers.authorization;
+      this.#countEvent(
+        header === undefined
+          ? "refusedWithoutHeader"
+          : header.startsWith("Bearer ")
+            ? "refusedWrongToken"
+            : "refusedNotBearer",
+      );
       response.writeHead(401, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: "unauthorized" }));
       return;
     }
+    const { route, token } = authorized;
     route.reached = true;
+    const exchange = recordExchange(route, request, response, token === route.tokens.at(-1));
     if (request.method !== "POST") {
       response.writeHead(405, { allow: "POST" });
       response.end();
@@ -280,42 +454,50 @@ export class LocalMcpBridge {
         ...(route.namespace.description === undefined ? {} : { instructions: route.namespace.description }),
       },
     );
-    // The client lists one set for all sessions of a shared token; a call is checked against its own session.
-    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: listedTools(route).map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-      })),
-    }));
+    mcp.setRequestHandler(ListToolsRequestSchema, async ({ params }) => {
+      if (route.confirmsLists && params?.cursor === LIST_RECEIVED_CURSOR) {
+        if (token === route.tokens.at(-1))
+          route.receivedTimes = [...route.receivedTimes, Date.now()].slice(-LISTED_TIMES_KEPT);
+        return { tools: [] };
+      }
+      if (token === route.tokens.at(-1)) {
+        const now = Date.now();
+        route.listedAt ??= now;
+        route.listedTimes = [...route.listedTimes, now].slice(-LISTED_TIMES_KEPT);
+      }
+      return {
+        tools: listedTools(route).map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+        })),
+        ...(route.confirmsLists ? { nextCursor: LIST_RECEIVED_CURSOR } : {}),
+      };
+    });
     mcp.setRequestHandler(CallToolRequestSchema, ({ params }, extra) =>
       runCauseEffect(
         Effect.gen({ self: this }, function* (): Effect.fn.Return<CallToolResult, McpOperationError> {
-          // A shared token does not say which session called. OpenCode names it in `_meta`; without
-          // that, the one in a turn did. With two in a turn at once, no one can tell, so the call fails
-          // rather than act in the other thread.
           const caller = extra._meta?.[OPENCODE_SESSION_META];
-          const inTurn = route.members.filter((candidate) => candidate.activeTurnId() !== null);
-          if (inTurn.length > 1 && !route.members.some((candidate) => candidate.threadId === caller))
-            return yield* mcpFailure(new Error(`The ${route.namespace.name} call did not name its session.`));
-          const member =
-            route.members.find((candidate) => candidate.threadId === caller) ?? inTurn[0] ?? route.members.at(-1);
-          if (!member) return yield* mcpFailure(new Error(`The ${route.namespace.name} session closed.`));
-          // A tool that another session of the directory has, and this one does not, stays refused.
-          const tool = member.namespaces
-            .get(route.namespace.name)
-            ?.tools.find((candidate) => candidate.name === params.name);
-          if (!tool) return yield* mcpFailure(new Error(`Unknown ${route.namespace.name} tool: ${params.name}`));
-          // The SDK aborts `extra.signal` when this POST's transport closes, which follows a closed
-          // response stream. A cancel on another POST aborts `abandoned` through `route.running`.
+          const named = route.members.find(({ threadId }) => threadId === caller);
+          const active = route.members.filter((session) => session.activeTurnId() !== null);
+          const namespace = route.namespace.name;
+          if (!named && active.length > 1)
+            return yield* mcpFailure(new Error(`The ${namespace} call did not name its session.`));
+          const member = named ?? active[0] ?? route.members.at(-1);
+          if (member === undefined) return yield* mcpFailure(new Error(`The ${namespace} session closed.`));
+          const tool = member.namespaces.get(namespace)?.tools.find((candidate) => candidate.name === params.name);
+          if (!tool) return yield* mcpFailure(new Error(`Unknown ${namespace} tool: ${params.name}`));
+          if (token === route.tokens.at(-1)) member.calledAt = Date.now();
           const abandoned = new AbortController();
           const abandon = () => abandoned.abort();
-          extra.signal.addEventListener("abort", abandon, { once: true });
+          const stopWaiting = () => abandoned.abort(PROVIDER_STOPPED_WAITING);
+          extra.signal.addEventListener("abort", stopWaiting, { once: true });
+          if (extra.signal.aborted) stopWaiting();
           route.running.set(extra.requestId, abandoned);
           const progressToken = extra._meta?.progressToken;
           let progress = 0;
           const keepAlive =
-            progressToken === undefined
+            progressToken === undefined || !route.streamsProgress
               ? undefined
               : setInterval(() => {
                   progress += 1;
@@ -327,14 +509,14 @@ export class LocalMcpBridge {
             return yield* route
               .call(
                 {
-                  threadId: member.threadId,
-                  turnId: member.activeTurnId() ?? randomUUID(),
-                  callId: randomUUID(),
+                  ...member.invocation(),
                   namespace: route.namespace.name,
                   tool: tool.name,
                   arguments: params.arguments ?? {},
                 },
                 abandoned.signal,
+                progressToken === undefined ? LOCAL_MCP_UNEXTENDED_DETACH_MS : undefined,
+                typeof caller === "string" && caller !== member.threadId,
               )
               .pipe(Effect.mapError(({ cause }) => mcpFailure(cause)));
           }).pipe(
@@ -342,7 +524,7 @@ export class LocalMcpBridge {
             Effect.ensuring(
               Effect.sync(() => {
                 clearInterval(keepAlive);
-                extra.signal.removeEventListener("abort", abandon);
+                extra.signal.removeEventListener("abort", stopWaiting);
                 if (route.running.get(extra.requestId) === abandoned) route.running.delete(extra.requestId);
               }),
             ),
@@ -364,18 +546,36 @@ export class LocalMcpBridge {
       ),
     );
 
-    // No `sessionIdGenerator`: the transport runs stateless, one transport for each request.
-    const transport = new StreamableHTTPServerTransport({});
+    let transport: StreamableHTTPServerTransport | null = null;
     yield* Effect.gen({ self: this }, function* () {
       try {
-        mcpResult(yield* Effect.result(mcpCall(() => mcp.connect(transport))));
         const body = mcpResult(yield* Effect.result(readJsonBody(request)));
+        exchange.rpcMethods = rpcMethods(body);
+        if (isJSONRPCRequest(body) && body.method === DISCOVER_METHOD) {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              error: { code: ErrorCode.MethodNotFound, message: "Method not found" },
+            }),
+          );
+          return;
+        }
         for (const message of Array.isArray(body) ? body : body ? [body] : []) {
           const cancelled = CancelledNotificationSchema.safeParse(message);
           const requestId = cancelled.success ? cancelled.data.params.requestId : undefined;
-          if (requestId !== undefined) route.running.get(requestId)?.abort();
+          if (requestId !== undefined) route.running.get(requestId)?.abort(PROVIDER_STOPPED_WAITING);
         }
-        mcpResult(yield* Effect.result(mcpCall(() => transport.handleRequest(request, response, body))));
+        const enableJsonResponse = !route.streamsProgress || !hasProgressToken(body);
+        const currentTransport = new StreamableHTTPServerTransport({ enableJsonResponse });
+        transport = currentTransport;
+        mcpResult(yield* Effect.result(mcpCall(() => mcp.connect(currentTransport))));
+        mcpResult(
+          yield* Effect.result(
+            mcpCall(() => handleBridgeRequest(currentTransport, request, response, body, enableJsonResponse)),
+          ),
+        );
       } catch {
         if (!response.headersSent) {
           response.writeHead(500, { "content-type": "application/json" });
@@ -391,21 +591,39 @@ export class LocalMcpBridge {
     }).pipe(
       Effect.ensuring(
         Effect.gen(function* () {
-          yield* mcpCall(() => transport.close()).pipe(Effect.catch(() => Effect.void));
+          const activeTransport = transport;
+          if (activeTransport) yield* mcpCall(() => activeTransport.close()).pipe(Effect.catch(() => Effect.void));
           yield* mcpCall(() => mcp.close()).pipe(Effect.catch(() => Effect.void));
         }),
       ),
     );
   });
 
-  #authorize(request: IncomingMessage): BridgeRoute | null {
+  #countEvent(kind: TrafficKind): void {
+    this.#trafficEvents = [...this.#trafficEvents, { at: Date.now(), kind }].slice(-TRAFFIC_EVENTS_KEPT);
+  }
+
+  #countTraffic(server: HttpServer): HttpServer {
+    const silentSockets = this.#silentSockets;
+    server.on("connection", (socket: Socket) => {
+      this.#countEvent("connections");
+      silentSockets.set(socket, Date.now());
+      socket.once("close", () => {
+        if (silentSockets.delete(socket)) this.#countEvent("closedWithoutRequest");
+      });
+    });
+    server.on("request", (request: IncomingMessage) => silentSockets.delete(request.socket));
+    return server;
+  }
+
+  #authorize(request: IncomingMessage): { route: BridgeRoute; token: string } | null {
     const header = request.headers.authorization;
     if (!header?.startsWith("Bearer ")) return null;
     const candidate = header.slice(7);
     for (const [token, route] of this.#routes) {
       const left = Buffer.from(candidate);
       const right = Buffer.from(token);
-      if (left.length === right.length && timingSafeEqual(left, right)) return route;
+      if (left.length === right.length && timingSafeEqual(left, right)) return { route, token };
     }
     return null;
   }
@@ -452,11 +670,83 @@ export const readJsonBody = Effect.fn("LocalMcpBridge.readJsonBody")(function* (
   });
 });
 
-/** The tools of every session of a route, newest session first, each name once. */
+function hasProgressToken(body: JSONRPCMessage | JSONRPCMessage[] | undefined): boolean {
+  const messages = Array.isArray(body) ? body : body ? [body] : [];
+  return messages.some(
+    (message) =>
+      isJSONRPCRequest(message) &&
+      message.method === "tools/call" &&
+      message.params?._meta?.progressToken !== undefined,
+  );
+}
+
+function handleBridgeRequest(
+  transport: StreamableHTTPServerTransport,
+  request: IncomingMessage,
+  response: ServerResponse,
+  body: JSONRPCMessage | JSONRPCMessage[] | undefined,
+  enableJsonResponse: boolean,
+): Promise<void> {
+  if (response.destroyed || response.closed) return Promise.resolve();
+  if (!enableJsonResponse) return transport.handleRequest(request, response, body);
+  return new Promise<void>((resolve, reject) => {
+    const onClose = () => {
+      if (!response.writableFinished) resolve();
+    };
+    response.once("close", onClose);
+    transport.handleRequest(request, response, body).then(
+      () => {
+        response.off("close", onClose);
+        resolve();
+      },
+      (error) => {
+        response.off("close", onClose);
+        if (response.destroyed || (response.closed && !response.writableFinished)) resolve();
+        else reject(error);
+      },
+    );
+  });
+}
+
 function listedTools(route: BridgeRoute): DynamicToolNamespace["tools"] {
   const tools = new Map<string, DynamicToolNamespace["tools"][number]>();
   for (const member of route.members.toReversed())
     for (const tool of member.namespaces.get(route.namespace.name)?.tools ?? [])
       if (!tools.has(tool.name)) tools.set(tool.name, tool);
   return tools.size > 0 ? [...tools.values()] : route.namespace.tools;
+}
+
+function recordExchange(
+  route: BridgeRoute,
+  request: IncomingMessage,
+  response: ServerResponse,
+  current: boolean,
+): BridgeExchange {
+  const exchange: BridgeExchange = {
+    at: Date.now(),
+    httpMethod: request.method ?? "?",
+    rpcMethods: [],
+    current,
+    status: null,
+    closedAt: null,
+  };
+  route.exchanges = [...route.exchanges, exchange].slice(-EXCHANGES_KEPT);
+  response.once("close", () => {
+    exchange.closedAt = Date.now();
+    exchange.status = response.writableFinished ? response.statusCode : null;
+  });
+  return exchange;
+}
+
+function rpcMethods(body: JSONRPCMessage | JSONRPCMessage[] | undefined): string[] {
+  return (Array.isArray(body) ? body : body ? [body] : []).map((message) =>
+    "method" in message ? (RPC_METHOD_PATTERN.test(message.method) ? message.method : "other") : "response",
+  );
+}
+
+function describeExchange(exchange: BridgeExchange, from: number): string {
+  const methods = exchange.rpcMethods.length > 0 ? exchange.rpcMethods.join(",") : "-";
+  const outcome =
+    exchange.closedAt === null ? "open" : `${exchange.status ?? "aborted"} in ${exchange.closedAt - exchange.at}ms`;
+  return `${exchange.at - from}ms ${exchange.httpMethod} ${methods} ${outcome}${exchange.current ? "" : " old-token"}`;
 }

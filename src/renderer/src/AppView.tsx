@@ -1,5 +1,8 @@
+import { AppLoadingScreen } from "@openbot/ui/features/account/AppLoadingScreen";
+import { UpdateRequiredScreen } from "@openbot/ui/features/updates/UpdateRequiredScreen";
 import { useText } from "@openbot/ui/text";
-import { createEffect, createSignal, Loading, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, Loading, Show, untrack } from "solid-js";
+import { appPort } from "./app-port";
 import { useAuth } from "./features/account/account-context";
 import { useProviderDetection } from "./features/custom-providers/provider-detection-context";
 import { createLanguageStep } from "./features/onboarding/language-step";
@@ -8,71 +11,128 @@ import { SetupReadError } from "./features/onboarding/SetupReadError";
 import { useSetupProviderProps } from "./features/onboarding/setup-provider-props";
 import { useServerScope } from "./features/servers/server-scope";
 import { useServerSelection } from "./features/servers/server-selection";
+import { useServers } from "./features/servers/servers-context";
+import { LicenseReminder } from "./features/settings/LicenseReminder";
 import { useSettings } from "./features/settings/settings-context";
-import { StartupSplash } from "./features/startup/StartupSplash";
+import { useUpdates } from "./features/updates/updates-context";
 import { WhatsNewOverlay } from "./features/updates/WhatsNewOverlay";
 import { QuitShortcutHint } from "./features/window/QuitShortcutHint";
+import { startsAfterRestart } from "./features/window/restarted-start";
+import { startupWindow } from "./features/window/startup-window";
+import { forgetSavedWindow } from "./features/window/startup-window-store";
 import { useI18n } from "./i18n-context";
-import { AccountLogin, FirstRunFlow, InitialSetup, LanguageStep } from "./lazy-views";
+import { AccountLogin, InitialSetup, LanguageStep, WorkspaceFirstRun } from "./lazy-views";
+import { nativeBrowserPageShown } from "./native-browser-page";
 import { usePlatform } from "./platform";
+import { reportWorkspaceReady } from "./renderer-timing";
+import { startupLoadingScene } from "./startup-animation-preference";
 import { WorkspaceShell } from "./WorkspaceShell";
 
-/** The placeholder every lazy view below falls back to while its code loads. */
+let startupSplashPlayed = false;
+
+export function skipStartupSplash(): void {
+  startupSplashPlayed = true;
+}
+
 function LoadingScreen() {
   const { t } = useText();
   return <div class="initial-setup-screen" role="status" aria-label={t("app.loading")} />;
 }
 
-/**
- * Which of four things the window shows: the startup splash until the build and
- * the saved setup are known, the sign-in screen (after the language wheel on a
- * computer that has not passed it), one of the two first-run flows, or the
- * workspace. The splash stays over the next screen until it fades out.
- *
- * The ladder is written as nested `<Show>` rather than pushed into the providers
- * as readiness gates. A gated provider withholds its subtree, and the only
- * subtree here is the whole application, so a gate would replace these
- * placeholders with a blank window and serialize the bootstrap loads that
- * currently run in parallel. See `app-providers.tsx`.
- *
- * `account` is threaded down as an accessor because the innermost `<Show>` is
- * what proves it non-null; the workspace and its overlays need the account, and
- * re-reading `signedInAccount()` below would hand them a nullable value the
- * gate has already ruled out.
- */
 export function AppAccessGate() {
+  const { t } = useText();
   const platform = usePlatform();
   const i18n = useI18n();
   const auth = useAuth();
   const setup = useSetup();
   const scope = useServerScope();
-  // Setup actions run against this computer. The view waits for its first status before offering them.
   const setupProviders = useSetupProviderProps();
   const detection = useProviderDetection();
   const settings = useSettings();
-  const { joinRemoteDuringSetup } = useServerSelection();
-  const started = () => setup.setupLoaded() && platform.appInfo() !== null;
-  const [splashShown, setSplashShown] = createSignal(true);
-  const languageStep = createLanguageStep();
-  // Only a settled sign-out: a code in flight or a retry keeps the sign-in screen it belongs to.
-  // The language button reopens the wheel from an error too, so that state does not hide it.
-  const languageStepShown = () =>
-    !languageStep.done() && (languageStep.reopened() || auth.centralAuth().status === "signed_out");
-  // A computer signed in before the wheel existed has its language already, so a later sign-out skips the wheel.
+  const { joinRemoteDuringSetup, openServerDuringSetup } = useServerSelection();
+  const { servers, activeServerId, holdVersionNotices } = useServers();
+  const resume = createMemo(() => {
+    const target = setup.firstChat();
+    return target?.action === "resuming" &&
+      !setup.pendingInviteUrl().trim() &&
+      target.serverId === activeServerId() &&
+      target.accountId === auth.visibleSignedInAccount()?.id
+      ? target
+      : undefined;
+  });
+  const accountServers = createMemo(() =>
+    servers().filter((server) => server.kind === "remote" && server.thisComputer !== true),
+  );
+  const updates = useUpdates();
+  const [requiredUpdateDismissed, setRequiredUpdateDismissed] = createSignal(false);
+  const updateRequired = () => updates.status().requiredVersion !== undefined && !requiredUpdateDismissed();
+  const languageLoaded = createMemo<boolean>((was) => was === true || i18n.ready());
+  const started = () => setup.setupLoaded() && platform.appInfo() !== null && languageLoaded();
+  const splashShownAtMount = !startupSplashPlayed && !platform.landingPreview && !startsAfterRestart();
+  if (!splashShownAtMount) startupSplashPlayed = true;
+  const [splashShown, setSplashShown] = createSignal(splashShownAtMount);
   createEffect(
-    () => auth.centralAuth().status === "signed_in",
-    (signedIn) => {
-      if (signedIn && !languageStep.done()) languageStep.complete();
+    () => splashShown() || nativeBrowserPageShown(),
+    (toastsCovered) => {
+      holdVersionNotices(toastsCovered);
     },
   );
-  // A startup mark for `dev:bench`: the first moment the app can leave the splash.
+  const splashExit = () => {
+    if (platform.secondaryWindow) return undefined;
+    return setup.setupState()?.completed === true ? "holdThenFade" : "playToEnd";
+  };
+  const [splashOpen, setSplashOpen] = createSignal(false);
+  const splashMoving = () => splashShown() && !splashOpen();
+  const [workspaceReady, setWorkspaceReady] = createSignal(false);
+  const workspaceShown = () =>
+    !!auth.visibleSignedInAccount() && (setup.setupState()?.completed === true || !scope.connection.hasContent);
+  const splashReady = () =>
+    started() && auth.centralAuth().status !== "loading" && (!workspaceShown() || workspaceReady() || updateRequired());
+  const languageStep = createLanguageStep();
+  const languageStepShown = () =>
+    !languageStep.done() && (languageStep.reopened() || auth.centralAuth().status === "signed_out");
+  createEffect(
+    () => auth.centralAuth().status === "signed_in" && !languageStep.done(),
+    (complete) => {
+      if (complete) languageStep.complete();
+    },
+  );
+  createEffect(
+    () => auth.centralAuth().status === "signed_out",
+    (signedOut) => {
+      if (signedOut) forgetSavedWindow();
+    },
+  );
   createEffect(started, (ready) => {
     if (ready) performance.mark("openbot:app-started");
+  });
+  const [askedBeforeWorkspace, setAskedBeforeWorkspace] = createSignal(false);
+  createEffect(
+    () =>
+      !workspaceReady() &&
+      started() &&
+      auth.centralAuth().status !== "loading" &&
+      (updateRequired() || !workspaceShown()),
+    (asked) => {
+      if (asked) setAskedBeforeWorkspace(true);
+    },
+  );
+  createEffect(workspaceReady, (ready) => {
+    if (ready && !platform.secondaryWindow && !untrack(askedBeforeWorkspace)) reportWorkspaceReady();
   });
 
   return (
     <>
-      <Show when={started()}>
+      <Show when={started() && updateRequired()}>
+        <UpdateRequiredScreen
+          status={updates.status()}
+          logoVariant={platform.appInfo()?.variant ?? "production"}
+          onUpdate={updates.runAction}
+          onOpenDownloadPage={() => void appPort().openExternal("download")}
+          onDismiss={() => setRequiredUpdateDismissed(true)}
+        />
+      </Show>
+      <Show when={started() && !updateRequired()}>
         <Show
           when={auth.visibleSignedInAccount()}
           fallback={
@@ -86,7 +146,10 @@ export function AppAccessGate() {
                     onRetry={auth.retryCentralAccount}
                     onRequestEmailCode={auth.requestEmailCode}
                     onVerifyEmailCode={auth.verifyEmailCode}
+                    inviteField
                     onReset={auth.logoutCentralAccount}
+                    onOpenCompanySignIn={auth.openCompanySignIn}
+                    onOpenHumanCheck={() => auth.openHumanCheck()}
                     language={i18n.locale()}
                     onChangeLanguage={languageStep.reopen}
                   />
@@ -103,21 +166,32 @@ export function AppAccessGate() {
         >
           {(account) => (
             <Show
-              when={setup.setupState()?.completed}
+              when={setup.setupState()?.completed && !resume()}
               fallback={
-                <Show when={scope.connection.hasContent} fallback={<WorkspaceShell account={account} />}>
+                <Show
+                  when={scope.connection.hasContent}
+                  fallback={
+                    <WorkspaceShell
+                      account={account}
+                      behindSplash={splashMoving}
+                      splashShown={splashShown}
+                      onStartupReady={() => setWorkspaceReady(true)}
+                    />
+                  }
+                >
                   <Show when={!setup.setupReadFailed()} fallback={<SetupReadError />}>
                     <Show
                       when={setup.pendingInviteUrl().trim()}
                       fallback={
                         <Loading fallback={<LoadingScreen />}>
-                          <FirstRunFlow
+                          <WorkspaceFirstRun
                             {...setupProviders}
+                            accountId={account().id}
+                            initialName={account().name ?? ""}
+                            resume={resume()}
                             state={
                               setup.setupState() ?? { completed: false, preferredProvider: null, preferredModel: null }
                             }
-                            platform={platform.appInfo()?.platform ?? "darwin"}
-                            onSave={setup.saveSetup}
                             onAnalyticsChoice={(enabled, chosen) =>
                               settings.updateGeneralSettings(
                                 { ...settings.generalSettings(), productAnalytics: enabled },
@@ -126,6 +200,8 @@ export function AppAccessGate() {
                             }
                             onProviderStepShown={detection.scanOnce}
                             logoVariant={platform.appInfo()?.variant ?? "production"}
+                            existingServers={accountServers()}
+                            onOpenServer={openServerDuringSetup}
                           />
                         </Loading>
                       }
@@ -143,6 +219,7 @@ export function AppAccessGate() {
                           onPreviewInvite={setup.previewInvite}
                           onJoinRemote={joinRemoteDuringSetup}
                           onLogout={auth.logoutCentralAccount}
+                          onRestartWhenIdle={updates.restartWhenIdle}
                         />
                       </Loading>
                     </Show>
@@ -150,26 +227,62 @@ export function AppAccessGate() {
                 </Show>
               }
             >
-              <WorkspaceShell account={account} />
+              <WorkspaceShell
+                account={account}
+                behindSplash={splashMoving}
+                splashShown={splashShown}
+                onStartupReady={() => setWorkspaceReady(true)}
+              />
             </Show>
           )}
         </Show>
       </Show>
       <WhatsNewOverlay
         ready={
-          !platform.chatWindow &&
+          !platform.secondaryWindow &&
+          !updateRequired() &&
           !splashShown() &&
           !!auth.visibleSignedInAccount() &&
           (setup.setupState()?.completed === true || !scope.connection.hasContent)
         }
       />
+      <Show
+        when={
+          !platform.secondaryWindow &&
+          !platform.landingPreview &&
+          !updateRequired() &&
+          !splashShown() &&
+          workspaceReady() &&
+          setup.setupState()?.completed &&
+          auth.visibleSignedInAccount()
+        }
+      >
+        {(account) => (
+          <LicenseReminder
+            accountId={account().id}
+            email={account().email}
+            serverId={scope.loaded() ? activeServerId() : ""}
+            readHistory={(serverId) => appPort().agent.getMemberMessageStats(serverId)}
+            license={appPort().license}
+            billing={appPort().billing}
+            onContactUs={() => void appPort().openExternal("hosted-server-contact")}
+          />
+        )}
+      </Show>
       <QuitShortcutHint />
       <Show when={splashShown()}>
-        {/* Before `appInfo` loads, the build's own mode picks the logo colour. */}
-        <StartupSplash
-          variant={platform.appInfo()?.variant ?? (import.meta.env.DEV ? "dev" : "production")}
-          ready={started()}
-          onExited={() => setSplashShown(false)}
+        <AppLoadingScreen
+          label={t("app.loading")}
+          title={t("app.loading")}
+          scene={platform.secondaryWindow ? "quiet" : startupLoadingScene()}
+          appWindow={startupWindow()}
+          ready={splashReady()}
+          exit={splashExit()}
+          onMountViews={() => setSplashOpen(true)}
+          onExited={() => {
+            startupSplashPlayed = true;
+            setSplashShown(false);
+          }}
         />
       </Show>
     </>

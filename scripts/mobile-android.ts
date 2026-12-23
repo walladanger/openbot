@@ -1,12 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readDevelopmentState } from "./development-secrets";
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const mobileRoot = join(repositoryRoot, "apps/mobile");
-// Without node_modules, Bun resolves expo from its global cache, where @expo/cli is missing.
 if (!existsSync(join(repositoryRoot, "node_modules/expo"))) {
   throw new Error("Dependencies are not installed in this worktree. Run `bun install --frozen-lockfile` first.");
 }
@@ -29,8 +29,6 @@ function readVariant(args: string[]): string {
   return "debug";
 }
 
-// The ABIs of the connected devices and running emulators. Expo builds only the device ABI for debug
-// variants and every ABI in gradle.properties for other variants.
 function connectedDeviceAbis(): string[] {
   const sdk = process.env.ANDROID_HOME ?? process.env.ANDROID_SDK_ROOT;
   const sdkAdb = sdk ? join(sdk, "platform-tools/adb") : null;
@@ -59,6 +57,18 @@ const buildType = readVariant(args)
   .split(/(?=[A-Z])/)
   .at(-1)
   ?.toLowerCase();
+const deviceRequested = args.some((arg) => /^(?:-d|--device)(?:=|$)/u.test(arg));
+if (buildType === "release" && deviceRequested && !process.env.EXPO_PUBLIC_APP_ENV) {
+  const browserOverride =
+    process.env.OPENBOT_ANDROID_TEST_BROWSER ??
+    (existsSync(join(repositoryRoot, ".openbot/dev-state.json"))
+      ? readDevelopmentState(repositoryRoot).overrides.OPENBOT_ANDROID_TEST_BROWSER
+      : undefined);
+  if (browserOverride === "1") {
+    process.env.EXPO_PUBLIC_OPENBOT_ANDROID_TEST_BROWSER = "1";
+    process.stderr.write("Browser enabled for this local Android device build.\n");
+  }
+}
 if (
   buildType !== "debug" &&
   buildType !== "optimized" &&
@@ -67,24 +77,30 @@ if (
 ) {
   const abis = connectedDeviceAbis();
   if (abis.length > 0) {
-    // A project property from the environment takes precedence over android/gradle.properties.
     process.env.ORG_GRADLE_PROJECT_reactNativeArchitectures = abis.join(",");
     process.stderr.write(`Building native code for ${abis.join(", ")} only. Pass --all-arch to build every ABI.\n`);
   }
 }
 
-// ccache shares C++ results between worktrees only when it removes the worktree path from the
-// compiler arguments. React Native's CMake setup uses ccache when it is on PATH.
 process.env.CCACHE_BASEDIR ??= repositoryRoot;
 process.env.CCACHE_NOHASHDIR ??= "true";
+if (spawnSync("ccache", ["--version"], { stdio: "ignore" }).status === 0) {
+  process.env.CMAKE_C_COMPILER_LAUNCHER ??= "ccache";
+  process.env.CMAKE_CXX_COMPILER_LAUNCHER ??= "ccache";
+}
 
-// run:android skips prebuild when android/ exists. Apply config plugins to existing projects too.
+process.env.OPENBOT_KEEP_METRO_CACHE = "1";
+
 run("node", [expo, "prebuild", "--platform", "android", "--no-clean", "--no-install"]);
 
-// Gradle stores task outputs in ~/.gradle/caches/build-cache-1, which every worktree shares. The
-// property is local: android/ is generated and ignored, and the app config does not change, so the
-// fingerprint and runtimeVersion stay the same.
 const gradleProperties = join(mobileRoot, "android/gradle.properties");
+const expoDefaultJvmArgs = /^org\.gradle\.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m$/m;
+const releaseJvmArgs =
+  "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=2g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8";
+const properties = readFileSync(gradleProperties, "utf8");
+if (expoDefaultJvmArgs.test(properties)) {
+  writeFileSync(gradleProperties, properties.replace(expoDefaultJvmArgs, releaseJvmArgs));
+}
 if (!/^org\.gradle\.caching=/m.test(readFileSync(gradleProperties, "utf8"))) {
   appendFileSync(gradleProperties, "\norg.gradle.caching=true\n");
 }

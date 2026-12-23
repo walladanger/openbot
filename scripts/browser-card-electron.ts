@@ -1,29 +1,31 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { redactText } from "@openbot/logging";
 import { Effect } from "effect";
-import { app, BrowserWindow, type WebContents, type WebFrameMain, webContents } from "electron";
+import { app, type BrowserWindow, type WebContents, type WebFrameMain, webContents } from "electron";
 import { z } from "zod";
 import { BrowserHost } from "../src/backend/browser-host";
-import type { BrowserCardVault } from "../src/backend/browser-tool-actions";
+import { type BrowserCardFill, type BrowserCardVault, cardFillKey } from "../src/backend/browser-tool-actions";
 import { BROWSER_DYNAMIC_TOOLS } from "../src/backend/browser-tools";
 import { runCauseEffect } from "../src/backend/effect-boundary";
 import type { DynamicToolCallParams, DynamicToolResult } from "../src/backend/protocol";
 import type { VaultCardSecret } from "../src/backend/vault-items";
+import {
+  argument,
+  destroyFixture,
+  fixturePaths,
+  fixtureProgress,
+  hiddenFixtureWindow,
+  launchFixture,
+  listenOnLoopback,
+  writeFixtureReport,
+} from "./browser-electron-fixture";
 import { parseBrowserToolText } from "./browser-snapshot-text";
 
-const argument = (name: string) => {
-  const value = process.argv.find((item) => item.startsWith(`--${name}=`))?.slice(name.length + 3);
-  if (!value) throw new Error(`Missing ${name}.`);
-  return value;
-};
-const fixtureRoot = argument("fixture-root");
-const reportPath = argument("report-path");
+const { fixtureRoot, reportPath } = fixturePaths();
 const runId = argument("run-id");
 
-// A test card number with a valid checksum. It is not a real account.
 const CARD: VaultCardSecret = {
   number: "4242424242424242",
   securityCode: "737",
@@ -34,7 +36,6 @@ const CARD: VaultCardSecret = {
 const CARD_ID = "card-fixture";
 const CHECKOUT = "https://checkout.openbot.test";
 const SCRIPTED = "https://scripted.openbot.test";
-// A refused evaluate still marks the checkout site as scripted, so later fills use another site.
 const SHOP = "https://shop.openbot.test";
 const PAYMENTS = "https://payments.cardfixture.test";
 
@@ -47,15 +48,13 @@ const snapshotSchema = z.object({
 const fillSchema = z.object({
   filled: z.array(z.string()),
   unconfirmed: z.array(z.string()).optional(),
-  snapshot: snapshotSchema,
+  snapshot: snapshotSchema.omit({ elements: true }),
 });
 
-const cases: string[] = [];
+const { cases, phase, recordCases, currentPhase } = fixtureProgress(runId);
 const formats: Record<string, string> = {};
-let currentPhase = "entry";
 let sequence = 0;
 
-/** A form a page can show: main-frame fields with native month and year selects, or a frame's one expiry field. */
 function checkoutForm(kind: "selects" | "expiry", method = "post"): string {
   const months = Array.from(
     { length: 12 },
@@ -78,7 +77,6 @@ function checkoutForm(kind: "selects" | "expiry", method = "post"): string {
   <script>
   document.addEventListener('input', (event) => {
     if (event.target instanceof HTMLInputElement) event.target.dataset.trusted = String(event.isTrusted);
-    // Some pages echo a field in the title. The agent must not read the number there.
     if (event.target.id === 'number') document.title = 'Card ' + event.target.value;
   });
   </script>`;
@@ -101,36 +99,18 @@ const server = createServer((_request, response) => {
 let browser: BrowserHost | undefined;
 let window: BrowserWindow | undefined;
 
-void main().catch((error) => {
-  process.stderr.write(`${redactText(String(error))}\n`);
-  app.exit(1);
-});
+void launchFixture(fixtureRoot, main);
 
 async function main(): Promise<void> {
-  app.setPath("userData", join(fixtureRoot, "profile"));
-  app.setPath("sessionData", join(fixtureRoot, "session"));
-  if (process.platform === "darwin") app.setActivationPolicy("accessory");
   phase("entry-start");
   try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    assert(address && typeof address === "object", "Fixture server address missing.");
-    const httpOrigin = `http://127.0.0.1:${address.port}`;
+    const fixturePort = await listenOnLoopback(server);
+    const httpOrigin = `http://127.0.0.1:${fixturePort}`;
     await app.whenReady();
-    window = new BrowserWindow({
-      show: false,
-      width: 1024,
-      height: 768,
-      focusable: false,
-      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-    });
+    window = hiddenFixtureWindow();
     browser = new BrowserHost(window, join(fixtureRoot, "downloads"), join(fixtureRoot, "tabs.json"));
     const host = browser;
 
-    // HTTPS is served inside the browser session, so no certificate or network service is used.
     phase("https-fixtures");
     const seed = await runCauseEffect(host.open(`${httpOrigin}/seed`, "card-thread", "card-agent"));
     const seedContents = webContents.getAllWebContents().find((contents) => contents.getURL() === seed.url);
@@ -160,18 +140,33 @@ async function main(): Promise<void> {
       turnId: "card-turn",
       callId: `card-${++sequence}`,
     });
-    // The owner's approvals, as the Vault keeps them, and the answer the owner gives to the next card.
     const approvedSites = new Map<string, Set<string>>();
     const approvals: Array<{ page: string; frames: readonly string[] }> = [];
+    const charges: Array<{ amountCents: number | null; item: string }> = [];
+    const notices: string[] = [];
     let ownerAnswer = true;
+    let limitCents = 0;
+    let approvedFill: string | null = null;
     const cardVault: BrowserCardVault = {
       secret: (cardId) => (cardId === CARD_ID ? CARD : null),
-      approved: (_cardId, page, frames) => frames.every((frame) => approvedSites.get(page)?.has(frame)),
-      approve: (_cardId, page, frames) =>
+      allow: (fill: BrowserCardFill, alreadyCharged) =>
         Effect.sync(() => {
+          if (!fill.frames.every((frame) => approvedSites.get(fill.page)?.has(frame))) return false;
+          if (alreadyCharged) return true;
+          const withinLimit = fill.amountCents !== null && fill.amountCents <= limitCents;
+          if (!withinLimit && approvedFill !== cardFillKey(fill)) return false;
+          approvedFill = null;
+          charges.push({ amountCents: fill.amountCents, item: fill.item });
+          return true;
+        }),
+      charged: ({ item }) => notices.push(item),
+      approve: (fill) =>
+        Effect.sync(() => {
+          const { page, frames } = fill;
           approvals.push({ page, frames });
           if (!ownerAnswer) return false;
           approvedSites.set(page, new Set([...(approvedSites.get(page) ?? []), ...frames]));
+          approvedFill = cardFillKey(fill);
           return true;
         }),
     };
@@ -183,7 +178,6 @@ async function main(): Promise<void> {
       assert(!result.success, "The call succeeded where a refusal was expected.");
       return text(result);
     };
-    /** No card value in a text that leaves the host. */
     const assertHidden = (value: string, where: string) => {
       assert(!/4242[\s.-]*4242[\s.-]*4242[\s.-]*4242/u.test(value), `The card number is in ${where}.`);
       assert(!/(?<![0-9])737(?![0-9])/u.test(value), `The security code is in ${where}.`);
@@ -193,7 +187,6 @@ async function main(): Promise<void> {
       assert(contents, "Missing fixture contents.");
       return contents;
     };
-    /** Waits until the document, and each frame in it, has loaded. */
     const loaded = async (contents: WebContents, frames = 1) => {
       for (;;) {
         const ready = await Promise.all(
@@ -208,13 +201,13 @@ async function main(): Promise<void> {
     const open = async (url: string, frames = 1) => {
       const opened = await call("open", { url: `${url}${url.includes("?") ? "&" : "?"}n=${++sequence}` });
       assert(opened.success, "Fixture tab did not open.");
-      const tab = z.object({ tab: z.object({ id: z.string(), url: z.string() }) }).parse(JSON.parse(text(opened))).tab;
+      const tab = z.object({ tabId: z.string(), url: z.string() }).parse(JSON.parse(text(opened)));
       const contents = contentsOf(tab.url);
       await loaded(contents, frames);
-      return { tabId: tab.id, contents };
+      return { tabId: tab.tabId, contents };
     };
     const snapshot = async (tabId: string) => {
-      const result = await call("snapshot", { tabId, image: "never" });
+      const result = await call("snapshot", { tabId, image: "never", full: true });
       assert(result.success, "Fixture snapshot failed.");
       assertHidden(text(result), "a snapshot");
       return snapshotSchema.parse(parseBrowserToolText(text(result)));
@@ -256,7 +249,6 @@ async function main(): Promise<void> {
     const declined = await call("fill_card", { tabId: main.tabId, cardId: CARD_ID, targets: mainTargets });
     assert(failure(declined).includes("did not approve"), "A declined fill was not refused.");
     assert.equal((await values(main.contents)).number?.value, "", "A declined fill typed the number.");
-    // A hidden window records no frames, so the stop can fail; a discarded recording fails another way.
     const kept = await call("recording_stop", { tabId: main.tabId });
     assert(!text(kept).includes("not being recorded"), "A declined fill discarded the recording.");
     assert.deepEqual(approvals, [{ page: CHECKOUT, frames: [CHECKOUT] }], "The approval did not name the page.");
@@ -377,9 +369,80 @@ async function main(): Promise<void> {
       targets: { number: ref(await snapshot(framed.tabId), "Card number") },
     });
     assert(refill.success, `The approved site was refused: ${redactText(text(refill))}`);
-    assert.equal(approvals.length, asked, "An approved site asked the owner again.");
-    recordCases("payment-frame-fill", "expiry-placeholder-format", "approval-frames-named", "approved-site-no-ask");
+    assert.equal(approvals.length, asked + 1, "A second fill with no amount did not ask the owner.");
+    recordCases("payment-frame-fill", "expiry-placeholder-format", "approval-frames-named", "no-amount-refill-asks");
     await runCauseEffect(host.close(framed.tabId));
+
+    phase("card-limit");
+    limitCents = 3_890;
+    const paid = await open(`${CHECKOUT}/checkout`);
+    const pay = async (amountUsd: number, item: string) => {
+      const result = await call("fill_card", {
+        tabId: paid.tabId,
+        cardId: CARD_ID,
+        targets: { number: ref(await snapshot(paid.tabId), "Card number") },
+        payment: { amountUsd, item },
+      });
+      assert(result.success, `The payment fill failed: ${redactText(text(result))}`);
+    };
+    const askedBefore = approvals.length;
+    charges.length = 0;
+    notices.length = 0;
+    await pay(38.9, "Printer paper");
+    assert.equal(approvals.length, askedBefore, "A payment within the limit asked the owner.");
+    assert.deepEqual(charges, [{ amountCents: 3_890, item: "Printer paper" }], "The amount did not become cents.");
+    await pay(38.9, "Printer paper");
+    assert.equal(charges.length, 1, "A second fill of the same payment was charged again.");
+    assert.deepEqual(notices, ["Printer paper"], "The payment was not told once.");
+    await paid.contents.mainFrame.executeJavaScript(
+      "(() => { const field = document.getElementById('number'); field.replaceWith(field.cloneNode()); })()",
+    );
+    await pay(38.9, "Printer paper");
+    assert.equal(charges.length, 2, "The same payment in a new form of the page was not charged.");
+    const moved = new Promise<void>((resolve) => paid.contents.once("did-navigate-in-page", () => resolve()));
+    await paid.contents.mainFrame.executeJavaScript("history.pushState(null, '', '/checkout?order=2')");
+    await moved;
+    await pay(38.9, "Printer paper");
+    assert.equal(charges.length, 3, "The same payment after an address change was not charged.");
+    assert.equal(approvals.length, askedBefore, "A new payment within the limit asked the owner.");
+    await pay(38.901, "Printer paper, 6 packs");
+    assert.equal(approvals.length, askedBefore + 1, "A payment above the limit did not ask the owner.");
+    assert.deepEqual(charges.at(-1), { amountCents: 3_891, item: "Printer paper, 6 packs" });
+    const noAmount = await call("fill_card", {
+      tabId: paid.tabId,
+      cardId: CARD_ID,
+      targets: { number: ref(await snapshot(paid.tabId), "Card number") },
+    });
+    assert(noAmount.success, `The fill with no amount failed: ${redactText(text(noAmount))}`);
+    assert.equal(approvals.length, askedBefore + 2, "A fill with no amount did not ask the owner.");
+    await paid.contents.mainFrame.executeJavaScript(
+      "document.getElementById('number').addEventListener('input', () => document.getElementById('code')?.remove(), { once: true })",
+    );
+    charges.length = 0;
+    notices.length = 0;
+    const stopped = await snapshot(paid.tabId);
+    const interrupted = await call("fill_card", {
+      tabId: paid.tabId,
+      cardId: CARD_ID,
+      targets: { number: ref(stopped, "Card number"), securityCode: ref(stopped, "Security code") },
+      payment: { amountUsd: 10, item: "Envelopes" },
+    });
+    assert(failure(interrupted).includes("Card fill stopped"), "A fill with a removed field did not stop.");
+    assert.equal(charges.length, 1, "The stopped fill was not charged.");
+    assert.deepEqual(notices, ["Envelopes"], "The charge of a stopped fill was not told.");
+    await pay(10, "Envelopes");
+    assert.equal(charges.length, 1, "The retry of a stopped fill was charged again.");
+    assert.deepEqual(notices, ["Envelopes"], "The retry of a stopped fill was told again.");
+    recordCases(
+      "stopped-fill-told",
+      "limit-no-ask",
+      "same-payment-charged-once",
+      "new-form-charged-again",
+      "new-address-charged-again",
+      "over-limit-asks",
+      "no-amount-asks",
+    );
+    await runCauseEffect(host.close(paid.tabId));
 
     phase("refusals");
     const unknown = await call("fill_card", {
@@ -431,33 +494,21 @@ async function main(): Promise<void> {
       scope: "Owned hidden native process, temporary profile, synthetic HTTPS pages and a test card number.",
     };
     assertHidden(JSON.stringify(report), "the report");
-    await mkdir(dirname(reportPath), { recursive: true });
-    await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+    await writeFixtureReport(reportPath, report);
   } catch (error) {
-    await mkdir(dirname(reportPath), { recursive: true });
-    await writeFile(
-      reportPath,
-      `${JSON.stringify({ status: "failed", runId, sourceSha: argument("source-sha"), phase: currentPhase, cases, reason: redactText(String(error)) }, null, 2)}\n`,
-    );
+    await writeFixtureReport(reportPath, {
+      status: "failed",
+      runId,
+      sourceSha: argument("source-sha"),
+      phase: currentPhase(),
+      cases,
+      reason: redactText(String(error)),
+    });
     process.exitCode = 1;
   } finally {
     phase("native-cleanup");
-    if (browser) await runCauseEffect(browser.destroy());
-    if (window && !window.isDestroyed()) window.destroy();
+    await destroyFixture(browser, window);
     await new Promise<void>((resolve) => server.close(() => resolve()));
     app.exit(Number(process.exitCode ?? 0));
-  }
-}
-
-function phase(name: string): void {
-  currentPhase = name;
-  // Machine-readable: phase receipts contain no page or card data.
-  process.stdout.write(`${JSON.stringify({ runId, phase: name, status: "running" })}\n`);
-}
-
-function recordCases(...names: string[]): void {
-  for (const name of names) {
-    cases.push(name);
-    process.stdout.write(`${JSON.stringify({ runId, case: name, status: "passed" })}\n`);
   }
 }

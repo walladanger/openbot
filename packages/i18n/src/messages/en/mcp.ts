@@ -6,6 +6,8 @@ export const messages = defineMessages("mcp", {
   "mcp.connect.notConnected": "Not connected",
   "mcp.connect.close": "Close connect {name}",
   "mcp.connect.getKey": "Get a key",
+  "mcp.connect.useKey": "Use an API key instead",
+  "mcp.connect.useSignIn": "Sign in instead",
   "mcp.connect.keyDescription":
     "Paste a credential from your {name} account. OpenBot connects with it and keeps it on {host}.",
   "mcp.connect.thisComputer": "this computer",
@@ -25,8 +27,13 @@ export const messages = defineMessages("mcp", {
   "mcp.signIn.waiting": "Waiting for the browser…",
   "mcp.signIn.continue": "Continue to {name}",
   "mcp.signIn.pageDescription": "This page is open in the browser on {host}. Sign in here.",
-  "mcp.server.loadFailed": "The MCP servers could not load.",
+  "mcp.signIn.copyHint": "If the page does not load, copy the link and open it in another browser.",
+  "mcp.signIn.copyLink": "Copy link",
+  "mcp.signIn.pasteHint":
+    "If you sign in on another device, copy the address that its browser shows at the end and paste it here.",
   "mcp.test.connected": { one: "Connected · {count} tool", other: "Connected · {count} tools" },
+  "mcp.test.noTools":
+    "Connected, but the server lists no tools. Check which tools are turned on in the service's own settings, then test again.",
   "mcp.status.testing": "Testing…",
   "mcp.status.failed": "Failed",
   "mcp.status.enabled": "Enabled",
@@ -34,6 +41,7 @@ export const messages = defineMessages("mcp", {
   "mcp.status.signedIn": "Signed in",
   "mcp.status.signingIn": "Signing in…",
   "mcp.status.signInNeeded": "Sign-in needed",
+  "mcp.status.signInAppNeeded": "Sign-in app needed",
   "mcp.status.refused": "Refused",
   "mcp.status.checkUrl": "Check the URL",
   "mcp.status.noAnswer": "No answer",
@@ -51,12 +59,6 @@ export const messages = defineMessages("mcp", {
   "mcp.panel.noAnswer": "That server did not answer.",
   "mcp.panel.connectTitle": "Connect to a custom MCP",
   "mcp.panel.editTitle": "Edit MCP server",
-  "mcp.panel.changesNotSaved": "Changes not saved",
-  "mcp.panel.title": "MCP servers",
-  "mcp.panel.description":
-    "Model Context Protocol servers give this server’s agents extra tools. Claude and Codex agents get only the servers in this list; OpenCode and Grok agents can also start servers from their own configuration files.",
-  "mcp.panel.connectCustom": "Connect a custom MCP",
-  "mcp.panel.empty": "No MCP servers yet.",
   "mcp.panel.enable": "Enable {name}",
   "mcp.panel.detailsTitle": "Details",
   "mcp.panel.detailsDescription": "Name this server and choose how OpenBot reaches it.",
@@ -68,6 +70,8 @@ export const messages = defineMessages("mcp", {
   "mcp.panel.commandDescription":
     "The program only. The launch does not read this field as a command line, so a word such as serve-sqlite goes in Arguments below.",
   "mcp.panel.arguments": "Arguments",
+  "mcp.panel.argumentsDescription":
+    "Put each argument in its own row, for example -y in one row and the package name in the next. Keep a folder path with spaces in one row.",
   "mcp.panel.addArgument": "Add argument",
   "mcp.panel.argument": "Argument {position}",
   "mcp.panel.removeArgument": "Remove argument {position}",
@@ -95,19 +99,17 @@ export const messages = defineMessages("mcp", {
   "mcp.panel.value": "Value",
   "mcp.panel.testTitle": "Test",
   "mcp.panel.testDescription":
-    "Connects once with these settings and reports the tools it offers. Nothing is saved or kept.",
+    "Connects once with these settings and reports the tools it offers. It does not save the server settings.",
   "mcp.panel.testConnection": "Test connection",
   "mcp.panel.notTested": "Not tested yet.",
-  "mcp.panel.removeTitle": "Remove {name}?",
-  "mcp.panel.removeDescription": "Its tools stop being offered to this server’s agents. The configuration is not kept.",
-  "mcp.panel.removeConfirm": "Remove MCP server",
-  "mcp.panel.actionsFor": "Actions for {name}",
-  "mcp.panel.testUnavailable": "This server cannot be tested here.",
   "mcp.panel.signIn": "Sign in",
   "mcp.panel.signOut": "Sign out",
+  "mcp.panel.alreadySignedIn":
+    "OpenBot is already signed in to {name}. To sign in again, choose Sign out, then Sign in.",
   "mcp.panel.cancelSignIn": "Cancel sign-in",
+  "mcp.panel.useAddress": "Use this address",
   "mcp.panel.signInTo": "Sign in to {name}",
-  "mcp.panel.cancelSignInTo": "Cancel sign-in to {name}",
+  "mcp.panel.noSignInNeeded": "{name} does not need a sign-in. It works as it is.",
   "mcp.panel.signInWaiting": {
     one: "Finish the sign-in in your browser. OpenBot stops waiting after {count} minute.",
     other: "Finish the sign-in in your browser. OpenBot stops waiting after {count} minutes.",
@@ -116,6 +118,7 @@ export const messages = defineMessages("mcp", {
     one: "Opening the sign-in page on {host}. OpenBot stops waiting after {count} minute.",
     other: "Opening the sign-in page on {host}. OpenBot stops waiting after {count} minutes.",
   },
+  "mcp.panel.addSignInApp": "Add a sign-in app",
   "mcp.panel.appTitle": "Sign-in app",
   "mcp.panel.appDescription":
     "Use an OAuth app that you registered with the server’s provider. OpenBot uses it when the server cannot register OpenBot by itself. Leave it empty to let OpenBot register.",
@@ -141,12 +144,13 @@ export const messages = defineMessages("mcp", {
   "mcp.panel.appSaved": "App saved. Sign in to use it.",
   "mcp.panel.appRemoved": "App removed.",
   "mcp.signIn.relayDescription":
-    "Check that the sign-in page is on {page}, then open it in your browser. When you finish, OpenBot sends the sign-in to {host}.",
+    "Sign in on {page} in your browser. When you finish, OpenBot sends the sign-in to {host}.",
   "mcp.signIn.relayOpenDescription":
-    "Open the sign-in page of {page} in your browser. When you finish, paste the address that the browser shows here. OpenBot then sends the sign-in to {host}.",
+    "Sign in on {page} in your browser. When you finish, paste the address that the browser shows here. OpenBot then sends the sign-in to {host}.",
   "mcp.signIn.relayDeviceDescription":
-    "Check that the sign-in page is on {page}, then open it in your browser and finish there. {host} sees the sign-in by itself.",
+    "Sign in on {page} in your browser and finish there. {host} sees the sign-in by itself.",
   "mcp.signIn.relayOpen": "Open sign-in page",
+  "mcp.signIn.relayCopy": "Copy link",
   "mcp.signIn.relayPasteHint":
     "If the browser does not come back to OpenBot, copy the address that it shows and paste it here.",
   "mcp.signIn.relayPasteRequired":
@@ -155,4 +159,22 @@ export const messages = defineMessages("mcp", {
   "mcp.signIn.relaySend": "Send",
   "mcp.panel.callbackUrlRelayed":
     "The sign-in page opens in your browser, and OpenBot on your computer sends the sign-in to {host}. Add this exact URL to the allowed redirect URLs of the app.",
+  "mcp.installLink.title": "Add an MCP server from a link",
+  "mcp.installLink.refusedTitle": "OpenBot cannot use this MCP link",
+  "mcp.installLink.description":
+    "An app outside OpenBot sent this link. OpenBot fills in the form. It saves nothing until you check the values and select Save.",
+  "mcp.installLink.noServer":
+    "You cannot add MCP servers on your OpenBot servers. Ask an admin of the server for access.",
+  "mcp.installLink.server": "Server to add it to",
+  "mcp.installLink.noticeTitle": "These values came from a link",
+  "mcp.installLink.notice":
+    "An app outside OpenBot sent this name and address. Check them before you save. Add only servers that you trust.",
+  "mcp.installLink.refused.config": "The link is damaged or incomplete.",
+  "mcp.installLink.refused.name": "The name in the link is missing or too long, or OpenBot already uses it.",
+  "mcp.installLink.refused.stdio":
+    "The link asks OpenBot to run a command. OpenBot adds only HTTP MCP servers from a link.",
+  "mcp.installLink.refused.transport": "The server uses SSE. OpenBot connects only to Streamable HTTP MCP servers.",
+  "mcp.installLink.refused.credentials":
+    "The link contains headers or environment variables. OpenBot does not take keys from a link. The server must use sign-in.",
+  "mcp.installLink.refused.url": "The server address in the link is not a valid http or https address.",
 });

@@ -1,11 +1,13 @@
 import { isString } from "@openbot/contracts/runtime-values";
 import {
   GITHUB_REPOSITORY_NAME_PATTERN,
+  GITHUB_ROUTE_ACCOUNTS_LIMIT,
   GITHUB_ROUTE_REPOSITORIES_LIMIT,
 } from "@openbot/contracts/signal-protocol/github-route";
 import { createFileRoute } from "@tanstack/solid-router";
 import { Effect } from "effect";
 import { runApiResponse } from "../../../../../server/effect-runtime";
+import type { GitHubRepositoryRoute } from "../../../../../server/github-installation-tokens";
 import { readJsonObject } from "../../../../../server/json-body";
 import {
   apiError,
@@ -17,9 +19,6 @@ import {
 } from "../../../../../server/request-auth";
 import { requestSourceIp } from "../../../../../server/source-ip";
 
-// The host proves its machine token, as it does for a Signal ticket, and sends its GitHub sign-in
-// and the repositories that its GitHub triggers watch. The ticket names only the repositories that
-// the sign-in can see through an installation of the OpenBot GitHub App. D1 keeps none of it.
 export const Route = createFileRoute("/v2/remote/hosts/$hostId/github-route")({
   server: {
     handlers: {
@@ -39,12 +38,19 @@ export const Route = createFileRoute("/v2/remote/hosts/$hostId/github-route")({
               !names.every((name) => isString(name) && GITHUB_REPOSITORY_NAME_PATTERN.test(name))
             )
               return apiError(400, "invalid_remote_request", "The repository list is invalid.");
+            const otherTokens = body.githubTokens ?? [];
+            if (
+              !Array.isArray(otherTokens) ||
+              otherTokens.length > GITHUB_ROUTE_ACCOUNTS_LIMIT ||
+              !otherTokens.every((token) => isString(token) && token.length > 0)
+            )
+              return apiError(400, "invalid_remote_request", "The GitHub sign-in list is invalid.");
             const githubToken = body.githubToken;
             return json(
               yield* requestRemoteControlPlane().issueGitHubRoute(
                 params.hostId,
                 body.machineToken,
-                Effect.suspend(() => requestGitHubInstallationTokens().repositoryRoutes(githubToken, names)),
+                Effect.suspend(() => accountRoutes(githubToken, otherTokens, names)),
               ),
             );
           }),
@@ -52,4 +58,20 @@ export const Route = createFileRoute("/v2/remote/hosts/$hostId/github-route")({
         ),
     },
   },
+});
+
+const accountRoutes = Effect.fn("GitHubRoute.accountRoutes")(function* (
+  githubToken: string,
+  otherTokens: readonly string[],
+  names: readonly string[],
+) {
+  const tokens = requestGitHubInstallationTokens();
+  const routes: GitHubRepositoryRoute[] = yield* tokens.repositoryRoutes(githubToken, names);
+  for (const token of otherTokens) {
+    const routed = new Set(routes.map((route) => route.fullName.toLowerCase()));
+    const remaining = names.filter((name) => !routed.has(name.toLowerCase()));
+    if (remaining.length === 0) break;
+    routes.push(...(yield* tokens.repositoryRoutes(token, remaining).pipe(Effect.orElseSucceed(() => []))));
+  }
+  return routes;
 });

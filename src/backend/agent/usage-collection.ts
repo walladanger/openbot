@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { accountUsageCoversModel, isKeyOnlyProvider } from "@openbot/contracts/agent-providers";
 import { type AgentSummary, isAgentModel, type UsageTokens, WORKFLOWS_USAGE_ID } from "@openbot/contracts/ipc";
 import { type DynamicRecord, isDynamicRecord } from "@openbot/contracts/runtime-values";
 import { createOpenBotLogger } from "@openbot/logging";
@@ -7,12 +8,12 @@ import type { ProviderSession } from "../database/provider-sessions";
 import { getRecord, getString } from "../protocol";
 
 const logger = createOpenBotLogger("usage-collection");
+const GROK_USD_TICKS = 10_000_000_000;
 
 function count(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-/** Translates provider counters at the process boundary, without retaining provider payloads. */
 export function collectProviderUsage(
   usage: AgentUsage,
   agent: Pick<AgentSummary, "id" | "model">,
@@ -23,6 +24,7 @@ export function collectProviderUsage(
   if (method === "turn/started") {
     const turnId = getString(getRecord(params, "turn"), "id");
     if (turnId) usage.startTurn(agent.id, session.id, turnId, session.provider, agent.model);
+    if (session.provider === "antigravity") usage.antigravitySubagentUsageSince();
     return;
   }
   if (method === "model/rerouted") {
@@ -34,26 +36,12 @@ export function collectProviderUsage(
   if (method !== "thread/tokenUsage/updated" && method !== "openbot/usage") return;
   const turnId = getString(params, "turnId") ?? "baseline";
   if (session.provider === "codex") {
-    const tokenUsage = getRecord(params, "tokenUsage");
-    const tokens = codexTokens(getRecord(tokenUsage, "total"));
-    if (!tokens) return;
-    const last = codexTokens(getRecord(tokenUsage, "last"));
-    const previousTokens = last && before(tokens, last);
-    usage.record({
+    recordCodexTokens(usage, params, {
       agentId: agent.id,
       sessionId: session.id,
       turnId,
-      provider: session.provider,
-      model: usage.turnModel(agent.id, session.id, turnId) ?? agent.model,
-      // `:codex` counted cache writes as uncached input, so this counter starts again. Its first
-      // update records only the last request: the requests before it were counted by `:codex`, or
-      // ran in a task before task usage was collected. The last request ran now, also in a session
-      // from before collection started. Without the last request, the update is a baseline.
+      model: () => usage.turnModel(agent.id, session.id, turnId) ?? agent.model,
       counterId: `${session.id}:codex:cache-writes`,
-      previousTokens,
-      lastRequestInputTokens: last && sum(last),
-      tokens,
-      baseline: turnId === "baseline" || !previousTokens,
     });
     return;
   }
@@ -62,6 +50,8 @@ export function collectProviderUsage(
     const counterId = getString(params, "counterId");
     if (!models || !counterId) return;
     const turnModels = getRecord(params, "turnModelUsage");
+    const restarted = isDynamicRecord(params) ? params.restartedModels : null;
+    const restartedModels = Array.isArray(restarted) ? restarted : [];
     for (const [model, value] of Object.entries(models)) {
       if (!isDynamicRecord(value) || !isAgentModel(model)) continue;
       const turnModel = turnModels && claudeTurnModel(turnModels, models, model);
@@ -78,12 +68,12 @@ export function collectProviderUsage(
         provider: session.provider,
         model,
         counterId: `${session.id}:${counterId}:${model}`,
-        // `modelUsage` counts the whole session, and a resumed session starts from its saved
-        // totals. The first report of a resumed process carries `turnModelUsage`: the totals
-        // before this turn's requests are the baseline, so the turn books only its own requests.
         previousTokens: turnModels && earlier(tokens, claudeTurnTokens(turnModel ?? null)),
-        // Prices this turn from list rates when Claude gives no cost for it.
-        smallestRequestInputTokens: turnModel ? count(turnModel.smallestRequestInputTokens) : null,
+        processTotals: true,
+        restartedTotals: restartedModels.includes(model),
+        requestTokens: Array.isArray(turnModel?.requests)
+          ? turnModel.requests.filter(isDynamicRecord).map(claudeRequestTokens)
+          : null,
         baseline: false,
         tokens,
         reportedCost: value.costBasis === "unknown" || value.costBasis === "managed" ? null : cost(value.costUSD),
@@ -93,15 +83,8 @@ export function collectProviderUsage(
   }
   const value = getRecord(params, "usage");
   if (!value) return;
-  // A model chosen while the turn runs applies from the next turn, so the turn keeps its own.
   const model = usage.turnModel(agent.id, session.id, turnId) ?? agent.model;
   if (session.provider === "antigravity") {
-    // Antigravity 1.4.3 sends the tokens of this prompt only: `_extract_turn_usage` subtracts the
-    // session's total at the turn's start, and a restored session starts from its saved total. So
-    // each prompt is its own counter, also when a delivery that hit a limit runs again with the same
-    // turn ID. Gemini bills thinking as output, and Antigravity sends it apart.
-    const tokens = acpTokens(value);
-    const thought = count(value.thoughtTokens);
     usage.record({
       agentId: agent.id,
       sessionId: session.id,
@@ -110,15 +93,16 @@ export function collectProviderUsage(
       model,
       counterId: `${session.id}:antigravity:${getString(params, "promptId") ?? turnId}`,
       baseline: false,
-      tokens: { ...tokens, output: tokens.output === null ? null : tokens.output + (thought ?? 0) },
+      tokens: {
+        uncachedInput: count(value.inputTokens),
+        ...acpCacheUsage(value),
+        output: count(value.outputTokens),
+      },
     });
+    recordAntigravitySubagents(usage, agent.id, session.id, turnId, params);
     return;
   }
   if (session.provider === "opencode") {
-    // OpenCode 1.19 and 2.x send the tokens of this prompt only (`state.usage.turn` starts again for
-    // each prompt). `inputTokens` is the uncached input, and each cache and thinking field is left
-    // out when it is 0, so a missing one is 0. Reasoning is billed as output. The cost is the
-    // session's total, so its own counter keeps the last one.
     const output = count(value.outputTokens);
     usage.record({
       agentId: agent.id,
@@ -128,21 +112,49 @@ export function collectProviderUsage(
       model,
       counterId: `${session.id}:opencode:${getString(params, "promptId") ?? turnId}`,
       costCounterId: `${session.id}:opencode:cost`,
-      reportedCost: isDynamicRecord(params) ? cost(params.cost) : null,
+      reportedCost: isDynamicRecord(params) && !accountUsageCoversModel("opencode", model) ? cost(params.cost) : null,
       baseline: false,
       tokens: {
         uncachedInput: count(value.inputTokens),
-        cachedInput: count(value.cachedReadTokens ?? 0),
-        cacheCreation: count(value.cachedWriteTokens ?? 0),
+        ...acpCacheUsage(value),
         output: output === null ? null : output + (count(value.thoughtTokens ?? 0) ?? 0),
       },
     });
     return;
   }
-  // ACP `Usage` is session-cumulative by contract: its fields are documented as "Sum of all token
-  // types across session" and "Total input tokens across all turns". So one counter per session,
-  // like Codex, and the first report of a session that predates collection is a baseline: it
-  // carries tokens spent before analytics existed.
+  if (session.provider === "grok") {
+    const ticks = cost(value.costUsdTicks);
+    usage.record({
+      agentId: agent.id,
+      sessionId: session.id,
+      turnId,
+      provider: session.provider,
+      model,
+      counterId: `${session.id}:grok:${getString(params, "promptId") ?? turnId}`,
+      baseline: false,
+      tokens: acpTokens({ ...value, cachedWriteTokens: value.cacheCreationTokens }),
+      reportedCost: ticks === null ? null : ticks / GROK_USD_TICKS,
+    });
+    return;
+  }
+  if (session.provider === "acp" || session.provider === "mistral") {
+    usage.record({
+      agentId: agent.id,
+      sessionId: session.id,
+      turnId,
+      provider: session.provider,
+      model,
+      counterId: `${session.id}:${session.provider}:${getString(params, "promptId") ?? turnId}`,
+      costCounterId: `${session.id}:grok`,
+      baseline: false,
+      tokens: acpTokens(value),
+      reportedCost: isDynamicRecord(params) ? cost(params.cost) : null,
+      zeroCostUnpriced: true,
+    });
+    return;
+  }
+  const sessionCost = session.provider === "pi" || isKeyOnlyProvider(session.provider);
+  const reportedCost = sessionCost && isDynamicRecord(params) ? cost(params.cost) : null;
   usage.record({
     agentId: agent.id,
     sessionId: session.id,
@@ -152,13 +164,97 @@ export function collectProviderUsage(
     counterId: `${session.id}:grok`,
     baseline: session.createdAt < usage.collectionStartedAt(),
     tokens: acpTokens(value),
+    reportedCost,
+    zeroCostUnpriced: sessionCost,
   });
 }
 
-/**
- * Collects the usage of one workflow model or condition step under the reserved Workflows row. The
- * step is its own session, so its counters never meet those of another step on the same process.
- */
+function recordAntigravitySubagents(
+  usage: AgentUsage,
+  agentId: string,
+  sessionId: string,
+  turnId: string,
+  params: unknown,
+): void {
+  const entries = isDynamicRecord(params) && Array.isArray(params.subagentUsage) ? params.subagentUsage : [];
+  if (entries.length === 0) return;
+  const since = Date.parse(usage.antigravitySubagentUsageSince());
+  for (const entry of entries) {
+    const conversationId = getString(entry, "conversationId");
+    const model = getString(entry, "model");
+    const tokens = getRecord(entry, "tokens");
+    if (!conversationId || !isAgentModel(model) || !tokens) continue;
+    usage.record({
+      agentId,
+      sessionId,
+      turnId,
+      provider: "antigravity",
+      model,
+      counterId: `antigravity:subagent:${conversationId}:${model}`,
+      baseline: !(isDynamicRecord(entry) && typeof entry.modifiedAt === "number" && entry.modifiedAt >= since),
+      skipEmpty: true,
+      tokens: {
+        uncachedInput: count(tokens.uncachedInput),
+        cachedInput: count(tokens.cachedInput),
+        cacheCreation: count(tokens.cacheCreation),
+        output: count(tokens.output),
+      },
+    });
+  }
+}
+
+export function collectCodexChildUsage(
+  usage: AgentUsage,
+  agent: Pick<AgentSummary, "id" | "model">,
+  session: Pick<ProviderSession, "id" | "provider">,
+  child: { threadId: string; turnId: string; model: string | null; spawned: boolean },
+  params: unknown,
+): void {
+  if (session.provider !== "codex") return;
+  recordCodexTokens(usage, params, {
+    agentId: agent.id,
+    sessionId: session.id,
+    turnId: child.turnId,
+    model: () =>
+      isAgentModel(child.model) ? child.model : (usage.turnModel(agent.id, session.id, child.turnId) ?? agent.model),
+    counterId: `${session.id}:codex:subagent:${child.threadId}`,
+    startsAtZero: child.spawned,
+  });
+}
+
+function recordCodexTokens(
+  usage: AgentUsage,
+  params: unknown,
+  target: {
+    agentId: string;
+    sessionId: string;
+    turnId: string;
+    model: () => string;
+    counterId: string;
+    startsAtZero?: boolean;
+  },
+): void {
+  const tokenUsage = getRecord(params, "tokenUsage");
+  const tokens = codexTokens(getRecord(tokenUsage, "total"));
+  if (!tokens) return;
+  const last = codexTokens(getRecord(tokenUsage, "last"));
+  const previousTokens = target.startsAtZero
+    ? { uncachedInput: 0, cachedInput: 0, cacheCreation: 0, output: 0 }
+    : last && before(tokens, last);
+  usage.record({
+    agentId: target.agentId,
+    sessionId: target.sessionId,
+    turnId: target.turnId,
+    provider: "codex",
+    model: target.model(),
+    counterId: target.counterId,
+    previousTokens,
+    lastRequestInputTokens: last && sum(last),
+    tokens,
+    baseline: target.turnId === "baseline" || !previousTokens,
+  });
+}
+
 export function workflowUsageObserver(
   usage: AgentUsage,
   provider: ProviderSession["provider"],
@@ -174,31 +270,44 @@ export function workflowUsageObserver(
   };
 }
 
-/**
- * Collects the usage of one background memory review under its agent. The review is its own session,
- * so its counters never meet those of the agent's turns.
- */
-export function memoryReviewUsageObserver(
+export function sideSessionUsageObserver(
+  kind:
+    | "memory-review"
+    | "assistance-review"
+    | "assistance-investigation"
+    | "follow-up"
+    | "finish-check"
+    | "routine-report-check"
+    | "web-search"
+    | "voice-summary"
+    | "thread-title"
+    | "meet-reply",
   usage: AgentUsage,
   agentId: string,
   provider: ProviderSession["provider"],
   model: AgentSummary["model"],
+  sessionId = `${kind}:${randomUUID()}`,
 ): (notification: { method: string; params?: unknown }) => void {
-  const session = { id: `memory-review:${randomUUID()}`, provider, createdAt: new Date().toISOString() };
+  const session = { id: sessionId, provider, createdAt: new Date().toISOString() };
   return ({ method, params }) => {
     try {
       collectProviderUsage(usage, { id: agentId, model }, session, method, params);
     } catch (error) {
-      logger.warn("Could not save the usage of a memory review.", { provider, error });
+      logger.warn("Could not save the usage of a side session.", { kind, provider, error });
     }
   };
 }
 
-/** An ACP `Usage`, whose `inputTokens` include the cache reads and writes. */
+function acpCacheUsage({ cachedReadTokens, cachedWriteTokens }: DynamicRecord) {
+  return {
+    cachedInput: count(cachedReadTokens ?? 0),
+    cacheCreation: count(cachedWriteTokens ?? 0),
+  };
+}
+
 function acpTokens(value: DynamicRecord): UsageTokens {
   const input = count(value.inputTokens);
-  const cached = count(value.cachedReadTokens);
-  const creation = count(value.cachedWriteTokens);
+  const { cachedInput: cached, cacheCreation: creation } = acpCacheUsage(value);
   return {
     uncachedInput:
       input !== null && cached !== null && creation !== null && input >= cached + creation
@@ -210,17 +319,11 @@ function acpTokens(value: DynamicRecord): UsageTokens {
   };
 }
 
-/**
- * The turn usage of one `modelUsage` key. Assistant messages name the model without the `[1m]`
- * context suffix of its key, so a suffixed key takes the plain name's usage. When the session also
- * has the plain key, that key takes it, so the turn is counted once.
- */
 function claudeTurnModel(turnModels: DynamicRecord, models: DynamicRecord, model: string): DynamicRecord | null {
   const plain = model.replace(/\[1m\]$/, "");
   return getRecord(turnModels, model) ?? (plain !== model && !(plain in models) ? getRecord(turnModels, plain) : null);
 }
 
-/** A model with no request in the turn used no tokens in it. */
 function claudeTurnTokens(value: DynamicRecord | null): UsageTokens {
   return {
     uncachedInput: count(value?.inputTokens ?? 0),
@@ -230,7 +333,14 @@ function claudeTurnTokens(value: DynamicRecord | null): UsageTokens {
   };
 }
 
-/** The totals before `recent`, with each count at least 0. A count is `null` when either value is unknown. */
+function claudeRequestTokens(value: DynamicRecord): UsageTokens {
+  return {
+    uncachedInput: count(value.inputTokens),
+    cachedInput: count(value.cacheReadInputTokens),
+    cacheCreation: count(value.cacheCreationInputTokens),
+    output: count(value.outputTokens),
+  };
+}
 function earlier(total: UsageTokens, recent: UsageTokens): UsageTokens {
   const result = { ...total };
   for (const key of ["uncachedInput", "cachedInput", "cacheCreation", "output"] as const) {
@@ -241,7 +351,6 @@ function earlier(total: UsageTokens, recent: UsageTokens): UsageTokens {
   return result;
 }
 
-/** Codex counts cached input and cache writes inside `inputTokens`. */
 function codexTokens(breakdown: DynamicRecord | null): UsageTokens | null {
   if (!breakdown) return null;
   const input = count(breakdown.inputTokens);
@@ -255,7 +364,6 @@ function codexTokens(breakdown: DynamicRecord | null): UsageTokens | null {
   };
 }
 
-/** The session totals before the last request, or `null` when a count is unknown. */
 function before(total: UsageTokens, last: UsageTokens): UsageTokens | null {
   const { uncachedInput, cachedInput, cacheCreation, output } = total;
   if (uncachedInput === null || cachedInput === null || cacheCreation === null || output === null) return null;

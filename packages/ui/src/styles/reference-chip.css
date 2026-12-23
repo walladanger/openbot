@@ -1,5 +1,4 @@
 .reference-chip,
-/* Every composer token, including the ones for a reference whose agent or skill is gone. */
 .composer-mention-token {
   display: inline-flex;
   box-sizing: border-box;
@@ -14,7 +13,8 @@
   border: 0;
   border-radius: var(--openbot-radius-sm);
   background: var(--openbot-border);
-  padding: var(--openbot-space-1) var(--openbot-space-1-5) var(--openbot-space-1) var(--openbot-space-1);
+  padding-block: var(--openbot-space-1);
+  padding-inline: var(--openbot-space-1) var(--openbot-space-1-5);
   color: var(--openbot-text-primary);
   font-size: var(--openbot-text-sm);
   font-weight: 500;
@@ -24,7 +24,7 @@
   text-decoration: none;
 }
 
-/* A plugin and an MCP server read as the skill chips do: each names something the agent was given. */
+.reference-chip[data-kind="dashboard"],
 .reference-chip[data-kind="mcp"],
 .reference-chip[data-kind="plugin"],
 .reference-chip[data-kind="skill"] {
@@ -32,14 +32,21 @@
   color: var(--openbot-accent-text);
 }
 
-/* A quote is a passage, not a name: it stops at a short width, and its title shows all of it. */
+.reference-chip:is([data-kind="tab"], [data-kind="thread"], [data-kind="dashboard"]) {
+  max-width: min(260px, 100%);
+}
+
+button.reference-chip[data-kind="dashboard"]:hover {
+  background: color-mix(in srgb, var(--openbot-accent-text) 22%, transparent);
+}
+
 .reference-chip[data-kind="quote"] {
   max-width: min(240px, 100%);
   font-weight: 450;
 }
 
 .reference-chip[data-kind="agent"]:hover,
-button.reference-chip[data-kind="quote"]:hover {
+button.reference-chip:is([data-kind="quote"], [data-kind="tab"], [data-kind="thread"]):hover {
   background: var(--openbot-border-strong);
   color: var(--openbot-text-primary);
 }
@@ -55,6 +62,10 @@ button.reference-chip[data-kind="quote"]:hover {
   color: inherit;
 }
 
+.reference-chip .reference-chip-icon:has(> svg.openbot-icon) {
+  overflow: visible;
+}
+
 .reference-chip-icon > img,
 .reference-chip-icon > svg {
   width: 100%;
@@ -62,12 +73,9 @@ button.reference-chip[data-kind="quote"]:hover {
   object-fit: contain;
 }
 
-/* In the text, a line icon has the size and stroke of a file chip's page icon. Agent faces and logos
-   keep the full box. */
-:is(.message-reference-chip, .composer-mention-token) .reference-chip-icon > svg.lucide {
+:is(.message-reference-chip, .composer-mention-token) .reference-chip-icon > svg.openbot-icon {
   width: var(--openbot-icon-xs);
   height: var(--openbot-icon-xs);
-  stroke-width: var(--openbot-icon-stroke);
 }
 
 .reference-chip-name {

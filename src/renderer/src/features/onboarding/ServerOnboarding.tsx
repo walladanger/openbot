@@ -1,46 +1,41 @@
 import type { AgentModelId, AgentProviderId } from "@openbot/contracts/ipc";
 import { Button, ErrorReference, IconButton, X } from "@openbot/ui";
+import { SwapLabel } from "@openbot/ui/components/SwapLabel";
 import { useText } from "@openbot/ui/text";
-import { createSignal, createUniqueId, onSettled, Show } from "solid-js";
+import { createSignal, createUniqueId, onSettled, Show, untrack } from "solid-js";
 import { listenForEscape } from "./onboarding-escape";
 import { createSetupProviders, SetupProviderPicker, type SetupProviderProps } from "./SetupProviderPicker";
 import { createSetupNext } from "./setup-next";
 
 export interface ServerOnboardingProps {
-  /** The joined server, as the user named it. */
   serverName: string;
-  /** The providers of the server's host. */
   setup: SetupProviderProps;
-  /**
-   * Opens the agent form on the chosen provider. The model is `null` for a built-in provider, which
-   * keeps its own default, and names an endpoint when the user chose their own.
-   */
   onContinue: (provider: AgentProviderId, model: AgentModelId | null) => void;
-  /**
-   * Goes back to the server that was open before, from the close button or Escape. With no other
-   * server, the screen has no close.
-   */
   onClose?: (() => void) | undefined;
 }
 
-/**
- * The provider step of a joined server that has no agent yet, for its owner or admin.
- *
- * OpenBot includes no AI subscription, and a new host has no provider signed in, so an agent made
- * there first could not answer. The step signs the host in, and the agent form comes after it.
- * The choice stays in this window: the saved setup choice is of this computer, not of the server.
- * The step covers the window, as the first-run screen does: the rail and the sidebar of a server
- * with no agent have nothing to use yet.
- */
 export function ServerOnboarding(props: ServerOnboardingProps) {
   const { t } = useText();
-  // The row menus mount here, as on the first-run screen.
   const [screenElement, setScreenElement] = createSignal<HTMLElement | undefined>();
-  const providers = createSetupProviders(props.setup);
+  const providers = createSetupProviders(untrack(() => props.setup));
   const next = createSetupNext(providers);
   const reasonId = createUniqueId();
 
-  // The sign-in dialog, the add server dialog and a row menu close on Escape themselves.
+  const blocked = () => {
+    const option = next.selectedOption();
+    const phase = option?.runtimeStatus?.phase;
+    if (phase === "downloading" || phase === "finishing" || option?.connectionState === "connecting") return true;
+    return !providers.selectedProviderConnected() && !next.selectedAction();
+  };
+  const actionLabel = () => {
+    const option = next.selectedOption();
+    if (!option || blocked() || providers.selectedProviderConnected()) return t("onboarding.server.continue");
+    const phase = option.runtimeStatus?.phase;
+    if (phase === "not-downloaded") return t("provider.aria.download", { name: option.name });
+    if (phase === "download-error" || option.state === "error") return t("provider.aria.retry", { name: option.name });
+    return t("provider.aria.connect", { name: option.name });
+  };
+
   onSettled(() => listenForEscape(() => props.onClose));
 
   function continueToAgent(): void {
@@ -93,14 +88,15 @@ export function ServerOnboarding(props: ServerOnboardingProps) {
             type="button"
             variant="default"
             class="onboarding-next"
+            disabled={blocked()}
             aria-describedby={next.blockedReason() ? reasonId : undefined}
             onClick={continueToAgent}
           >
-            {providers.selectedProviderConnected() ? t("onboarding.server.continue") : t("onboarding.action.connect")}
+            <SwapLabel text={actionLabel()} />
           </Button>
           <Show when={next.blockedReason()}>
             {(reason) => (
-              <p class="onboarding-next-reason" id={reasonId}>
+              <p class="sr-only" id={reasonId}>
                 {reason()}
               </p>
             )}

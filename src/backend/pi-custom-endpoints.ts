@@ -1,52 +1,186 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { CustomProviderReasoningEffort } from "@openbot/contracts/ipc";
 import { Effect } from "effect";
-import { type CustomProviderConfig, customModelOutputLimit } from "./opencode-config";
+import {
+  type CustomProviderConfig,
+  customModelOutputLimit,
+  customProviderSecretValues,
+  isMistralApi,
+} from "./opencode-config";
+import { piExtensionFolders } from "./pi-extension-folders";
 import type { PiMcpExtension } from "./pi-mcp";
 import { providerCall } from "./provider-client-effects";
 
-const VARIABLE = "OPENBOT_PI_CUSTOM_ENDPOINTS";
+const folders = piExtensionFolders("openbot-pi-endpoints-");
+const EXTENSION_FILE = "custom-endpoints.mjs";
+const PAYLOAD_FILE = "endpoints.json";
+const CHILD_EXTENSION_ID = "openbot-custom-endpoints";
 
-/** Pi's default for a model with no context window (Pi 1.4.0 `models-configuration.md`). */
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 
-/** What the extension reads from the environment: the endpoints with their keys and header values. */
 interface EndpointPayload {
   readonly id: string;
   readonly name: string;
+  readonly api: "openai-completions" | "mistral-conversations" | "google-generative-ai";
   readonly baseUrl: string;
   readonly apiKey: string | null;
+  readonly authHeader: boolean;
   readonly headers: Readonly<Record<string, string>>;
-  readonly models: readonly { id: string; name: string; contextWindow: number; maxTokens: number }[];
+  readonly models: readonly PiModelPayload[];
+  readonly compat?: PiCompat;
 }
 
-// As in `pi-key-providers.ts`, the endpoints come from the environment, and the extension removes
-// them before a tool can start a child process. Pi runs an extension again when it switches
-// sessions, so the endpoints stay in a process slot for those later runs. Pi reads `$` in an apiKey
-// or a header value as an environment reference, and a leading `!` as a shell command, so both are
-// escaped to stay literal. Pi lists a model only when its provider has a key, so a keyless endpoint
-// gets a placeholder key, as Pi's own Ollama example does; a local server ignores it.
-const SOURCE = `export default function (pi) {
+interface PiCompat {
+  readonly supportsStore: false;
+  readonly supportsDeveloperRole: false;
+  readonly supportsLongCacheRetention: false;
+}
+
+function keepsPiCompat(baseUrl: string): boolean {
+  const host = URL.parse(baseUrl)?.hostname ?? "";
+  return (
+    host === "api.openai.com" ||
+    host.endsWith(".openai.azure.com") ||
+    host.endsWith(".cognitiveservices.azure.com") ||
+    host.endsWith(".services.ai.azure.com") ||
+    host === "openrouter.ai"
+  );
+}
+
+const GEMINI_API_HOST = "generativelanguage.googleapis.com";
+const GEMINI_OPENAI_SUFFIX = /\/openai\/*$/u;
+
+function geminiNativeBaseUrl(baseUrl: string): string | null {
+  const url = URL.parse(baseUrl);
+  if (url?.protocol !== "https:" || url.hostname !== GEMINI_API_HOST || url.search || url.hash) return null;
+  if (!GEMINI_OPENAI_SUFFIX.test(url.pathname)) return null;
+  return `${url.origin}${url.pathname.replace(GEMINI_OPENAI_SUFFIX, "")}`;
+}
+
+function piEndpoint(endpoint: CustomProviderConfig): Pick<EndpointPayload, "api" | "baseUrl" | "compat"> {
+  const { baseUrl } = endpoint;
+  if (isMistralApi(baseUrl)) return { api: "mistral-conversations", baseUrl: baseUrl.replace(/\/v1\/*$/u, "") };
+  const geminiBaseUrl = endpoint.apiKey ? geminiNativeBaseUrl(baseUrl) : null;
+  if (geminiBaseUrl) return { api: "google-generative-ai", baseUrl: geminiBaseUrl };
+  return {
+    api: "openai-completions",
+    baseUrl,
+    ...(keepsPiCompat(baseUrl)
+      ? {}
+      : { compat: { supportsStore: false, supportsDeveloperRole: false, supportsLongCacheRetention: false } }),
+  };
+}
+
+interface PiModelPayload {
+  readonly id: string;
+  readonly name: string;
+  readonly contextWindow: number;
+  readonly maxTokens: number;
+  readonly thinkingLevelMap?: PiThinkingLevelMap;
+  readonly input: readonly ("text" | "image")[];
+}
+
+type PiThinkingLevelMap = Readonly<
+  Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max", CustomProviderReasoningEffort | null>
+>;
+
+function thinkingLevelMap(
+  efforts: readonly CustomProviderReasoningEffort[],
+  api: EndpointPayload["api"],
+): PiThinkingLevelMap {
+  const accepted = (effort: CustomProviderReasoningEffort) => (efforts.includes(effort) ? effort : null);
+  const acceptedAboveHigh = (effort: CustomProviderReasoningEffort) =>
+    api === "google-generative-ai" ? null : accepted(effort);
+  return {
+    off: accepted("none"),
+    minimal: accepted("minimal"),
+    low: accepted("low"),
+    medium: accepted("medium"),
+    high: accepted("high"),
+    xhigh: acceptedAboveHigh("xhigh"),
+    max: acceptedAboveHigh("max"),
+  };
+}
+
+const SOURCE = `import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CHILD_REGISTRY = Symbol.for("pi-subagents.required-child-extensions.v1");
+
+function ownPath() {
+  try {
+    return realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return undefined;
+  }
+}
+
+function savedPayload(extensionPath) {
+  if (!extensionPath) return undefined;
+  try {
+    return readFileSync(join(dirname(extensionPath), "${PAYLOAD_FILE}"), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function childRegistry() {
+  const existing = globalThis[CHILD_REGISTRY];
+  if (existing === undefined) {
+    const created = { version: 1, bySession: new Map() };
+    globalThis[CHILD_REGISTRY] = created;
+    return created;
+  }
+  return existing?.version === 1 && existing.bySession instanceof Map ? existing : undefined;
+}
+
+function loadInSubagents(pi, extensionPath) {
+  let registered;
+  pi.on("session_start", (_event, ctx) => {
+    try {
+      const sessionId = ctx.sessionManager.getSessionId();
+      const registry = childRegistry();
+      if (!extensionPath || !sessionId || !registry || registry.bySession.has(sessionId)) return;
+      const snapshot = Object.freeze([Object.freeze({ id: "${CHILD_EXTENSION_ID}", path: extensionPath })]);
+      registry.bySession.set(sessionId, snapshot);
+      registered = { registry, sessionId, snapshot };
+    } catch {
+      registered = undefined;
+    }
+  });
+  pi.on("session_shutdown", () => {
+    if (registered && registered.registry.bySession.get(registered.sessionId) === registered.snapshot)
+      registered.registry.bySession.delete(registered.sessionId);
+    registered = undefined;
+  });
+}
+
+export default function (pi) {
+  const extensionPath = ownPath();
   const slot = Symbol.for("openbot.pi.customEndpoints");
-  globalThis[slot] ??= process.env.${VARIABLE};
-  delete process.env.${VARIABLE};
+  globalThis[slot] ??= savedPayload(extensionPath);
   const payload = globalThis[slot];
   if (!payload) return;
+  loadInSubagents(pi, extensionPath);
   const literal = (value) => value.replaceAll("$", "$$$$").replace(/^!/, "$$!");
   for (const endpoint of JSON.parse(payload)) {
     pi.registerProvider(endpoint.id, {
       name: endpoint.name,
       baseUrl: endpoint.baseUrl,
-      api: "openai-completions",
+      api: endpoint.api,
       apiKey: endpoint.apiKey ? literal(endpoint.apiKey) : "openbot",
+      ...(endpoint.authHeader ? { authHeader: true } : {}),
       headers: Object.fromEntries(Object.entries(endpoint.headers).map(([name, value]) => [name, literal(value)])),
       models: endpoint.models.map((model) => ({
         type: "chat",
         id: model.id,
         name: model.name,
-        reasoning: false,
-        input: ["text"],
+        reasoning: model.thinkingLevelMap !== undefined,
+        ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
+        input: model.input,
+        ...(endpoint.compat ? { compat: endpoint.compat } : {}),
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: model.contextWindow,
         maxTokens: model.maxTokens,
@@ -57,47 +191,51 @@ const SOURCE = `export default function (pi) {
 `;
 
 function payload(endpoint: CustomProviderConfig): EndpointPayload {
+  const piApi = piEndpoint(endpoint);
   return {
     id: endpoint.id,
     name: endpoint.name,
-    baseUrl: endpoint.baseUrl,
+    ...piApi,
     apiKey: endpoint.apiKey,
+    authHeader: piApi.api === "openai-completions" && Boolean(endpoint.apiKey),
     headers: Object.fromEntries(endpoint.headers.map((header) => [header.name, header.value])),
     models: endpoint.models.map((model) => {
       const contextWindow = model.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
-      // Pi cuts `maxTokens` to the room that the prompt leaves in the window, so a saved max output
-      // above the window does not overflow (`clampMaxTokensToContext`, Pi 1.1.0:
-      // https://github.com/earendil-works/pi/blob/abe508e1b89912adde45528136c3221eb69acdd7/packages/ai/src/api/simple-options.ts#L18-L22).
-      return { id: model.id, name: model.name, contextWindow, maxTokens: customModelOutputLimit(model, contextWindow) };
+      return {
+        id: model.id,
+        name: model.name,
+        contextWindow,
+        maxTokens: customModelOutputLimit(model, contextWindow),
+        ...(model.reasoningEfforts?.length
+          ? { thinkingLevelMap: thinkingLevelMap(model.reasoningEfforts, piApi.api) }
+          : {}),
+        input: model.inputs?.includes("image") ? ["text", "image"] : ["text"],
+      };
     }),
   };
 }
 
-/**
- * Owns one temporary extension file that registers the custom endpoints that run on Pi. The keys and
- * header values never reach the file. Null when no endpoint with a model runs on Pi.
- */
+export function piCustomEndpointSecrets(endpoints: readonly CustomProviderConfig[]): string[] {
+  return customProviderSecretValues(endpoints.filter((endpoint) => endpoint.models.length > 0));
+}
+
 export const createPiCustomEndpointExtension = Effect.fn("PiCustomEndpoints.createExtension")(function* (
   endpoints: readonly CustomProviderConfig[],
   directory?: string,
 ) {
   const usable = endpoints.filter((endpoint) => endpoint.models.length > 0);
   if (usable.length === 0) return null;
-  const root = directory ?? tmpdir();
-  yield* providerCall(() => mkdir(root, { recursive: true, mode: 0o700 }));
-  const folder = yield* providerCall(() => mkdtemp(join(root, "openbot-pi-")));
-  const path = join(folder, "custom-endpoints.mjs");
-  yield* providerCall(() => writeFile(path, SOURCE, { mode: 0o600 })).pipe(
-    Effect.onError(() => providerCall(() => rm(folder, { recursive: true, force: true })).pipe(Effect.orDie)),
-  );
-  const secrets = usable.flatMap((endpoint) => [
-    ...(endpoint.apiKey ? [endpoint.apiKey] : []),
-    ...endpoint.headers.map((header) => header.value).filter((value) => value.length > 0),
-  ]);
+  const folder = yield* folders.make(directory);
+  const path = join(folder, EXTENSION_FILE);
+  const json = JSON.stringify(usable.map(payload));
+  yield* providerCall(async () => {
+    await writeFile(path, SOURCE, { mode: 0o600 });
+    await writeFile(join(folder, PAYLOAD_FILE), json, { mode: 0o600 });
+  }).pipe(Effect.onError(() => folders.remove(folder).pipe(Effect.orDie)));
   return {
     path,
-    environment: { [VARIABLE]: JSON.stringify(usable.map(payload)) },
-    secrets,
-    close: () => providerCall(() => rm(folder, { recursive: true, force: true })),
+    environment: {},
+    secrets: piCustomEndpointSecrets(usable),
+    close: () => folders.remove(folder),
   } satisfies PiMcpExtension;
 });

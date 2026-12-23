@@ -14,15 +14,9 @@ import {
 } from "./hosted-site-contract";
 import { siteCall, siteDecode, siteFailure } from "./hosted-site-effects";
 
-/**
- * The stored rows of hosted sites and deployments, and the pure helpers that read, map and name them.
- * `HostedSiteService` owns every D1, KV and R2 call; nothing here touches storage.
- */
-
 export interface SiteRow {
   id: string;
   user_id: string;
-  /** Null for an unlinked site, and for every row that the Worker before `0024` wrote. */
   server_id: string | null;
   hostname: string;
   title: string;
@@ -55,11 +49,11 @@ export interface DeploymentRow {
   objects_deleted_at: number | null;
   activation_authorized_at: number | null;
   in_flight_uploads: number;
+  last_upload_claim_at: number | null;
   upload_claims: number;
   upload_bytes_claimed: number;
 }
 
-/** The desktop summary, plus `uploading`: an upload session reports it for a new site. */
 export interface HostedSiteSummary extends Omit<HostedSiteClientSummary, "status"> {
   status: SiteRow["status"];
 }
@@ -133,7 +127,6 @@ export function creationCount(value: unknown): number {
   return isDynamicRecord(value) && isNumber(value.count) ? value.count : 0;
 }
 
-// D1 returns one result for each batch statement, so a missing one is a driver fault.
 export function batchResult(result: D1Result<unknown> | undefined): D1Result<unknown> {
   if (!result) throw new Error("The database batch result is missing.");
   return result;
@@ -190,7 +183,6 @@ export function parseStoredSiteSummary(value: string): HostedSiteSummary {
     size: parsed.size,
     expiresAt: parsed.expiresAt,
     updatedAt: parsed.updatedAt,
-    // A receipt from before sites belonged to servers has no server.
     serverId: isString(parsed.serverId) ? parsed.serverId : null,
   };
 }
@@ -220,10 +212,34 @@ export function mapSite(
   };
 }
 
+const HOSTED_SITE_DOMAIN = "openbot.site";
+
+export function hostedSiteHostname(label: string): string {
+  return `${label}.${HOSTED_SITE_DOMAIN}`;
+}
+
+export const HOSTED_SITE_PAGE_SQL =
+  "SELECT status, expires_at FROM hosted_sites WHERE hostname = ? AND description = ?";
+
+export type HostedSitePageRow = Pick<SiteRow, "status" | "expires_at">;
+
+export type HostedSitePage = { state: "active"; url: string } | { state: "gone" } | { state: "missing" };
+
+export function hostedSitePage(
+  hostname: string,
+  row: HostedSitePageRow | null,
+  now: number,
+  localSiteOrigin?: string,
+): HostedSitePage {
+  if (!row || row.status === "uploading") return { state: "missing" };
+  if (row.status !== "active" || row.expires_at === null || row.expires_at <= now) return { state: "gone" };
+  return { state: "active", url: new URL(siteUrl(hostname, localSiteOrigin)).toString() };
+}
+
 function siteUrl(hostname: string, localSiteOrigin?: string): string {
   if (!localSiteOrigin) return `https://${hostname}`;
   const origin = new URL(localSiteOrigin);
-  const label = hostname.slice(0, -".openbot.site".length);
+  const label = hostname.slice(0, -`.${HOSTED_SITE_DOMAIN}`.length);
   origin.hostname = `${label}.${origin.hostname}`;
   origin.pathname = "/";
   origin.search = "";
@@ -256,7 +272,7 @@ export function slugWords(value: string): string[] {
     .replace(/[^a-z0-9]+/gu, " ")
     .trim()
     .split(/\s+/u)
-    .filter((word) => word.length >= 2 && !RESERVED_PREFIXES.has(word));
+    .filter((word, index, all) => word.length >= 2 && !RESERVED_PREFIXES.has(word) && all.indexOf(word) === index);
   while (words.length < 3) words.push(["interactive", "static", "website"][words.length] ?? "project");
   return words;
 }

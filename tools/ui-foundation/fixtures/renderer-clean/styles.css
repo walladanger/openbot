@@ -5,3 +5,7 @@
   border-radius: 0;
   transition: none;
 }
+
+.panel .openbot-icon-clean-glyph > * {
+  fill: none;
+}

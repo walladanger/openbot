@@ -1,24 +1,38 @@
-import type { OpenBotDesktopApi } from "@openbot/contracts/ipc";
+import type { AttachmentDownloadProgress, OpenBotDesktopApi } from "@openbot/contracts/ipc";
 
-/**
- * What the storage panels reach in main: the stored files of a server, and the agent names that
- * label them.
- */
 export interface FilesPort {
   agent: Pick<OpenBotDesktopApi["agent"], "listAgents">;
-  /**
-   * The old provider CLI versions and the machine use are optional: a client with no store of its
-   * own, such as the web client, has none.
-   */
   storage: Pick<OpenBotDesktopApi["storage"], "clear" | "deleteFile" | "getUsage" | "openFile"> &
     Partial<
-      Pick<OpenBotDesktopApi["storage"], "getRemovableRuntimes" | "removeRemovableRuntimes" | "getMachineMetrics">
+      Pick<
+        OpenBotDesktopApi["storage"],
+        | "getRemovableRuntimes"
+        | "removeRemovableRuntimes"
+        | "getMachineMetrics"
+        | "getDisk"
+        | "getLibraryFolders"
+        | "changeLibraryFolders"
+      >
     >;
-  /** The machine alert settings, beside `storage.getMachineMetrics`. */
   hostAdmin?: Pick<OpenBotDesktopApi["hostAdmin"], "getMachineAlerts" | "setMachineAlerts">;
+  retention?: Pick<OpenBotDesktopApi["hostAdmin"], "getRetention" | "setRetention" | "previewRetention">;
+  backgroundProcesses?: Pick<OpenBotDesktopApi["backgroundProcesses"], "list" | "stop">;
+  onLibraryFoldersChanged?: (serverId: string, listener: () => void) => () => void;
+  onFileTransfer?: (listener: (progress: AttachmentDownloadProgress) => void) => () => void;
 }
 
-/** Read on each call: tests and stories replace `window.openbot` per case. */
 export function filesPort(): FilesPort {
-  return window.openbot;
+  const api = window.openbot;
+  return {
+    agent: api.agent,
+    storage: api.storage,
+    hostAdmin: api.hostAdmin,
+    retention: api.hostAdmin,
+    backgroundProcesses: api.backgroundProcesses,
+    onFileTransfer: api.agent.onAttachmentDownload,
+    onLibraryFoldersChanged: (serverId, listener) =>
+      api.agent.onScopedEvent((scoped) => {
+        if (scoped.serverId === serverId && scoped.event.type === "library-folders-changed") listener();
+      }),
+  };
 }

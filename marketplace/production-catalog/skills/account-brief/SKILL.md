@@ -18,7 +18,7 @@ description: "Score a company against the user's ideal customer profile with a f
 2. **The company.** A name or a site address.
 3. **Tool path.** Call `openbot_browser.list_tabs`, then use a new tab. Read public company pages: home, product,
    pricing, careers, press, customers, documentation, and public filings. For existing relationship facts, read the
-   user's CRM in a signed-in tab or an installed plugin found with `tool_search`. Read only.
+   user's CRM in a signed-in tab or the tools of an installed plugin; `openbot.tool_search` does not list them. Read only.
 4. **Paste path.** Notes, CRM exports or lists that the user gives.
 
 ## Steps
@@ -56,6 +56,7 @@ Account Brief: <company> (<site address>), read <date>
 Tier: B (7/12). Disqualifiers: none found.
 
 | Criterion | Score | Evidence |
+| --- | --- | --- |
 | Need signal | 2 | Careers page: "Support Lead, reduce response time" [3] |
 | Trigger | 0 | none found (checked press and blog) |
 

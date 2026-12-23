@@ -1,5 +1,7 @@
 import { ProviderLogo } from "@openbot/brand";
 import type {
+  AccountUsage,
+  AccountUsageWindow,
   AgentModelId,
   AgentProviderId,
   AgentProviderStatus,
@@ -26,32 +28,38 @@ import {
   providerDisplayName,
 } from "@openbot/contracts/ipc";
 import type { AppTextKey, AppTranslate } from "@openbot/i18n";
+import { planLimitWindowKind, spentUsageWindow } from "@openbot/team-client/plan-limits";
 import {
+  Badge,
   Button,
   Input,
+  KeyRound,
+  Layers,
   Listbox,
+  Lock,
   Plus,
   Popover,
   Progress,
-  RadioGroup,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
   SlidersHorizontal,
-  Switch,
   Tabs,
+  Text,
   Tooltip,
   Zap,
 } from "@openbot/ui";
 import { ContentExitMotion } from "@openbot/ui/menu-motion";
 import { cx } from "@openbot/ui/utils";
 import type { JSX } from "@solidjs/web";
-import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
+import { formatUsageReset, usageWindowLabel } from "../features/account/account-usage-view";
+import { Check, ChevronDown } from "../icons";
 import { currentText, type TextValue, useText } from "../text";
 import { createScrollFades } from "./createScrollFades";
-import { providerAccountName } from "./provider-accounts";
+import { findModelOption, isApiKeyAccount, isPlanlessAccount, providerAccountName } from "./provider-accounts";
 import {
   customProviderIds,
   groupPickerModels,
@@ -63,6 +71,7 @@ import {
   providerAvailability,
   providerTurnedOff,
   providerUsable,
+  splitServiceName,
 } from "./provider-model-options";
 import { SwapLabel, type SwapMotion } from "./SwapLabel";
 
@@ -72,73 +81,107 @@ interface ProviderModelPickerProps {
   modelOptions: ClientAgentModelOption[];
   agentStatus: AgentStatus;
   variant?: "pill" | "field";
+  portalClass?: string;
   ariaLabel?: string;
   label?: string;
-  /** A glyph before the field label. The `field` variant only. */
   icon?: JSX.Element;
   reasoningEffort?: AgentReasoningEffort | undefined;
   onReasoningEffortChange?: ((effort: AgentReasoningEffort) => void) | undefined;
-  /** Fast mode. The picker shows its switch only for a model with a fast tier, and only with `onFastModeChange`. */
   fastMode?: boolean | undefined;
-  onFastModeChange?: ((fastMode: boolean) => void) | undefined;
+  ultrafast?: boolean | undefined;
+  onFastModeChange?: ((fastMode: boolean, ultrafast: boolean) => void) | undefined;
   disabled?: boolean | undefined;
   disabledReason?: string;
   runtimeStatuses?: Partial<Record<AgentProviderId, ProviderRuntimeStatus>> | undefined;
   onDownloadProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onCancelProviderDownload?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
   onConnectProvider?: ((provider: AgentProviderId) => void | Promise<void>) | undefined;
-  /** A signed-out provider shows Connect only when this place has a way in. Without it, every one does. */
   canConnectProvider?: ((provider: AgentProviderId) => boolean) | undefined;
-  /** Endpoints the user named; served by OpenCode, separated out only by the picker. */
   customProviders?: readonly CustomProviderSummary[] | undefined;
-  /** The user's own ACP agents; provider `acp`, drawn on the Custom tab with one group each. */
   customAgents?: readonly CustomAgentSummary[] | undefined;
-  /** Receives the picker trigger, so focus returns to it when the opened settings close. */
   onAddCustomProvider?: ((trigger: HTMLElement) => void) | undefined;
-  /** Opens the provider settings: a plus button after the rail, to connect one. Receives the picker trigger. */
   onManageProviders?: ((trigger: HTMLElement) => void) | undefined;
-  /**
-   * Gives each account of a provider with more than one its own rail entry, and passes the account
-   * of a choice to `onChange`. Only where the agent's account can change.
-   */
   accountChoice?: boolean;
-  /** The agent's account. Absent or unknown means the provider's own sign-in. */
   providerAccountId?: string | null | undefined;
-  /**
-   * The agent's provider when this build does not know it. The host still runs the agent, so the
-   * picker shows its model, and it cannot open until OpenBot is updated.
-   */
+  accountUsage?: AccountUsage | null | undefined;
+  workspaceOnly?: boolean | undefined;
   foreignProvider?: ForeignProviderId | undefined;
-  /** `accountId` is passed only with `accountChoice`, for a provider with more than one account: null for its own sign-in. */
-  onChange: (model: AgentModelId, provider: AgentProviderId, accountId?: string | null) => void;
+  confirmsSelection?: boolean | undefined;
+  onChange: (
+    model: AgentModelId,
+    provider: AgentProviderId,
+    accountId?: string | null,
+    reasoningEffort?: AgentReasoningEffort,
+  ) => void;
 }
 
-/** Extra "custom" rail tab; widening the contract id would cost a migration. */
 type RailId = AgentProviderId | "custom";
 
 const CUSTOM_RAIL = "custom" as const;
 
 const PROVIDERS: readonly RailId[] = [...PICKER_PROVIDERS, CUSTOM_RAIL];
 
-/**
- * A rail entry: a provider tab, or an account of it after the first. An account entry's key is the
- * provider and the account id; a rail id has no colon.
- */
 type RailKey = RailId | `${AgentProviderId}:${string}`;
 
-/** The rail tooltips. The open delay is long enough that sweeping the rail does not flash a name per mark. */
 const RAIL_TOOLTIP = {
   placement: "left",
   gutter: 8,
   openDelay: 150,
   closeDelay: 0,
   skipDelayDuration: 300,
+  ignoreSafeArea: true,
 } as const;
 
-/** The part of the interface text that the provider helpers below read. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+type PickerSide = "bottom" | "top";
+
+const PICKER_GUTTER = 8;
+const PICKER_WINDOW_MARGIN = 8;
+const PICKER_FRAME_HEIGHT = 146;
+const PICKER_ROW_HEIGHT = 30;
+const PICKER_GROUP_HEIGHT = 32;
+const PICKER_SPEED_HEIGHT = 36;
+const PICKER_RAIL_FRAME_HEIGHT = 14;
+const PICKER_RAIL_ICON_HEIGHT = 40;
+const PICKER_MIN_HEIGHT = 226;
+const PICKER_MAX_HEIGHT = 520;
+
+function visibleSpan(container: HTMLElement | undefined): { top: number; bottom: number } {
+  const span = { top: 0, bottom: window.innerHeight };
+  let element: Element | null = container ?? null;
+  while (element instanceof HTMLElement) {
+    const { overflowY, position } = getComputedStyle(element);
+    if (overflowY !== "visible") {
+      const box = element.getBoundingClientRect();
+      span.top = Math.max(span.top, box.top);
+      span.bottom = Math.min(span.bottom, box.bottom);
+    }
+    element = position === "absolute" || position === "fixed" ? element.offsetParent : element.parentElement;
+  }
+  return span;
+}
+
+function pickerSide(
+  anchor: HTMLElement | undefined,
+  container: HTMLElement | undefined,
+  contentHeight: number,
+): PickerSide {
+  if (!anchor) return "bottom";
+  const { top, bottom } = anchor.getBoundingClientRect();
+  const span = visibleSpan(container);
+  const above = top - span.top - PICKER_GUTTER - PICKER_WINDOW_MARGIN;
+  const below = span.bottom - bottom - PICKER_GUTTER - PICKER_WINDOW_MARGIN;
+  const needed = Math.min(PICKER_MAX_HEIGHT, Math.max(PICKER_MIN_HEIGHT, contentHeight));
+  return below >= needed || below >= above ? "bottom" : "top";
+}
+
+function resetTime(window: AccountUsageWindow | undefined): number {
+  return window?.resetsAt ?? Number.POSITIVE_INFINITY;
+}
+
 type PickerText = Pick<TextValue, "t" | "sourceText">;
 
-/** The panel button for a provider runtime. The value selects the action; the key is its label. */
 const RUNTIME_ACTION_LABEL = {
   Cancel: "common.cancel",
   Connect: "provider.action.connect",
@@ -146,7 +189,7 @@ const RUNTIME_ACTION_LABEL = {
   Download: "common.download",
 } as const satisfies Record<string, AppTextKey>;
 
-const REASONING_LABEL = {
+export const REASONING_LABEL = {
   none: "provider.effort.none",
   minimal: "provider.effort.minimal",
   low: "provider.effort.low",
@@ -155,34 +198,24 @@ const REASONING_LABEL = {
   xhigh: "provider.effort.xhigh",
   max: "provider.effort.max",
   ultra: "provider.effort.ultra",
+  persistent: "provider.effort.persistent",
 } as const satisfies Record<AgentReasoningEffort, AppTextKey>;
 
-/**
- * The trigger text changes mostly by a blur: a short slide, so the old and new text cross in place,
- * and a gentle curve, so the new text stays soft long enough to see.
- */
 const TRIGGER_SWAP: SwapMotion = {
   distance: 6,
   blur: 6,
   enter: { duration: 320, easing: "cubic-bezier(0.33, 1, 0.68, 1)" },
-  // The old text fades early: the box already eases to the new width and does not clip it.
   leave: { duration: 180, easing: "ease" },
 };
-
-/** More effort options than this keep the list: a row of segments gets too narrow. */
-const MAX_EFFORT_SEGMENTS = 5;
-/**
- * The labels of one segment row, in characters. The five English levels are 26 and just fit the
- * panel width; the five French levels, at 29, do not.
- */
-const MAX_EFFORT_SEGMENT_CHARACTERS = 26;
 
 export function ProviderModelPicker(props: ProviderModelPickerProps) {
   const text = useText();
   const { t, format } = text;
   const [open, setOpen] = createSignal(false);
+  const [side, setSide] = createSignal<PickerSide>("bottom");
   const [search, setSearch] = createSignal("");
   let trigger: HTMLButtonElement | undefined;
+  let menuAnchor: HTMLDivElement | undefined;
   const providerButtons = new Map<RailKey, HTMLButtonElement>();
   let root: HTMLDivElement | undefined;
   let popover: HTMLElement | undefined;
@@ -190,35 +223,62 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
   const visibleProviders = createMemo(() =>
     PROVIDERS.filter((provider) => provider === CUSTOM_RAIL || !providerTurnedOff(props.agentStatus, provider)),
   );
-  /** The accounts that get rail entries: only a provider's with more than one, and only on request. */
+  const railPool = (rail: RailId) => {
+    if (rail === CUSTOM_RAIL) return null;
+    const status = props.agentStatus?.providers?.find((row) => row.id === rail);
+    const pool = status?.accountPool;
+    if (!pool) return null;
+    const accounts = status?.accounts ?? [];
+    const members = accounts.filter(
+      (account) => !isPlanlessAccount(account.id, rail) && !account.usesApiKey && !pool.leftOut.includes(account.id),
+    );
+    const accountsText = t("provider.account.count", { count: members.length });
+    const summary = t("provider.account.poolCount", { accounts: accountsText });
+    return {
+      inUse: pool.inUse,
+      models: pool.accountModels
+        ? members.flatMap((account) => (account.state === "connected" ? (account.models ?? []) : []))
+        : [],
+      summary:
+        pool.inUse && accounts.some((account) => account.id === pool.inUse)
+          ? t("provider.account.poolInUse", { pool: summary, name: providerAccountName(t, accounts, pool.inUse) })
+          : summary,
+    };
+  };
   const railAccounts = (rail: RailId): readonly ProviderAccountStatus[] => {
     if (!props.accountChoice || rail === CUSTOM_RAIL) return [];
     const accounts = props.agentStatus?.providers?.find((status) => status.id === rail)?.accounts ?? [];
+    if (railPool(rail))
+      return accounts.filter(
+        (account) =>
+          isPlanlessAccount(account.id, rail) || (account.usesApiKey && account.id !== DEFAULT_PROVIDER_ACCOUNT_ID),
+      );
     return accounts.length > 1 ? accounts : [];
   };
   const railKeys = createMemo<RailKey[]>(() =>
     visibleProviders().flatMap((rail): RailKey[] => {
       const accounts = railAccounts(rail);
       if (!accounts.length || rail === CUSTOM_RAIL) return [rail];
-      return accounts.map((account) =>
+      const keys = accounts.map((account) =>
         account.id === DEFAULT_PROVIDER_ACCOUNT_ID ? rail : (`${rail}:${account.id}` as const),
       );
+      return railPool(rail) ? [rail, ...keys] : keys;
     }),
   );
-  /** The account for `onChange`: only a provider with account entries sends one. */
-  const chosenAccount = (provider: AgentProviderId, accountId: string | null): string | null | undefined =>
-    railAccounts(provider).length ? accountId : undefined;
-  /** The agent's account when the rail lists it; otherwise the provider's own sign-in. */
+  const chosenAccount = (provider: AgentProviderId, accountId: string | null): string | null | undefined => {
+    if (!railAccounts(provider).length) return undefined;
+    const keepsPoolPick = railPool(provider) && accountId === null && currentAccount() === null;
+    return keepsPoolPick ? undefined : accountId;
+  };
   const currentAccount = (): string | null => {
     const id = props.providerAccountId;
     return id && railAccounts(props.provider).some((account) => account.id === id) ? id : null;
   };
   const customIds = createMemo(() => customProviderIds(props.customProviders ?? []));
-  const selectedModel = createMemo(() =>
-    props.modelOptions.find((option) => option.provider === props.provider && option.id === props.value),
-  );
+  const modelOption = (provider: string, id: string) =>
+    findModelOption(props.modelOptions, props.agentStatus?.providers, provider, id);
+  const selectedModel = createMemo(() => modelOption(props.provider, props.value));
   const selectedFixed = createMemo(() => fixedModelSettings(selectedModel()));
-  /** The tab the current selection lives on: the Custom one for the user's endpoints and agents. */
   const activeProvider = (): RailId =>
     props.provider === "acp" || isCustomEndpointModel(props.provider, props.value, customIds())
       ? CUSTOM_RAIL
@@ -229,20 +289,16 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     return account && rail !== CUSTOM_RAIL ? `${rail}:${account}` : rail;
   };
   const [railProvider, setRailProvider] = createSignal<RailKey>(untrack(activeKey));
-  /** The provider whose mark the trigger shows, so only a changed one springs in. */
   let shownProvider = untrack(activeProvider);
 
-  /** The OpenCode, Pi and Custom tabs split one wire provider so each model appears once. */
   function railModelOptions(rail: RailId): ClientAgentModelOption[] {
-    if (rail === CUSTOM_RAIL) return props.modelOptions.filter((option) => isCustomModel(option, customIds()));
-    return props.modelOptions.filter((option) => option.provider === rail && !isCustomModel(option, customIds()));
+    const options = props.modelOptions.filter(
+      (option) => option.listing !== "kept" || (option.provider === props.provider && option.id === props.value),
+    );
+    if (rail === CUSTOM_RAIL) return options.filter((option) => isCustomModel(option, customIds()));
+    return options.filter((option) => option.provider === rail && !isCustomModel(option, customIds()));
   }
 
-  /**
-   * The agents list is this computer's. A joined server's host sends no list, so the count comes from
-   * the agents its `acp` models name. A host on a protocol before 5 reports no `acp` row, so its
-   * picker counts none of them.
-   */
   const agentCount = () => {
     if (!props.agentStatus.providers?.some((item) => item.id === "acp")) return 0;
     if (props.customAgents) return props.customAgents.length;
@@ -263,7 +319,6 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
       agents: t("provider.customAgentCount", { count: agents }),
     });
   };
-  /** The status of the providers that run the saved endpoints: the first available one, or the first. */
   const endpointStatus = (): AgentProviderStatus => {
     const status = (harness: CustomProviderHarness) =>
       providerAvailability(props.agentStatus, props.modelOptions, harness, t);
@@ -271,10 +326,61 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     const available = harnesses.find((harness) => status(harness).state === "available");
     return status(available ?? harnesses[0] ?? DEFAULT_CUSTOM_PROVIDER_HARNESS);
   };
-  /**
-   * One provider status per tab. The Custom tab stands for OpenCode or Pi, which serve the endpoints,
-   * and for `acp`, which runs the agents: it is available when either of the saved kinds is.
-   */
+  const endpointsRead = (): boolean => {
+    const harnesses = new Set<string>(customIds().values());
+    const rows = props.agentStatus.providers?.filter((row) => harnesses.has(row.id)) ?? [];
+    return rows.length > 0 && rows.every((row) => row.endpointsPending === false);
+  };
+  const endpointsWaiting = (): boolean => {
+    if (!props.customProviders?.length) return false;
+    const harnesses = new Set<string>(customIds().values());
+    return props.agentStatus.providers?.some((row) => harnesses.has(row.id) && row.endpointsPending === true) ?? false;
+  };
+  const endpointsWaitForBackground = (): boolean => {
+    const harnesses = new Set<string>(customIds().values());
+    return props.agentStatus.providers?.some((row) => harnesses.has(row.id) && row.endpointsWaitFor) ?? false;
+  };
+  const listsEndpointModels = (): boolean =>
+    railModelOptions(CUSTOM_RAIL).some(
+      (option) => option.listing !== "kept" && isCustomEndpointModel(option.provider, option.id, customIds()),
+    );
+  const endpointsBehindAgents = (): boolean => {
+    const endpoints = endpointStatus();
+    return (
+      Boolean(props.customProviders?.length) &&
+      agentCount() > 0 &&
+      endpoints.state !== "available" &&
+      endpoints.state !== "checking" &&
+      !providerTurnedOff(props.agentStatus, endpoints.id) &&
+      railStatus(CUSTOM_RAIL).state === "available"
+    );
+  };
+  const endpointsUnlisted = (): boolean =>
+    Boolean(props.customProviders?.length) &&
+    endpointsRead() &&
+    endpointStatus().state === "available" &&
+    !listsEndpointModels();
+  const unlistedEndpointsNotice = (): JSX.Element => (
+    <>
+      <span>{t("provider.picker.customUnlisted", { name: railName(endpointStatus().id, t) })}</span>
+      <Show when={props.onManageProviders}>
+        {(manageProviders) => (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => {
+              trigger?.focus({ preventScroll: true });
+              setOpen(false);
+              if (trigger) manageProviders()(trigger);
+            }}
+          >
+            {t("provider.picker.editEndpoints")}
+          </Button>
+        )}
+      </Show>
+    </>
+  );
   const railStatus = (rail: RailId): AgentProviderStatus => {
     if (rail !== CUSTOM_RAIL) return providerAvailability(props.agentStatus, props.modelOptions, rail, t);
     const endpoints = endpointStatus();
@@ -283,7 +389,6 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     if (!props.customProviders?.length) return agents;
     return endpoints.state === "available" || agents.state !== "available" ? endpoints : agents;
   };
-  /** The account of a rail entry and its place in the list, when its provider lists accounts. */
   const entryAccount = (key: RailKey) => {
     const rail = railOf(key);
     const accounts = railAccounts(rail);
@@ -292,7 +397,18 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     const account = accounts[index];
     return account ? { account, number: index + 1, name: providerAccountName(t, accounts, id) } : null;
   };
-  /** An account after the first that is not signed in cannot run its models, whatever the provider says. */
+  const entryModelOptions = (key: RailKey): ClientAgentModelOption[] => {
+    const rail = railOf(key);
+    const shared = railModelOptions(rail);
+    const own = entryAccount(key)?.account.models ?? (key === rail ? (railPool(rail)?.models ?? []) : []);
+    const listed = new Set(shared.map((option) => option.id));
+    const added = own.filter((option) => {
+      if (listed.has(option.id)) return false;
+      listed.add(option.id);
+      return true;
+    });
+    return added.length ? [...shared, ...added] : shared;
+  };
   const entryStatus = (key: RailKey): AgentProviderStatus => {
     const status = railStatus(railOf(key));
     const entry = entryAccount(key);
@@ -311,7 +427,6 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     const entry = entryAccount(key);
     return entry ? `${railName(railOf(key), t)} · ${entry.name}` : railName(railOf(key), t);
   };
-  /** A rail entry the user can choose a model from now, or soon: the agent's own entry always. */
   const entryUsable = (key: RailKey): boolean => {
     if (key === activeKey()) return true;
     if (
@@ -325,12 +440,7 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     const status = entryStatus(key);
     return providerUsable(status, props.runtimeStatuses?.[status.id]);
   };
-  /** The entries listed when the picker opened. An open rail does not drop a tab under the pointer. */
   const [openedKeys, setOpenedKeys] = createSignal<readonly RailKey[]>([]);
-  /**
-   * The rail lists only the usable entries. When none is, it lists all of them, so the panel always
-   * has a tab to show and a provider to download or connect.
-   */
   const visibleKeys = createMemo<RailKey[]>(
     () => {
       const listed = open() ? openedKeys() : [];
@@ -341,13 +451,93 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
   );
   const modelAvailable = (model: PickerModel): boolean =>
     providerAvailability(props.agentStatus, props.modelOptions, model.provider, t).state === "available";
-  const railSummary = (rail: RailId, status: AgentProviderStatus): string =>
-    rail === CUSTOM_RAIL ? customSummary() : providerSummary(rail, status, text);
-  const railHeadingSummary = (rail: RailId, status: AgentProviderStatus): string => {
-    if (rail !== CUSTOM_RAIL) return providerHeadingSummary(rail, status, text);
-    // OpenCode is what serves a custom endpoint, so its trouble is this tab's trouble.
+  const workspaceOnlyBlockedProviders = createMemo(
+    () =>
+      new Set<string>(
+        props.workspaceOnly
+          ? props.modelOptions.filter((option) => option.workspaceOnlyUnavailable).map((option) => option.provider)
+          : [],
+      ),
+  );
+  const workspaceOnlyBlocked = (model: PickerModel): boolean => workspaceOnlyBlockedProviders().has(model.provider);
+  const poolSummary = (key: RailKey, status: AgentProviderStatus): string | undefined =>
+    status.state === "available" && key === railOf(key) ? railPool(railOf(key))?.summary : undefined;
+  const sourceSummary = (key: RailKey, status: AgentProviderStatus): string | undefined => {
+    const rail = railOf(key);
+    const source = status.modelSource;
+    if (rail === CUSTOM_RAIL || key !== rail || status.state !== "available" || !source) return undefined;
+    const cli = agentProviderCliName(rail);
+    return source.kind === "provider"
+      ? t("provider.picker.modelSourceProvider", { name: source.name, cli })
+      : t("provider.picker.modelSourceCatalog", { cli });
+  };
+  const railSummary = (key: RailKey, status: AgentProviderStatus): string => {
+    const rail = railOf(key);
+    return rail === CUSTOM_RAIL
+      ? customSummary()
+      : (sourceSummary(key, status) ?? poolSummary(key, status) ?? providerSummary(rail, status, text));
+  };
+  const railHeadingSummary = (key: RailKey, status: AgentProviderStatus): string => {
+    const rail = railOf(key);
+    if (rail !== CUSTOM_RAIL)
+      return sourceSummary(key, status) ?? poolSummary(key, status) ?? providerHeadingSummary(rail, status, text);
     return status.state === "available" ? customSummary() : providerStatusLabel(status.state, t);
   };
+  const [now, setNow] = createSignal(Date.now());
+  const spentWindow = (rail: RailId, accountId: string | null, model: string): AccountUsageWindow | undefined => {
+    if (rail === CUSTOM_RAIL) return undefined;
+    const spent = spentUsageWindow(
+      props.accountUsage?.limits,
+      rail,
+      accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID,
+      model,
+      now(),
+    );
+    return spent?.covers && !spent.onCredits ? spent.window : undefined;
+  };
+  const entrySpentWindows = (key: RailKey): (AccountUsageWindow | undefined)[] => {
+    const rail = railOf(key);
+    if (rail === CUSTOM_RAIL || !props.accountUsage) return [];
+    const accountId = key === rail ? (railPool(rail)?.inUse ?? null) : key.slice(rail.length + 1);
+    return entryModelOptions(key).map((model) => spentWindow(rail, accountId, model.id));
+  };
+  const entrySpentWindow = (key: RailKey): AccountUsageWindow | undefined => {
+    const windows = entrySpentWindows(key);
+    let first: AccountUsageWindow | undefined;
+    for (const window of windows) {
+      if (!window) return undefined;
+      if (!first || resetTime(window) < resetTime(first)) first = window;
+    }
+    return first;
+  };
+  const spentChipText = (window: AccountUsageWindow): string => {
+    const limit =
+      planLimitWindowKind(window.windowDurationMins).kind === "limit"
+        ? t("provider.picker.usageLimit")
+        : t("provider.picker.usageLimitWindow", { window: usageWindowLabel(window.windowDurationMins, text) });
+    const time = formatUsageReset(window.resetsAt, text);
+    return time ? t("provider.picker.usageLimitResets", { limit, time }) : limit;
+  };
+  const spentLabel = (name: string, window: AccountUsageWindow | undefined): string => {
+    if (!window) return name;
+    const time = formatUsageReset(window.resetsAt, text);
+    return time
+      ? t("provider.picker.usageLimitResetsLabel", { name, time })
+      : t("provider.picker.usageLimitLabel", { name });
+  };
+  createEffect(
+    () => {
+      if (!open()) return null;
+      const next = Math.min(...visibleKeys().flatMap((key) => entrySpentWindows(key).map(resetTime)));
+      return Number.isFinite(next) ? next : null;
+    },
+    (resetsAt) => {
+      if (resetsAt === null) return;
+      const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, resetsAt * 1_000 - Date.now()));
+      const timer = window.setTimeout(() => setNow(Date.now()), delay);
+      return () => window.clearTimeout(timer);
+    },
+  );
 
   createEffect(
     () => ({ key: activeKey(), open: open(), visible: visibleKeys(), rail: railProvider() }),
@@ -361,7 +551,7 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
       const target = event.target;
       if (
         !open() ||
-        (target instanceof Node && root?.contains(target)) ||
+        (target instanceof Node && (root?.contains(target) || popover?.contains(target))) ||
         (target instanceof Element && target.closest(".provider-model-effort-content"))
       ) {
         return;
@@ -379,21 +569,76 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     },
   );
 
+  const [queuedEffort, setQueuedEffort] = createSignal<
+    { key: RailKey; effort: AgentReasoningEffort } | { key: RailKey; variant: string }
+  >();
+
+  const modelsHeight = (models: PickerModel[]): number => {
+    const isCurrent = (model: PickerModel) => model.provider === props.provider && model.id === props.value;
+    const main = models.filter((model) => model.listing !== "older" || isCurrent(model));
+    const folded = main.length > 0 && main.length < models.length;
+    const shown = folded ? main : models;
+    const headings = groupPickerModels(shown, "").filter((group) => group.name).length;
+    return (shown.length + (folded ? 1 : 0)) * PICKER_ROW_HEIGHT + headings * PICKER_GROUP_HEIGHT;
+  };
+  const contentHeight = (): number => {
+    const keys = visibleKeys();
+    const lists = keys.map((key) => modelsHeight(pickerModels(entryModelOptions(key), props.customProviders)));
+    const speedHeight = props.onFastModeChange && selectedModel()?.fastServiceTier ? PICKER_SPEED_HEIGHT : 0;
+    const icons = keys.length + (props.onManageProviders ? 1 : 0);
+    return Math.max(
+      PICKER_FRAME_HEIGHT + speedHeight + Math.max(0, ...lists),
+      PICKER_RAIL_FRAME_HEIGHT + icons * PICKER_RAIL_ICON_HEIGHT,
+    );
+  };
+
   function setPickerOpen(next: boolean): void {
     if (props.disabled) return;
     if (next) {
+      const container = props.portalClass === undefined ? root : undefined;
+      setSide(pickerSide(anchorRef(), container, untrack(contentHeight)));
+      setNow(Date.now());
       setOpenedKeys(untrack(() => railKeys().filter(entryUsable)));
       const key = activeKey();
       setRailProvider(visibleKeys().includes(key) ? key : (visibleKeys()[0] ?? CUSTOM_RAIL));
       setSearch("");
+      setQueuedEffort(undefined);
     }
     setOpen(next);
   }
 
-  function selectModel(option: PickerModel, accountId: string | null): void {
-    if (props.disabled || !modelAvailable(option)) return;
+  function selectModel(option: PickerModel, accountId: string | null, key: RailKey): void {
+    if (props.disabled || !modelAvailable(option) || workspaceOnlyBlocked(option)) return;
     if (!showsReasoningEffort() && !option.variants.length) setOpen(false);
-    props.onChange(option.id, option.provider, chosenAccount(option.provider, accountId));
+    const queued = queuedEffort();
+    setQueuedEffort(undefined);
+    const account = chosenAccount(option.provider, accountId);
+    if (queued?.key !== key) {
+      props.onChange(option.id, option.provider, account);
+      return;
+    }
+    if ("variant" in queued) {
+      const variantId = queued.variant ? `${option.id}/${queued.variant}` : option.id;
+      const variant = option.variants.find((variant) => variant.id === variantId);
+      props.onChange(variant?.id ?? option.id, option.provider, account);
+      return;
+    }
+    const effort = modelOption(option.provider, option.id)?.supportedReasoningEfforts.includes(queued.effort)
+      ? queued.effort
+      : undefined;
+    props.onChange(option.id, option.provider, account, effort);
+  }
+
+  function confirmSelection(option: PickerModel): void {
+    if (
+      props.disabled ||
+      props.foreignProvider !== undefined ||
+      !modelAvailable(option) ||
+      workspaceOnlyBlocked(option)
+    )
+      return;
+    if (!showsReasoningEffort() && !option.variants.length) setOpen(false);
+    props.onChange(props.value, props.provider, undefined, props.reasoningEffort);
   }
 
   function selectRailProvider(provider: RailKey): void {
@@ -401,7 +646,6 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     setSearch("");
   }
 
-  /** The host's name for a provider that this build does not know. */
   const foreignProviderName = () => {
     const foreign = props.foreignProvider;
     if (foreign === undefined) return undefined;
@@ -415,9 +659,9 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
     props.modelOptions.find((model) => model.provider === props.foreignProvider && model.id === props.value)?.name;
   const triggerModelName = () =>
     displayModelName(props.foreignProvider === undefined ? selectedModel()?.name : foreignModelName(), props.value);
-  const field = () => props.variant === "field";
+  const field = createMemo(() => props.variant === "field");
+  const anchorRef = () => (field() || props.portalClass !== undefined ? trigger : menuAnchor);
   const showsReasoningEffort = () => props.reasoningEffort !== undefined && props.onReasoningEffortChange !== undefined;
-  /** An OpenCode model with variants: the chosen variant is its effort, and its name says so. */
   const selectedHasVariants = createMemo(
     () =>
       props.provider === "opencode" &&
@@ -427,40 +671,108 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
           (model.id === props.value || model.variants.some((variant) => variant.id === props.value)),
       ),
   );
-  /** Only an effort that the model can use. */
   const triggerEffort = () => {
     const effort = props.reasoningEffort;
     if (props.foreignProvider !== undefined || selectedHasVariants()) return;
-    // The effort that the model value fixes is part of the model, also where the effort is not a setting.
-    const fixed = selectedFixed()?.effort;
-    if (fixed) return reasoningLabel(fixed, t);
-    if (!showsReasoningEffort() || !effort) return;
+    const fixed = selectedFixed();
+    if (fixed?.effort) return reasoningLabel(fixed.effort, t);
+    if (fixed || !showsReasoningEffort() || !effort) return;
     const model = selectedModel();
     if (!model?.supportedReasoningEfforts.includes(effort) || model.reasoningEffortConfigurable === false) return;
     return reasoningLabel(effort, t);
   };
-  /** The account name, only while the agent's provider lists more than one. */
   const triggerAccount = () => {
     if (props.foreignProvider !== undefined) return null;
     const accounts = railAccounts(props.provider);
-    return accounts.length ? providerAccountName(t, accounts, currentAccount() ?? DEFAULT_PROVIDER_ACCOUNT_ID) : null;
+    if (!accounts.length || (railPool(props.provider) && currentAccount() === null)) return null;
+    return providerAccountName(t, accounts, currentAccount() ?? DEFAULT_PROVIDER_ACCOUNT_ID);
   };
-  /** Fast mode, only while the model has a fast tier: another model runs at standard speed. */
-  const triggerFast = () =>
-    props.foreignProvider === undefined &&
-    (selectedFixed()?.fast === true ||
-      (props.fastMode === true && props.onFastModeChange !== undefined && Boolean(selectedModel()?.fastServiceTier)));
+  const savedSpeed = (): Speed =>
+    props.fastMode !== true ? "standard" : props.ultrafast === true ? "ultrafast" : "fast";
+  const speed = (): Speed => {
+    const model = selectedModel();
+    const saved = savedSpeed();
+    if (saved === "standard" || !model?.fastServiceTier) return "standard";
+    return saved === "ultrafast" && model.ultrafastServiceTier ? "ultrafast" : "fast";
+  };
+  const triggerSpeed = (): Speed => {
+    if (props.foreignProvider !== undefined) return "standard";
+    if (selectedFixed()?.fast === true) return "fast";
+    return props.onFastModeChange ? speed() : "standard";
+  };
+  const triggerSpeedName = () => {
+    const value = triggerSpeed();
+    return value === "standard" ? null : speedName(value, t);
+  };
+  const triggerShownName = () => {
+    const fullName = triggerModelName();
+    const model = splitServiceName(props.provider, fullName).name;
+    const name = !field() && activeProvider() === "opencode" && model.trim() ? model : fullName;
+    const prefix = `${railName(activeProvider(), t)} `;
+    return !field() && triggerAccount() && name.startsWith(prefix) ? name.slice(prefix.length) || name : name;
+  };
+  const triggerPool = () =>
+    props.foreignProvider === undefined && railPool(props.provider) !== null && currentAccount() === null;
   const triggerSummary = () =>
-    [triggerModelName(), triggerEffort(), triggerFast() ? t("provider.picker.fast") : null, triggerAccount()]
+    [
+      triggerModelName(),
+      triggerEffort(),
+      triggerSpeedName(),
+      triggerAccount(),
+      triggerPool() ? t("provider.account.poolChip") : null,
+    ]
       .filter(Boolean)
       .join(" · ");
+
+  function PickerContent(content: { children: JSX.Element }) {
+    const panel = () => (
+      <Popover.Content
+        ref={(element) => (popover = element)}
+        class={cx("provider-model-popover", props.portalClass)}
+        aria-hidden={open() ? undefined : "true"}
+        data-side={side()}
+        data-kb-top-layer={props.portalClass === undefined ? undefined : ""}
+        onKeyDown={(event) => {
+          if (event.key !== "Escape") return;
+          event.preventDefault();
+          trigger?.focus({ preventScroll: true });
+          setOpen(false);
+        }}
+      >
+        <ContentExitMotion panel={() => popover} />
+        <Popover.Title class="sr-only">{t("provider.picker.title")}</Popover.Title>
+        {content.children}
+      </Popover.Content>
+    );
+    const inlinePanel = () =>
+      field() ? (
+        panel()
+      ) : (
+        <div ref={menuAnchor} class="provider-model-menu-anchor">
+          {panel()}
+        </div>
+      );
+    return (
+      <Show when={props.portalClass !== undefined} fallback={inlinePanel()}>
+        <Popover.Portal>{panel()}</Popover.Portal>
+      </Show>
+    );
+  }
 
   return (
     <div
       ref={(element) => (root = element)}
       class={["provider-model-picker", { "provider-model-picker-field": field() }]}
     >
-      <Popover.Root open={open()} onOpenChange={setPickerOpen} placement="bottom-end" gutter={8} sameWidth={field()}>
+      <Popover.Root
+        open={open()}
+        onOpenChange={setPickerOpen}
+        placement={`${side()}-end`}
+        flip={false}
+        gutter={PICKER_GUTTER}
+        sameWidth={field()}
+        anchorRef={anchorRef}
+      >
         <Popover.Trigger
           ref={trigger}
           type="button"
@@ -485,7 +797,6 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
             <span class="provider-model-field-label">{props.label ?? t("provider.picker.model")}</span>
           </Show>
           <span class="provider-model-trigger-value">
-            {/* Keyed by provider, so the mark of a newly chosen provider springs in. */}
             <For each={[activeProvider()]} keyed={(provider) => provider}>
               {(provider) => {
                 const entering = untrack(provider) !== shownProvider;
@@ -502,7 +813,7 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                 );
               }}
             </For>
-            <SwapLabel class="provider-model-trigger-name" text={triggerModelName()} motion={TRIGGER_SWAP} />
+            <SwapLabel class="provider-model-trigger-name" text={triggerShownName()} motion={TRIGGER_SWAP} />
             <Show when={triggerEffort()}>
               {(effort) => (
                 <span class="provider-model-trigger-effort">
@@ -510,11 +821,13 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                 </span>
               )}
             </Show>
-            <Show when={triggerFast()}>
-              <span class="provider-model-trigger-effort provider-model-trigger-fast">
-                <Zap aria-hidden="true" />
-                <SwapLabel text={t("provider.picker.fast")} motion={TRIGGER_SWAP} />
-              </span>
+            <Show when={triggerSpeedName()}>
+              {(name) => (
+                <span class="provider-model-trigger-effort provider-model-trigger-fast">
+                  <Zap aria-hidden="true" />
+                  <SwapLabel text={name()} motion={TRIGGER_SWAP} />
+                </span>
+              )}
             </Show>
             <Show when={triggerAccount()}>
               {(account) => (
@@ -523,23 +836,17 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                 </span>
               )}
             </Show>
+            <Show when={triggerPool()}>
+              <span class="provider-model-trigger-effort provider-model-trigger-fast">
+                <Layers aria-hidden="true" />
+                {t("provider.account.poolChip")}
+              </span>
+            </Show>
           </span>
           <ChevronDownIcon />
         </Popover.Trigger>
 
-        <Popover.Content
-          ref={(element) => (popover = element)}
-          class="provider-model-popover"
-          aria-hidden={open() ? undefined : "true"}
-          onKeyDown={(event) => {
-            if (event.key !== "Escape") return;
-            // Handled: a form that closes on Escape, such as the new-agent form, stays open.
-            event.preventDefault();
-            setOpen(false);
-          }}
-        >
-          <ContentExitMotion panel={() => popover} />
-          <Popover.Title class="sr-only">{t("provider.picker.title")}</Popover.Title>
+        <PickerContent>
           <Tabs.Root
             value={railProvider()}
             onChange={(value) => {
@@ -559,10 +866,6 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                     const status = () => entryStatus(key);
                     const name = () => entryName(key);
                     return (
-                      // The rail shows a mark alone, so hovering one names it. Focus needs no tooltip:
-                      // tabs activate on focus, and the panel heading beside them names the tab.
-                      // The name sits to the left, off the panel, and only flips right when the
-                      // window edge leaves no room there.
                       <Tooltip.Root {...RAIL_TOOLTIP}>
                         <Tooltip.Trigger as="div" class="provider-model-rail-tooltip-trigger">
                           <Tabs.Trigger
@@ -576,7 +879,10 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                               },
                             ]}
                             data-state={status().state}
-                            aria-label={`${name()}: ${railSummary(provider, status())}`}
+                            aria-label={spentLabel(
+                              `${name()}: ${railSummary(key, status())}`,
+                              status().state === "available" ? entrySpentWindow(key) : undefined,
+                            )}
                             onClick={(event) => {
                               const target = event.currentTarget;
                               selectRailProvider(key);
@@ -600,16 +906,26 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                             <Show when={account()}>
                               {(entry) => (
                                 <span class="provider-model-rail-account" aria-hidden="true">
-                                  {entry().number}
+                                  <Show
+                                    when={entry().account.usesApiKey || isApiKeyAccount(entry().account.id)}
+                                    fallback={entry().number}
+                                  >
+                                    <KeyRound />
+                                  </Show>
                                 </span>
                               )}
+                            </Show>
+                            <Show when={key === provider && railPool(provider)}>
+                              <span class="provider-model-rail-account" aria-hidden="true">
+                                <Layers />
+                              </span>
                             </Show>
                           </Tabs.Trigger>
                         </Tooltip.Trigger>
                         <Tooltip.Portal>
                           <Tooltip.Content class="provider-model-rail-tooltip">
                             <strong>{name()}</strong>
-                            <small>{railSummary(provider, status())}</small>
+                            <small>{railSummary(key, status())}</small>
                           </Tooltip.Content>
                         </Tooltip.Portal>
                       </Tooltip.Root>
@@ -628,7 +944,6 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                         class="provider-model-rail-button provider-model-rail-add"
                         aria-label={t("provider.picker.addProvider")}
                         onClick={() => {
-                          // Focus leaves the panel before it is hidden from assistive technology.
                           trigger?.focus({ preventScroll: true });
                           setOpen(false);
                           if (trigger) manageProviders()(trigger);
@@ -656,10 +971,12 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                   return id && id !== DEFAULT_PROVIDER_ACCOUNT_ID ? id : null;
                 };
                 const status = () => entryStatus(key);
-                const models = createMemo(() => pickerModels(railModelOptions(provider)));
-                const groups = createMemo(() => groupPickerModels(models(), search()));
-                // An endpoint and a custom agent can both list `goose/default`: match the provider too.
-                // Another account of the same provider lists the same models, but not this agent's.
+                const models = createMemo(() => pickerModels(entryModelOptions(key), props.customProviders));
+                const endpointModelsElsewhere = () =>
+                  provider !== CUSTOM_RAIL &&
+                  railModelOptions(CUSTOM_RAIL).some((option) => option.provider === provider);
+                const [showOlder, setShowOlder] = createSignal(false);
+                const olderExpanded = () => (showOlder() ? "true" : "false");
                 const selected = createMemo(() =>
                   accountId() !== currentAccount()
                     ? undefined
@@ -673,74 +990,205 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                   const model = selected();
                   return model ? pickerModelKey(model) : props.value;
                 };
-                // OpenCode or Pi and Custom share one wire id; the tab whose list holds it owns it.
+                const searching = () => search().trim() !== "";
+                const older = createMemo(() =>
+                  models().filter((model) => model.listing === "older" && model !== selected()),
+                );
+                const main = createMemo(() =>
+                  models().filter((model) => model.listing !== "older" || model === selected()),
+                );
+                const folds = () => !searching() && older().length > 0 && main().length > 0;
+                const groups = createMemo(() => groupPickerModels(folds() ? main() : models(), search()));
+                const olderGroups = createMemo(() => (folds() && showOlder() ? groupPickerModels(older(), "") : []));
                 const ownsSelection = () =>
                   provider === CUSTOM_RAIL
                     ? selected()?.provider === props.provider
                     : provider === props.provider &&
                       accountId() === currentAccount() &&
                       (!isCustomProviderHarness(props.provider) || Boolean(selected()));
-                const effortOptions = createMemo(() => {
-                  if (!ownsSelection()) return [];
-                  if (selected()?.variants.length) return selected()?.variants ?? [];
-                  return showsReasoningEffort() && selectedModel()?.reasoningEffortConfigurable !== false
-                    ? (selectedModel()?.supportedReasoningEfforts ?? []).map((effort) => ({
-                        id: effort,
-                        name: reasoningLabel(effort, t),
-                      }))
-                    : [];
-                });
-                const effortValue = () => (selected()?.variants.length ? props.value : props.reasoningEffort);
+                function modelList(list: { label: string; groups: PickerModelGroup[] }): JSX.Element {
+                  return (
+                    <Listbox.Root<PickerModel, PickerModelGroup>
+                      class="provider-model-list"
+                      aria-label={list.label}
+                      options={list.groups}
+                      optionGroupChildren="models"
+                      renderSection={(section) => (
+                        <Show when={section.rawValue.name}>
+                          <Listbox.Section class="provider-model-group">{section.rawValue.name}</Listbox.Section>
+                        </Show>
+                      )}
+                      optionValue={pickerModelKey}
+                      optionTextValue={(model) => displayModelName(model.name, model.id)}
+                      optionDisabled={(model) => !modelEnabled(model)}
+                      value={[selectedKey()]}
+                      selectionMode="single"
+                      disallowEmptySelection
+                      shouldFocusWrap
+                      renderItem={(item) => {
+                        const model = item.rawValue;
+                        const isSelected = () => selectedKey() === pickerModelKey(model);
+                        const settings = () =>
+                          fixedModelSettingsText(fixedModelSettings(modelOption(model.provider, model.id)), t);
+                        const label = () =>
+                          [displayModelName(model.name, model.id), settings()].filter(Boolean).join(", ");
+                        return (
+                          <Listbox.Item
+                            as="button"
+                            item={item}
+                            type="button"
+                            class={["provider-model-option", { "provider-model-option-selected": isSelected() }]}
+                            aria-label={spentLabel(
+                              model.id === railDefaultModel(provider)
+                                ? t("provider.picker.defaultModelLabel", { name: label() })
+                                : label(),
+                              spentWindow(provider, accountId(), model.id),
+                            )}
+                            disabled={!modelEnabled(model)}
+                            onClick={() => {
+                              if (!isSelected()) selectModel(model, accountId(), key);
+                              else if (props.confirmsSelection) confirmSelection(model);
+                            }}
+                          >
+                            <span class="provider-model-option-name">
+                              <span>{displayModelName(model.name, model.id)}</span>
+                              <Show when={settings()}>
+                                {(text) => <span class="provider-model-option-settings">{text()}</span>}
+                              </Show>
+                              <Show when={model.free}>
+                                <small>{t("provider.model.free")}</small>
+                              </Show>
+                              <Show when={model.listing === "new"}>
+                                <small>{t("provider.model.new")}</small>
+                              </Show>
+                              <Show when={model.id === railDefaultModel(provider)}>
+                                <small>{t("provider.model.default")}</small>
+                              </Show>
+                            </span>
+                            <Show when={isSelected()}>
+                              <CheckIcon />
+                            </Show>
+                          </Listbox.Item>
+                        );
+                      }}
+                    />
+                  );
+                }
                 const fades = createScrollFades();
                 onSettled(() => fades.stop);
                 createEffect(
-                  () => ({ groups: groups(), active: railProvider(), open: open() }),
+                  () => ({ groups: groups(), older: olderGroups(), active: railProvider(), open: open() }),
                   () => fades.remeasure(),
                 );
                 const available = () => status().state === "available";
-                // An account that is not signed in holds back the models its provider serves.
+                const endpointsHidden = () => provider === CUSTOM_RAIL && endpointsBehindAgents();
+                const noticeStatus = () => (endpointsHidden() ? endpointStatus() : status());
+                const noticeName = () => railName(endpointsHidden() ? endpointStatus().id : provider, t);
                 const modelEnabled = (model: PickerModel) =>
-                  modelAvailable(model) && (accountId() === null || available());
+                  modelAvailable(model) && (accountId() === null || available()) && !workspaceOnlyBlocked(model);
                 const effortLocked = () => !available();
+                const headingSpent = createMemo(() => (available() ? entrySpentWindow(key) : undefined));
+                const pickerModelOption = (model: PickerModel | undefined) =>
+                  model && modelOption(model.provider, model.id);
+                const effortModel = createMemo(() => {
+                  if (ownsSelection()) return selected();
+                  const list = main().filter(modelEnabled);
+                  return list.find((model) => model.id === railDefaultModel(provider)) ?? list[0];
+                });
+                const effortOption = () => (ownsSelection() ? selectedModel() : pickerModelOption(effortModel()));
+                const effortLimit = () => {
+                  const option = effortOption();
+                  if (option?.provider !== "claude" || effortModel()?.variants.length) return;
+                  const efforts = option.supportedReasoningEfforts;
+                  return efforts.includes("low") && !efforts.includes("high") ? efforts.at(-1) : undefined;
+                };
+                const effortOptions = createMemo<EffortChoice[]>(
+                  () => {
+                    const variants = effortModel()?.variants ?? [];
+                    if (variants.length) return variants;
+                    const option = effortOption();
+                    if (
+                      !showsReasoningEffort() ||
+                      !option ||
+                      option.reasoningEffortConfigurable === false ||
+                      fixedModelSettings(option)
+                    )
+                      return [];
+                    const limit = effortLimit();
+                    const locked = limit ? CLAUDE_EFFORT_LEVELS.slice(CLAUDE_EFFORT_LEVELS.indexOf(limit) + 1) : [];
+                    return [
+                      ...option.supportedReasoningEfforts.map((effort) => ({
+                        id: effort,
+                        name: reasoningLabel(effort, t),
+                      })),
+                      ...locked.map((effort) => ({ id: effort, name: reasoningLabel(effort, t), locked: true })),
+                    ];
+                  },
+                  {
+                    equals: (previous, next) =>
+                      previous.length === next.length &&
+                      previous.every(
+                        (option, i) =>
+                          option.id === next[i]?.id &&
+                          option.name === next[i]?.name &&
+                          option.locked === next[i]?.locked,
+                      ),
+                  },
+                );
+                const effortValue = () => {
+                  const model = effortModel();
+                  const queued = queuedEffort();
+                  if (model?.variants.length) {
+                    if (ownsSelection()) return props.value;
+                    if (queued?.key !== key || !("variant" in queued)) return model.id;
+                    return queued.variant ? `${model.id}/${queued.variant}` : model.id;
+                  }
+                  if (ownsSelection()) return props.reasoningEffort;
+                  if (queued?.key === key && "effort" in queued) return queued.effort;
+                  const option = effortOption();
+                  const current = props.reasoningEffort;
+                  return current && option?.supportedReasoningEfforts.includes(current)
+                    ? current
+                    : option?.defaultReasoningEffort;
+                };
                 function chooseEffort(id: string): void {
                   if (props.disabled || effortLocked() || id === effortValue()) return;
-                  const model = selected();
-                  if (model?.variants.length)
-                    props.onChange(id, model.provider, chosenAccount(model.provider, accountId()));
-                  else {
-                    const effort = selectedModel()?.supportedReasoningEfforts.find((effort) => effort === id);
-                    if (effort) props.onReasoningEffortChange?.(effort);
+                  const model = effortModel();
+                  if (model?.variants.length) {
+                    if (ownsSelection()) props.onChange(id, model.provider, chosenAccount(model.provider, accountId()));
+                    else setQueuedEffort({ key, variant: id === model.id ? "" : id.slice(model.id.length + 1) });
+                    return;
                   }
+                  const effort = effortOption()?.supportedReasoningEfforts.find((effort) => effort === id);
+                  if (!effort) return;
+                  if (ownsSelection()) props.onReasoningEffortChange?.(effort);
+                  else setQueuedEffort({ key, effort });
                 }
-                // The provider the tab's status is for: a custom agent has no runtime OpenBot downloads.
                 const runtime = () => {
-                  const value = props.runtimeStatuses?.[status().id];
+                  const value = props.runtimeStatuses?.[noticeStatus().id];
                   if (
                     value?.phase === "not-downloaded" &&
-                    (status().state === "available" || status().state === "sign-in-required")
+                    (noticeStatus().state === "available" || noticeStatus().state === "sign-in-required")
                   ) {
-                    return { ...value, phase: "ready" as const, version: status().version };
+                    return { ...value, phase: "ready" as const, version: noticeStatus().version };
                   }
                   return value;
                 };
                 const runtimeAction = () => {
-                  // Downloading outranks connection states; Cancel stops this panel's download.
                   if (runtime()?.phase === "downloading") return "Cancel" as const;
-                  if (available() || status().connectionState === "connecting") return undefined;
-                  // An account after the first signs in again in Settings, beside its name.
+                  if (noticeStatus().state === "available" || noticeStatus().connectionState === "connecting")
+                    return undefined;
                   if (accountId()) return undefined;
                   if (runtime()?.phase === "ready") return "Connect" as const;
                   if (runtime()?.phase === "download-error") return "Retry" as const;
                   if (runtime()?.phase === "not-downloaded") return "Download" as const;
-                  // No runtime snapshot here; signed-out/failed providers offer Connect if handled.
-                  if (status().state === "sign-in-required" || status().state === "error") {
-                    return props.onConnectProvider && (props.canConnectProvider?.(status().id) ?? true)
+                  if (noticeStatus().state === "sign-in-required" || noticeStatus().state === "error") {
+                    return props.onConnectProvider && (props.canConnectProvider?.(noticeStatus().id) ?? true)
                       ? ("Connect" as const)
                       : undefined;
                   }
                   return undefined;
                 };
-                /** A Connect that failed before the sign-in started. The status reports the rest. */
                 const [connectError, setConnectError] = createSignal<string | null>(null);
                 const runtimeMessage = () => {
                   const runtimeStatus = runtime();
@@ -750,17 +1198,14 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                     });
                   }
                   if (runtimeStatus?.phase === "finishing") return t("provider.status.settingUp");
-                  // A sign-in in progress has no message. It is not a failure, and nor is a check again.
-                  if (status().connectionState === "connecting")
-                    return status().signInPending === false
+                  if (noticeStatus().connectionState === "connecting")
+                    return noticeStatus().signInPending === false
                       ? t("provider.status.connecting")
                       : t("provider.connecting.browserHint");
                   const failed = connectError();
                   if (failed) return failed;
-                  const message = runtimeStatus?.message ?? status().message;
-                  return message
-                    ? text.sourceText(message)
-                    : t("provider.picker.unavailable", { name: railName(provider, t) });
+                  const message = runtimeStatus?.message ?? noticeStatus().message;
+                  return message ? text.sourceText(message) : t("provider.picker.unavailable", { name: noticeName() });
                 };
                 return (
                   <Tabs.Content
@@ -769,12 +1214,24 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                     aria-label={t("provider.picker.models", { name: entryName(key) })}
                   >
                     <div class="provider-model-heading">
-                      <div class="provider-model-heading-text">
+                      <div
+                        class={[
+                          "provider-model-heading-text",
+                          { "provider-model-heading-limited": Boolean(headingSpent()) },
+                        ]}
+                      >
                         <strong>{entryName(key)}</strong>
+                        <Show when={headingSpent()}>
+                          {(window) => (
+                            <Badge as="small" variant="destructive-light" class="provider-model-limit">
+                              {spentChipText(window())}
+                            </Badge>
+                          )}
+                        </Show>
                         <span>
                           {account() && status().state === "available"
-                            ? (account()?.account.email ?? railHeadingSummary(provider, status()))
-                            : railHeadingSummary(provider, status())}
+                            ? (account()?.account.email ?? railHeadingSummary(key, status()))
+                            : railHeadingSummary(key, status())}
                         </span>
                       </div>
                       <Show when={provider === CUSTOM_RAIL && !props.onManageProviders && props.onAddCustomProvider}>
@@ -792,13 +1249,13 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                         </Button>
                       </Show>
                     </div>
-                    <Show when={!available()}>
+                    <Show when={!available() || endpointsHidden()}>
                       <div class="provider-model-empty" role="status">
                         <span>{runtimeMessage()}</span>
                         <Show when={runtime()?.phase === "downloading"}>
                           <Progress
                             value={runtime()?.progress ?? 0}
-                            aria-label={t("provider.picker.download", { name: railName(provider, t) })}
+                            aria-label={t("provider.picker.download", { name: noticeName() })}
                           />
                         </Show>
                         <Show when={runtimeAction()}>
@@ -808,7 +1265,7 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                               size="xs"
                               variant={action() === "Download" ? "default" : "outline"}
                               onClick={() => {
-                                const target = status().id;
+                                const target = noticeStatus().id;
                                 if (action() === "Cancel") void props.onCancelProviderDownload?.(target);
                                 else if (action() === "Connect") {
                                   setConnectError(null);
@@ -816,7 +1273,7 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                                     setConnectError(
                                       text.errorMessage(
                                         error,
-                                        t("app.provider.connectFailedRetry", { name: railName(provider, t) }),
+                                        t("app.provider.connectFailedRetry", { name: noticeName() }),
                                       ),
                                     ),
                                   );
@@ -827,6 +1284,27 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                             </Button>
                           )}
                         </Show>
+                      </div>
+                    </Show>
+                    <Show when={available() && models().some(workspaceOnlyBlocked)}>
+                      <div class="provider-model-empty" role="status">
+                        {t("provider.picker.workspaceOnlyUnavailable")}
+                      </div>
+                    </Show>
+                    <Show when={provider === CUSTOM_RAIL && groups().length > 0 && endpointsWaiting()}>
+                      <div class="provider-model-empty" role="status">
+                        {t(
+                          endpointsWaitForBackground()
+                            ? "provider.picker.customPendingBackground"
+                            : "provider.picker.customPending",
+                        )}
+                      </div>
+                    </Show>
+                    <Show
+                      when={provider === CUSTOM_RAIL && endpointsUnlisted() && (groups().length > 0 || searching())}
+                    >
+                      <div class="provider-model-empty" role="status">
+                        {unlistedEndpointsNotice()}
                       </div>
                     </Show>
                     <Input
@@ -843,129 +1321,137 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                           <Show when={available()}>
                             <div class="provider-model-empty" role="status">
                               <Show
-                                when={provider === CUSTOM_RAIL && !search().trim()}
+                                when={provider === CUSTOM_RAIL && (!search().trim() || endpointsWaiting())}
                                 fallback={
-                                  search().trim()
-                                    ? t("provider.picker.noMatches")
-                                    : t("provider.picker.noModels", { name: railName(provider, t) })
+                                  <Show
+                                    when={!search().trim() && endpointModelsElsewhere()}
+                                    fallback={
+                                      search().trim()
+                                        ? provider === "openrouter"
+                                          ? t("provider.picker.openrouterNoMatches")
+                                          : t("provider.picker.noMatches")
+                                        : // Meta sends a signed-in Muse account an empty list where Muse is not offered (#5983).
+                                          provider === "muse"
+                                          ? t("provider.picker.museNoModels")
+                                          : t("provider.picker.noModels", { name: railName(provider, t) })
+                                    }
+                                  >
+                                    <span>
+                                      {t("provider.picker.endpointModelsInCustom", { name: railName(provider, t) })}
+                                    </span>
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="outline"
+                                      onClick={() => {
+                                        const custom = providerButtons.get(CUSTOM_RAIL);
+                                        selectRailProvider(CUSTOM_RAIL);
+                                        custom?.focus({ preventScroll: true });
+                                        queueMicrotask(() => custom?.focus({ preventScroll: true }));
+                                      }}
+                                    >
+                                      {t("provider.picker.showCustomModels")}
+                                    </Button>
+                                  </Show>
                                 }
                               >
-                                <span>{t("provider.picker.customEmpty")}</span>
+                                <Show
+                                  when={props.customProviders?.length && endpointsRead()}
+                                  fallback={
+                                    <span>
+                                      {props.customProviders?.length
+                                        ? t(
+                                            endpointsWaitForBackground()
+                                              ? "provider.picker.customPendingBackground"
+                                              : "provider.picker.customPending",
+                                          )
+                                        : t("provider.picker.customEmpty")}
+                                    </span>
+                                  }
+                                >
+                                  {unlistedEndpointsNotice()}
+                                </Show>
                               </Show>
                             </div>
                           </Show>
                         }
                       >
-                        <Listbox.Root<PickerModel, PickerModelGroup>
-                          class="provider-model-list"
-                          aria-label={t("provider.picker.models", { name: railName(provider, t) })}
-                          options={groups()}
-                          optionGroupChildren="models"
-                          renderSection={(section) => (
-                            <Show when={section.rawValue.name}>
-                              <Listbox.Section class="provider-model-group">{section.rawValue.name}</Listbox.Section>
-                            </Show>
-                          )}
-                          optionValue={pickerModelKey}
-                          optionTextValue={(model) => displayModelName(model.name, model.id)}
-                          optionDisabled={(model) => !modelEnabled(model)}
-                          value={[selectedKey()]}
-                          selectionMode="single"
-                          disallowEmptySelection
-                          shouldFocusWrap
-                          renderItem={(item) => {
-                            const model = item.rawValue;
-                            const isSelected = () => selectedKey() === pickerModelKey(model);
-                            const settings = () =>
-                              fixedModelSettingsText(
-                                fixedModelSettings(
-                                  props.modelOptions.find(
-                                    (option) => option.provider === model.provider && option.id === model.id,
-                                  ),
-                                ),
-                                t,
-                              );
-                            const label = () =>
-                              [displayModelName(model.name, model.id), settings()].filter(Boolean).join(", ");
-                            return (
-                              <Listbox.Item
-                                as="button"
-                                item={item}
-                                type="button"
-                                class={["provider-model-option", { "provider-model-option-selected": isSelected() }]}
-                                aria-label={
-                                  model.id === railDefaultModel(provider)
-                                    ? t("provider.picker.defaultModelLabel", { name: label() })
-                                    : label()
-                                }
-                                disabled={!modelEnabled(model)}
-                                onClick={() => {
-                                  if (!isSelected()) selectModel(model, accountId());
-                                }}
-                              >
-                                <span class="provider-model-option-name">
-                                  <span>{displayModelName(model.name, model.id)}</span>
-                                  <Show when={settings()}>
-                                    {(text) => <span class="provider-model-option-settings">{text()}</span>}
-                                  </Show>
-                                  <Show when={model.free}>
-                                    <small>{t("provider.model.free")}</small>
-                                  </Show>
-                                  <Show when={model.id === railDefaultModel(provider)}>
-                                    <small>{t("provider.model.default")}</small>
-                                  </Show>
-                                </span>
-                                <Show when={isSelected()}>
-                                  <CheckIcon />
-                                </Show>
-                              </Listbox.Item>
-                            );
-                          }}
-                        />
+                        {modelList({
+                          label: t("provider.picker.models", { name: railName(provider, t) }),
+                          groups: groups(),
+                        })}
+                        <Show when={folds()}>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            class="provider-model-option provider-model-older"
+                            aria-expanded={olderExpanded()}
+                            onClick={() => setShowOlder((shown) => !shown)}
+                          >
+                            <span class="provider-model-option-name">
+                              <span>{t("provider.picker.olderModels")}</span>
+                              <small>{older().length}</small>
+                            </span>
+                            <ChevronDownIcon />
+                          </Button>
+                        </Show>
+                        <Show when={olderGroups().length > 0}>
+                          {modelList({
+                            label: t("provider.picker.olderModelsList", { name: railName(provider, t) }),
+                            groups: olderGroups(),
+                          })}
+                        </Show>
                       </Show>
                     </div>
                     <Show when={effortOptions().length > 0}>
                       <div class="provider-model-effort">
                         <span>{t("provider.picker.effort")}</span>
-                        <Show
-                          when={
-                            effortOptions().length <= MAX_EFFORT_SEGMENTS &&
-                            effortOptions().reduce((length, option) => length + option.name.length, 0) <=
-                              MAX_EFFORT_SEGMENT_CHARACTERS
-                          }
-                          fallback={
-                            <Select<{ id: string; name: string }>
-                              class="provider-model-effort-select"
-                              options={effortOptions()}
-                              optionValue="id"
-                              optionTextValue="name"
-                              value={effortOptions().find((option) => option.id === effortValue())}
-                              onChange={(option) => option && chooseEffort(option.id)}
-                              itemComponent={(item) => (
-                                <SelectItem item={item.item}>{item.item.rawValue.name}</SelectItem>
-                              )}
-                            >
-                              <SelectTrigger
-                                size="sm"
-                                aria-label={t("provider.picker.effortLabel")}
-                                disabled={effortLocked()}
-                              >
-                                <SelectValue<{ id: string; name: string }>>
-                                  {(state) => state.selectedOption()?.name ?? t("provider.picker.selectEffort")}
-                                </SelectValue>
-                              </SelectTrigger>
-                              <SelectContent class="provider-model-effort-content" />
-                            </Select>
-                          }
+                        <Select<EffortChoice>
+                          class="provider-model-effort-select"
+                          options={effortOptions()}
+                          optionValue="id"
+                          optionTextValue="name"
+                          optionDisabled={(option) => option.locked === true}
+                          sameWidth={!effortLimit()}
+                          placement={effortLimit() ? "bottom-end" : undefined}
+                          value={effortOptions().find((option) => !option.locked && option.id === effortValue())}
+                          onChange={(option) => option && chooseEffort(option.id)}
+                          itemComponent={(item) => (
+                            <SelectItem item={item.item}>
+                              <span class="provider-model-effort-item">
+                                {item.item.rawValue.name}
+                                <Show when={item.item.rawValue.locked}>
+                                  <Lock class="provider-model-effort-lock" aria-hidden="true" />
+                                </Show>
+                              </span>
+                            </SelectItem>
+                          )}
                         >
-                          <EffortSegments
-                            label={t("provider.picker.effortLabel")}
-                            options={effortOptions()}
-                            value={effortValue()}
+                          <SelectTrigger
+                            size="sm"
+                            aria-label={t("provider.picker.effortLabel")}
                             disabled={effortLocked()}
-                            onChange={chooseEffort}
+                          >
+                            <SelectValue<EffortChoice>>
+                              {(state) => state.selectedOption()?.name ?? t("provider.picker.selectEffort")}
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectContent
+                            class={cx(
+                              "provider-model-effort-content",
+                              effortLimit() && "provider-model-effort-limited",
+                            )}
+                            footer={
+                              effortLimit() ? (
+                                <Text variant="caption" tone="muted" class="provider-model-effort-note">
+                                  {t("provider.picker.effortLimited", {
+                                    effort: reasoningLabel(effortLimit() ?? "medium", t),
+                                  })}
+                                </Text>
+                              ) : undefined
+                            }
                           />
-                        </Show>
+                        </Select>
                       </div>
                     </Show>
                     <Show when={ownsSelection() && effortOptions().length === 0 && selectedFixed()?.effort}>
@@ -983,13 +1469,42 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
                     </Show>
                     <Show when={ownsSelection() && selectedModel()?.fastServiceTier && props.onFastModeChange}>
                       <div class="provider-model-effort">
-                        <span>{t("provider.picker.fast")}</span>
-                        <Switch
-                          aria-label={t("provider.picker.fastLabel")}
-                          checked={props.fastMode === true}
-                          disabled={props.disabled || effortLocked()}
-                          onChange={(next) => props.onFastModeChange?.(next)}
-                        />
+                        <span>{t("provider.picker.speed")}</span>
+                        <Select<SpeedOption>
+                          class="provider-model-effort-select"
+                          options={selectedModel()?.ultrafastServiceTier ? ALL_SPEEDS : FAST_SPEEDS}
+                          optionValue="id"
+                          optionTextValue={(option) => speedName(option.id, t)}
+                          value={SPEED_OPTIONS[speed()]}
+                          sameWidth={false}
+                          placement="bottom-end"
+                          onChange={(option) => {
+                            if (!option || option.id === savedSpeed() || props.disabled || effortLocked()) return;
+                            props.onFastModeChange?.(option.id !== "standard", option.id === "ultrafast");
+                          }}
+                          itemComponent={(item) => (
+                            <SelectItem item={item.item} class="provider-model-speed-item">
+                              <span class="provider-model-speed-name">{speedName(item.item.rawValue.id, t)}</span>
+                              <Text variant="caption" tone="muted">
+                                {t(SPEED_TEXT[item.item.rawValue.id])}
+                              </Text>
+                            </SelectItem>
+                          )}
+                        >
+                          <SelectTrigger
+                            size="sm"
+                            aria-label={t("provider.picker.speed")}
+                            disabled={props.disabled || effortLocked()}
+                          >
+                            <SelectValue<SpeedOption>>
+                              {(state) => {
+                                const option = state.selectedOption();
+                                return option ? speedName(option.id, t) : null;
+                              }}
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectContent class="provider-model-effort-content provider-model-speed-content" />
+                        </Select>
                       </div>
                     </Show>
                   </Tabs.Content>
@@ -997,22 +1512,16 @@ export function ProviderModelPicker(props: ProviderModelPickerProps) {
               }}
             </For>
           </Tabs.Root>
-        </Popover.Content>
+        </PickerContent>
       </Popover.Root>
     </div>
   );
 }
 
-/**
- * A custom endpoint is an OpenCode endpoint on the wire, whatever tab it is drawn on. Only for what
- * does not depend on the model: a Custom tab choice takes the provider of the model chosen.
- */
-/** The list key: a model id alone can repeat across the endpoints and agents of the Custom tab. */
 function pickerModelKey(model: PickerModel): string {
   return `${model.provider}:${model.id}`;
 }
 
-/** The provider tab of a rail entry. */
 function railOf(key: RailKey): RailId {
   const rail = key.split(":", 1)[0];
   return PROVIDERS.find((candidate) => candidate === rail) ?? CUSTOM_RAIL;
@@ -1026,7 +1535,6 @@ function railName(rail: RailId, t: AppTranslate): string {
   return rail === CUSTOM_RAIL ? t("provider.picker.custom") : agentProviderName(rail);
 }
 
-/** Nothing is the default on the Custom tab: the user's own endpoints have no shipped starting model. */
 function railDefaultModel(rail: RailId): AgentModelId | null {
   return rail === CUSTOM_RAIL ? null : defaultProviderModel(rail);
 }
@@ -1059,15 +1567,10 @@ function displayModelName(name: string | undefined, fallback: string): string {
 
 interface FixedModelSettings {
   context: string | null;
-  /** Only when the model has no effort setting of its own. */
   effort: AgentReasoningEffort | null;
   fast: boolean;
 }
 
-/**
- * The settings that a Cursor model value fixes, as in `grok-4.7[context=256k,reasoning=high,fast=true]`.
- * Cursor ACP lists one value for each model and refuses the others, so these are not choices (#4411).
- */
 function fixedModelSettings(model: ClientAgentModelOption | undefined): FixedModelSettings | null {
   if (model?.provider !== "cursor") return null;
   const params = /\[([^\]]*)\]$/u.exec(model.id)?.[1];
@@ -1076,11 +1579,7 @@ function fixedModelSettings(model: ClientAgentModelOption | undefined): FixedMod
   for (const pair of params.split(",")) {
     const [key, value = ""] = pair.split("=");
     if (key === "context" && /^\d+(?:\.\d+)?[km]$/iu.test(value)) settings.context = value;
-    else if (
-      (key === "reasoning" || key === "effort") &&
-      model.reasoningEffortConfigurable === false &&
-      isReasoningEffort(value)
-    )
+    else if ((key === "reasoning" || key === "effort" || key === "reasoning_effort") && isReasoningEffort(value))
       settings.effort = value;
     else if (key === "fast") settings.fast = value === "true";
   }
@@ -1098,100 +1597,47 @@ function fixedModelSettingsText(settings: FixedModelSettings | null, t: AppTrans
     .join(" · ");
 }
 
+type Speed = "standard" | "fast" | "ultrafast";
+
+interface SpeedOption {
+  id: Speed;
+}
+
+const SPEED_OPTIONS: Record<Speed, SpeedOption> = {
+  standard: { id: "standard" },
+  fast: { id: "fast" },
+  ultrafast: { id: "ultrafast" },
+};
+const FAST_SPEEDS: SpeedOption[] = [SPEED_OPTIONS.standard, SPEED_OPTIONS.fast];
+const ALL_SPEEDS: SpeedOption[] = [...FAST_SPEEDS, SPEED_OPTIONS.ultrafast];
+
+const SPEED_NAME: Record<Speed, AppTextKey> = {
+  standard: "provider.picker.standard",
+  fast: "provider.picker.fast",
+  ultrafast: "provider.picker.ultrafast",
+};
+const SPEED_TEXT: Record<Speed, AppTextKey> = {
+  standard: "provider.picker.standardText",
+  fast: "provider.picker.fastText",
+  ultrafast: "provider.picker.ultrafastText",
+};
+
+function speedName(speed: Speed, t: AppTranslate): string {
+  return t(SPEED_NAME[speed]);
+}
+
+interface EffortChoice {
+  id: string;
+  name: string;
+  locked?: boolean;
+}
+
+const CLAUDE_EFFORT_LEVELS: AgentReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+
 export function reasoningLabel(effort: AgentReasoningEffort, t: AppTranslate = currentText().t): string {
   return t(REASONING_LABEL[effort]);
 }
 
-interface EffortOption {
-  id: string;
-  name: string;
-}
-
-/**
- * Effort as a radio group of segments. The chosen segment has a pill under it that slides to a new
- * choice, with the SlidingTabs timing. SlidingTabs itself is a tab list; this is a choice of value.
- */
-function EffortSegments(props: {
-  label: string;
-  options: readonly EffortOption[];
-  value: string | undefined;
-  disabled: boolean;
-  onChange: (id: string) => void;
-}) {
-  let group: HTMLElement | undefined;
-  let pill: HTMLSpanElement | undefined;
-  let chosen = -1;
-  let placed = false;
-
-  /** The first placement and a resize put the pill in place at once; a new choice slides it. */
-  function placePill(slide: boolean): void {
-    if (!group || !pill) return;
-    const control = group.querySelectorAll<HTMLElement>(".provider-model-effort-segment-control")[chosen];
-    pill.hidden = !control;
-    if (!control) return;
-    const still = !slide || !placed;
-    if (still) pill.dataset.initializing = "";
-    pill.style.width = `${control.offsetWidth}px`;
-    pill.style.transform = `translateX(${control.offsetLeft}px)`;
-    if (still) {
-      pill.getBoundingClientRect();
-      delete pill.dataset.initializing;
-    }
-    placed = true;
-  }
-
-  createEffect(
-    () => props.options.findIndex((option) => option.id === props.value),
-    (index) => {
-      chosen = index;
-      placePill(true);
-    },
-  );
-  const resize = new ResizeObserver(() => placePill(false));
-  onCleanup(() => resize.disconnect());
-
-  return (
-    <RadioGroup.Root
-      ref={(element: HTMLElement) => {
-        group = element;
-        resize.observe(element);
-      }}
-      class="provider-model-effort-segments"
-      aria-label={props.label}
-      orientation="horizontal"
-      value={props.value ?? ""}
-      disabled={props.disabled}
-      onChange={props.onChange}
-    >
-      <span ref={pill} class="provider-model-effort-pill" aria-hidden="true" />
-      {/* Keyed by id: the options are new objects when the effort changes, and a new radio would
-          take the keyboard focus away. */}
-      <For each={props.options} keyed={(option) => option.id}>
-        {(option) => {
-          // A new label changes the segment widths without a new choice, so each segment is watched.
-          let control: HTMLElement | undefined;
-          onCleanup(() => control && resize.unobserve(control));
-          return (
-            <RadioGroup.Item class="provider-model-effort-segment" value={option().id}>
-              <RadioGroup.ItemInput />
-              <RadioGroup.ItemControl
-                ref={(element: HTMLElement) => {
-                  control = element;
-                  resize.observe(element);
-                }}
-                class="provider-model-effort-segment-control"
-              >
-                <RadioGroup.ItemLabel>{option().name}</RadioGroup.ItemLabel>
-              </RadioGroup.ItemControl>
-            </RadioGroup.Item>
-          );
-        }}
-      </For>
-    </RadioGroup.Root>
-  );
-}
-
-/** A custom endpoint has no brand mark and must not borrow one, so the rail draws sliders instead. */
 function ProviderMark(props: { provider: RailId; large?: boolean }) {
   const classes = () => cx("provider-model-mark", props.large && "provider-model-mark-large");
   return (
@@ -1202,17 +1648,9 @@ function ProviderMark(props: { provider: RailId; large?: boolean }) {
 }
 
 function ChevronDownIcon() {
-  return (
-    <svg class="provider-model-chevron ui-glyph-16" viewBox="0 0 16 16" aria-hidden="true">
-      <path d="m4.5 6.25 3.5 3.5 3.5-3.5" />
-    </svg>
-  );
+  return <ChevronDown class="provider-model-chevron" />;
 }
 
 function CheckIcon() {
-  return (
-    <svg class="provider-model-check" viewBox="0 0 16 16" aria-hidden="true">
-      <path d="m3 8.25 3.1 3.1L13 4.8" />
-    </svg>
-  );
+  return <Check class="provider-model-check" />;
 }

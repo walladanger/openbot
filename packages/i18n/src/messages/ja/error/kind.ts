@@ -7,6 +7,8 @@ export const messages = {
     "リクエストに時間がかかりすぎました。操作が完了したかどうかを確認してから、もう一度お試しください。",
   "error.kind.storage":
     "ストレージの空き容量が不足しています。OpenBot を実行しているコンピューターの空き容量を増やしてから、もう一度お試しください。",
+  "error.kind.databaseBusy":
+    "データベースが使用中のため、OpenBot は保存できませんでした。しばらく待ってから、もう一度お試しください。OpenBot を実行しているコンピューターの別のプログラムが原因の可能性があります。",
   "error.kind.filePermission":
     "OpenBot にはこの操作を行う権限がありません。ファイルまたはフォルダーの権限を確認して、もう一度お試しください。",
   "error.kind.notFound":
@@ -18,4 +20,7 @@ export const messages = {
   "error.kind.permission": "この操作を行う権限がありません。所有者にアクセスを依頼してください。",
   "error.kind.rateLimit": "リクエストが多すぎます。しばらく待ってから、もう一度お試しください。",
   "error.kind.service": "サービスを利用できません。しばらく待ってから、もう一度お試しください。",
+  "error.kind.clock":
+    "OpenBot を実行しているコンピューターの日付または時刻が正しくない可能性があるため、安全な接続に失敗しました。日付と時刻を修正してから、もう一度お試しください。",
+  "error.kind.interrupted": "回答が終わる前に接続が切れました。メッセージをもう一度送信してください。",
 } as const satisfies PartialTranslation<typeof source>;

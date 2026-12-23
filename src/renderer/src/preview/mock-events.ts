@@ -18,16 +18,22 @@ function mockSecret(): string {
   return `whsec_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
-/**
- * The preview host's event routines. Like the real host, it makes each webhook URL and secret itself.
- * `listRuns` reads the run history that the agent and channel mocks keep.
- */
+export function mockWebhookUrlToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/u, "");
+}
+
 export function createMockEvents(
   listRuns: (input: ListEventRoutineRunsInput) => Promise<EventRoutineRun[]>,
 ): OpenBotDesktopApi["events"] {
   let routines: EventRoutine[] = [];
   let sequence = 0;
   const status: EventStatus = { supported: true, connected: true };
+  let domain: string | null = null;
+  const webhookUrl = (id: string) => `https://${domain ?? "hooks.example.test"}/v1/webhooks/${id}`;
   const nextId = (prefix: string) => `${prefix}-${++sequence}`;
   const findRoutine = (id: string, owner: EventRoutineOwner) =>
     routines.find((routine) => routine.id === id && sameOwner(routine.owner, owner));
@@ -41,6 +47,14 @@ export function createMockEvents(
       const id = existing?.id ?? input.id ?? nextId("routine");
       const wasWebhook = existing?.trigger.kind === "webhook";
       const secret = input.trigger.kind === "webhook" && !wasWebhook ? mockSecret() : null;
+      const keepsEndTime =
+        input.owner.kind === "agent" && input.trigger.kind === "schedule" && input.trigger.schedule.kind !== "once";
+      const endsAt = keepsEndTime
+        ? input.endsAt === undefined
+          ? existing?.endsAt
+          : (input.endsAt ?? undefined)
+        : undefined;
+      const ended = existing?.ended && !input.active ? existing.ended : undefined;
       const routine: EventRoutine = {
         id,
         owner: clone(input.owner),
@@ -49,16 +63,17 @@ export function createMockEvents(
         active: input.active,
         timezone: input.timezone,
         trigger:
-          input.trigger.kind === "webhook"
-            ? { ...clone(input.trigger), url: `https://hooks.example.test/openbot/${id}` }
-            : clone(input.trigger),
+          input.trigger.kind === "webhook" ? { ...clone(input.trigger), url: webhookUrl(id) } : clone(input.trigger),
         ...(input.limitPolicy === undefined ? {} : { limitPolicy: input.limitPolicy }),
         ...(input.missedPolicy === undefined ? {} : { missedPolicy: input.missedPolicy }),
+        ...(input.owner.kind === "agent" ? { runIn: input.runIn ?? existing?.runIn ?? "chat" } : {}),
+        ...(endsAt ? { endsAt } : {}),
+        ...(ended ? { ended } : {}),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
       routines = existing ? routines.map((item) => (item.id === id ? routine : item)) : [routine, ...routines];
-      return { routine: clone(routine), secret };
+      return { routine: clone(routine), secret, ...(secret === null ? {} : { urlToken: mockWebhookUrlToken() }) };
     },
     deleteRoutine: async ({ id, owner }) => {
       routines = routines.filter((routine) => !(routine.id === id && sameOwner(routine.owner, owner)));
@@ -67,9 +82,18 @@ export function createMockEvents(
     rotateSecret: async ({ id, owner }) => {
       const routine = findRoutine(id, owner);
       if (routine?.trigger.kind !== "webhook") throw new Error("This routine has no webhook trigger.");
-      return { secret: mockSecret() };
+      return { secret: mockSecret(), urlToken: mockWebhookUrlToken() };
     },
-    // The preview host starts no run: it answers as a host whose routine matched the test event.
+    setSecret: async ({ id, owner }) => {
+      const routine = findRoutine(id, owner);
+      if (routine?.trigger.kind !== "webhook") throw new Error("This routine has no webhook trigger.");
+    },
+    giveSecretToAgent: async ({ id, owner }) => {
+      const routine = findRoutine(id, owner);
+      if (routine?.trigger.kind !== "webhook" || owner.kind !== "agent")
+        throw new Error("This routine has no webhook trigger.");
+      return { name: `WEBHOOK_SECRET_${id.replaceAll("-", "").toUpperCase()}` };
+    },
     sendTestEvent: async ({ id, owner }) => {
       const routine = findRoutine(id, owner);
       if (routine?.trigger.kind !== "webhook") throw new Error("This routine has no webhook trigger.");
@@ -87,11 +111,23 @@ export function createMockEvents(
         runId: nextId("run"),
       };
     },
-    // The preview host receives no webhook requests.
     listActivity: async () => [],
     listRoutineRuns: async (input) => {
       if (!findRoutine(input.routineId, input.owner)) throw new Error("Routine not found.");
       return listRuns(input);
+    },
+    connectAgain: async () => {
+      delete status.removed;
+    },
+    getWebhookDomain: async () => ({ domain }),
+    setWebhookDomain: async (input) => {
+      domain = input.domain;
+      routines = routines.map((routine) =>
+        routine.trigger.kind === "webhook"
+          ? { ...routine, trigger: { ...routine.trigger, url: webhookUrl(routine.id) } }
+          : routine,
+      );
+      return { domain };
     },
   };
 }

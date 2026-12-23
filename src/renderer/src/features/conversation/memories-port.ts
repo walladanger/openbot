@@ -1,11 +1,7 @@
-// The seam that lets one memories page serve an agent and a channel.
-//
-// Everything the page renders is owner-agnostic; only the five calls, the event filter and three
-// words of copy are not. They live here, so `AgentMemoriesSettings` names no owner at all.
-
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import type {
   AgentMemorySelectionState,
+  ArchivedAgentMemory,
   MemoryEntry,
   OpenBotDesktopApi,
   SetAgentMemoryInclusionInput,
@@ -13,26 +9,26 @@ import type {
 
 export interface MemoriesPort {
   ownerId: string;
-  /** The name the page shows the user, such as `Chief` or `Project Falcon`. */
   ownerLabel: string;
-  /** The word the page reads in its sentences: "This agent has no saved memories yet." */
   ownerNoun: "agent" | "channel";
-  /** Null when another computer holds the cap: its host refuses a memory past it. */
   limit: number | null;
   list: () => Promise<MemoryEntry[]>;
   selection?: {
     read: () => Promise<AgentMemorySelectionState | null>;
     set: (changes: SetAgentMemoryInclusionInput["changes"]) => Promise<AgentMemorySelectionState>;
   };
+  archive?: {
+    list: () => Promise<ArchivedAgentMemory[]>;
+    archive: (memoryId: string) => Promise<void>;
+    restore: (memoryId: string) => Promise<void>;
+  };
   create: (text: string) => Promise<void>;
   update: (memoryId: string, text: string) => Promise<void>;
   remove: (memoryId: string) => Promise<void>;
   clear: () => Promise<void>;
-  /** Returns the unsubscribe function. The owner-id filter belongs to the port, not the page. */
   subscribe: (reload: () => void) => () => void;
 }
 
-/** The host calls an agent's memories make. The desktop sends them through preload. */
 export type AgentMemoriesApi = Pick<
   OpenBotDesktopApi["agent"],
   | "listMemories"
@@ -42,6 +38,9 @@ export type AgentMemoriesApi = Pick<
   | "updateMemory"
   | "deleteMemory"
   | "clearMemories"
+  | "listArchivedMemories"
+  | "archiveMemory"
+  | "restoreMemory"
   | "onEvent"
 >;
 
@@ -50,6 +49,7 @@ export function agentMemoriesPort(
   agentName: string,
   limit: number | null,
   api: AgentMemoriesApi = window.openbot.agent,
+  archiveSupported = false,
 ): MemoriesPort {
   return {
     ownerId: agentId,
@@ -61,6 +61,15 @@ export function agentMemoriesPort(
       read: () => api.getMemorySelection(agentId),
       set: (changes) => api.setMemoryInclusion({ agentId, changes }),
     },
+    ...(archiveSupported
+      ? {
+          archive: {
+            list: () => api.listArchivedMemories(agentId),
+            archive: (memoryId: string) => api.archiveMemory({ agentId, memoryId }),
+            restore: (memoryId: string) => api.restoreMemory({ agentId, memoryId }),
+          },
+        }
+      : {}),
     create: async (text) => {
       await api.createMemory({ agentId, text });
     },
@@ -76,7 +85,6 @@ export function agentMemoriesPort(
   };
 }
 
-/** The host calls a channel's memories make. The desktop sends them through preload. */
 export type ChannelMemoriesApi = Pick<
   OpenBotDesktopApi["agent"],
   | "listChannelMemories"

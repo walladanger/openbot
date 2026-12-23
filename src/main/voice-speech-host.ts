@@ -1,24 +1,20 @@
-// The process that reads replies aloud with Supertonic 3 through sherpa-onnx.
-//
-// It is separate from the main process because a synthesis cannot be interrupted, and separate from
-// the transcription host so that dictation does not wait behind speech. The main process ends this
-// process when it is idle, when a request times out, and at shutdown.
-//
-// Runtime imports are limited to node:* builtins. The addon is loaded with `process.dlopen` from
-// the path in the request, and the protocol is type-only, so this process cannot load Electron,
-// the application database, or any module of the main bundle.
-
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { VoiceSpeechFailure, VoiceSpeechRequest, VoiceSpeechResponse } from "./voice-speech-protocol";
 
-/**
- * More denoising steps sound cleaner and take longer; 8 still reads about five times real time.
- * The same value as `SUPERTONIC_DENOISING_STEPS` in `@openbot/contracts/speech-models`, which the
- * phone uses. This host imports only `node:*` at runtime, so the number is repeated here.
- */
 const DENOISING_STEPS = 8;
+const FAST_DENOISING_STEPS = 5;
+const VOICE_LEAD_SECONDS = 0.04;
+const SELECTION_LEAD_SECONDS = 0.08;
+const SELECTION_TAIL_SECONDS = 0.16;
+const VOICE_ONSET_PEAK = 0.005;
+const VIETNAMESE_MODEL_SPEED = 1.4;
+const MAXIMUM_THREADS = 64;
+const SESSION_CONFIG_PATTERN = /^(?:[a-z0-9-]+\.cfg)?$/u;
+const REPLY_GAIN_LIMIT = 10 ** (7 / 20);
+const REPLY_PEAK_LIMIT = 10 ** (-1 / 20);
+const NEAR_SILENT_PEAK = 0.01;
 
-/** The part of the sherpa-onnx offline TTS configuration that OpenBot sets. */
 interface TtsConfig {
   model: {
     supertonic: {
@@ -31,7 +27,7 @@ interface TtsConfig {
       voiceStyle: string;
     };
     numThreads: number;
-    provider: "cpu";
+    provider: string;
     debug: number;
   };
   maxNumSentences: number;
@@ -40,14 +36,9 @@ interface TtsConfig {
 interface GenerationRequest {
   text: string;
   generationConfig: { sid: number; speed: number; numSteps: number; extra: { lang: string } };
-  /**
-   * Electron's V8 memory cage rejects an external ArrayBuffer, so the addon must copy the samples
-   * into a buffer that V8 owns. With the default, every synthesis fails in Electron and works in Node.
-   */
   enableExternalBuffer: false;
 }
 
-/** The subset of the sherpa-onnx N-API addon that speech uses. */
 interface SherpaOnnxAddon {
   createOfflineTtsAsync(config: TtsConfig): Promise<unknown>;
   offlineTtsGenerateAsyncWithConfig(
@@ -72,7 +63,6 @@ class HostFailure extends Error {
 }
 
 let loading: { key: string; promise: Promise<LoadedTts> } | null = null;
-/** Requests run one at a time; the main process also never sends a second one before a reply. */
 let queue: Promise<void> = Promise.resolve();
 
 function isAddon(value: unknown): value is SherpaOnnxAddon {
@@ -97,8 +87,20 @@ function loadAddon(path: string): SherpaOnnxAddon {
   return module.exports;
 }
 
-function ttsConfig(modelDirectory: string): TtsConfig {
-  const file = (name: string) => join(modelDirectory, name);
+function providerFor(addonPath: string, sessionConfig: string): string {
+  if (sessionConfig === "") return "cpu";
+  const directory = dirname(addonPath);
+  if (!existsSync(join(directory, sessionConfig))) return "cpu";
+  try {
+    process.chdir(directory);
+  } catch {
+    return "cpu";
+  }
+  return `cpu:${sessionConfig}`;
+}
+
+function ttsConfig(request: VoiceSpeechRequest): TtsConfig {
+  const file = (name: string) => join(request.modelDirectory, name);
   return {
     model: {
       supertonic: {
@@ -110,8 +112,8 @@ function ttsConfig(modelDirectory: string): TtsConfig {
         unicodeIndexer: file("unicode_indexer.bin"),
         voiceStyle: file("voice.bin"),
       },
-      numThreads: 4,
-      provider: "cpu",
+      numThreads: request.numThreads,
+      provider: providerFor(request.addonPath, request.sessionConfig),
       debug: 0,
     },
     maxNumSentences: 1,
@@ -121,15 +123,14 @@ function ttsConfig(modelDirectory: string): TtsConfig {
 async function createTts(request: VoiceSpeechRequest, key: string): Promise<LoadedTts> {
   const addon = loadAddon(request.addonPath);
   try {
-    return { key, addon, tts: await addon.createOfflineTtsAsync(ttsConfig(request.modelDirectory)) };
+    return { key, addon, tts: await addon.createOfflineTtsAsync(ttsConfig(request)) };
   } catch {
     throw new HostFailure("model-load-failed");
   }
 }
 
-/** A failed load is not kept, so the next request tries again. */
 function ttsFor(request: VoiceSpeechRequest): Promise<LoadedTts> {
-  const key = `${request.addonPath}\n${request.modelDirectory}`;
+  const key = [request.addonPath, request.modelDirectory, request.numThreads, request.sessionConfig].join("\n");
   if (loading?.key === key) return loading.promise;
   const promise = createTts(request, key);
   loading = { key, promise };
@@ -139,30 +140,69 @@ function ttsFor(request: VoiceSpeechRequest): Promise<LoadedTts> {
   return promise;
 }
 
-function toPcm(samples: Float32Array): Uint8Array {
-  const pcm = new Int16Array(samples.length);
-  for (let index = 0; index < samples.length; index += 1) {
-    const sample = Math.max(-1, Math.min(1, samples[index] ?? 0));
+function replyGain(samples: Float32Array): number {
+  let peak = 0;
+  for (const sample of samples) {
+    if (!Number.isFinite(sample)) return 1;
+    peak = Math.max(peak, Math.abs(sample));
+  }
+  if (peak < NEAR_SILENT_PEAK) return 1;
+  return Math.max(1, Math.min(REPLY_GAIN_LIMIT, REPLY_PEAK_LIMIT / peak));
+}
+
+function voiceStart(samples: Float32Array, sampleRate: number, gain: number): number {
+  const onset = samples.subarray(0, sampleRate / 2).findIndex((sample) => Math.abs(sample * gain) >= VOICE_ONSET_PEAK);
+  return Math.max(0, onset - Math.round(sampleRate * VOICE_LEAD_SECONDS));
+}
+
+function trimSilence(samples: Float32Array, sampleRate: number, gain: number): Float32Array {
+  const audible = (sample: number) => Math.abs(sample * gain) >= VOICE_ONSET_PEAK;
+  const first = samples.subarray(0, sampleRate).findIndex(audible);
+  const tail = samples.subarray(-sampleRate);
+  const last = tail.findLastIndex(audible);
+  const start = first < 0 ? 0 : Math.max(0, first - Math.round(sampleRate * SELECTION_LEAD_SECONDS));
+  const end =
+    last < 0
+      ? samples.length
+      : samples.length - tail.length + last + 1 + Math.round(sampleRate * SELECTION_TAIL_SECONDS);
+  return samples.subarray(start, end);
+}
+
+function toPcm(samples: Float32Array, sampleRate: number, request: VoiceSpeechRequest): Uint8Array {
+  const gain = replyGain(samples);
+  const start = request.startOfVoiceReply ? voiceStart(samples, sampleRate, gain) : 0;
+  const audio = request.selectionSpeed === undefined ? samples.subarray(start) : trimSilence(samples, sampleRate, gain);
+  const pcm = new Int16Array(audio.length);
+  for (let index = 0; index < pcm.length; index += 1) {
+    const sample = Math.max(-1, Math.min(1, (audio[index] ?? 0) * gain));
     pcm[index] = Math.round(sample < 0 ? sample * 32_768 : sample * 32_767);
   }
   return new Uint8Array(pcm.buffer);
 }
 
+function modelSpeed(language: string) {
+  return language === "vi" ? VIETNAMESE_MODEL_SPEED : 1;
+}
+
 async function speak(request: VoiceSpeechRequest): Promise<{ pcm: Uint8Array; sampleRate: number }> {
   const { addon, tts } = await ttsFor(request);
   if (request.loadOnly) return { pcm: new Uint8Array(0), sampleRate: 0 };
+  const fast = request.startOfVoiceReply || request.selectionSpeed === 2;
   try {
     const audio = await addon.offlineTtsGenerateAsyncWithConfig(tts, {
       text: request.text,
       generationConfig: {
         sid: request.speakerId,
-        speed: 1,
-        numSteps: DENOISING_STEPS,
+        speed: modelSpeed(request.language),
+        numSteps: fast ? FAST_DENOISING_STEPS : DENOISING_STEPS,
         extra: { lang: request.language },
       },
       enableExternalBuffer: false,
     });
-    return { pcm: toPcm(audio.samples), sampleRate: audio.sampleRate };
+    return {
+      pcm: toPcm(audio.samples, audio.sampleRate, request),
+      sampleRate: audio.sampleRate,
+    };
   } catch {
     throw new HostFailure("inference-failed");
   }
@@ -185,7 +225,18 @@ function isRequest(value: unknown): value is VoiceSpeechRequest {
     "speakerId" in value &&
     typeof value.speakerId === "number" &&
     "loadOnly" in value &&
-    typeof value.loadOnly === "boolean"
+    typeof value.loadOnly === "boolean" &&
+    (!("startOfVoiceReply" in value) || typeof value.startOfVoiceReply === "boolean") &&
+    (!("selectionSpeed" in value) ||
+      (typeof value.selectionSpeed === "number" && Number.isFinite(value.selectionSpeed))) &&
+    "numThreads" in value &&
+    typeof value.numThreads === "number" &&
+    Number.isInteger(value.numThreads) &&
+    value.numThreads >= 1 &&
+    value.numThreads <= MAXIMUM_THREADS &&
+    "sessionConfig" in value &&
+    typeof value.sessionConfig === "string" &&
+    SESSION_CONFIG_PATTERN.test(value.sessionConfig)
   );
 }
 
@@ -200,10 +251,6 @@ function accept(value: unknown, respond: (response: VoiceSpeechResponse) => void
   });
 }
 
-/**
- * The part of Electron's `process.parentPort` this host uses. It is read through a guard rather than
- * Electron's own type, because this file must not import Electron.
- */
 interface ParentPort {
   on(event: "message", listener: (message: { data: unknown }) => void): void;
   postMessage(value: unknown): void;
@@ -220,8 +267,6 @@ if (parentPort) {
   parentPort.on("message", (message) => accept(message.data, (response) => parentPort.postMessage(response)));
   parentPort.start();
 } else if (process.send) {
-  // Started by `child_process.fork` with `serialization: "advanced"`: plain Node, outside Electron.
-  // This is how the host can be run against the real addon and model without the app.
   const send = process.send.bind(process);
   process.on("message", (message: unknown) => accept(message, (response) => send(response)));
   process.on("disconnect", () => process.exit(0));

@@ -18,7 +18,7 @@ An agent is four fields, in this order:
 
 The name is short. The instructions (`description`) carry all four. Do not pad with leftover tools, model essays, or "I can also help with...".
 
-`create_agent` takes `name`, `title`, `description` and `initialMessage`. The description is the whole persona, at most 16,000 characters. After create, call `read_agent` with the new agent's id and read the live profile back. Do not trust the tool result alone.
+`create_agent` takes `name`, `title`, `description` and `initialMessage`. The description is the whole persona, at most 2,000 characters. After create, call `read_agent` with the new agent's id and read the live profile back. Do not trust the tool result alone.
 
 There is no tool to delete an agent. Create one only when the job is real.
 

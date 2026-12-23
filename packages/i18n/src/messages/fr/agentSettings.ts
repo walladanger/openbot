@@ -12,6 +12,7 @@ export const messages = {
   "agentSettings.session.resetNamed": "Réinitialiser {name}",
   "agentSettings.label": "Réglages de l’agent",
   "agentSettings.title": "Réglages",
+  "agentSettings.loadFailed": "Impossible de charger les réglages",
   "agentSettings.backToDetails": "Retour aux détails",
   "agentSettings.closeDetails": "Fermer les détails",
   "agentSettings.backToSettings": "Retour aux réglages",
@@ -44,12 +45,14 @@ export const messages = {
   "agentSettings.folders.inFolder": "{folder} est dans {parent}, qui est déjà ajouté",
   "agentSettings.folders.protected":
     "Vous ne pouvez pas ajouter {folder}, car il contient des données OpenBot ou les fichiers d’autres agents",
+  "agentSettings.folders.wholeDrive": "{folder} est un disque entier. Ajoutez un dossier qu’il contient",
   "agentSettings.folders.missing": "{folder} n’est pas un dossier de cet ordinateur",
   "agentSettings.folders.limit": {
     one: "Vous pouvez ajouter {count} dossier au maximum",
     other: "Vous pouvez ajouter {count} dossiers au maximum",
   },
   "agentSettings.folders.browse.places": "Aller à",
+  "agentSettings.folders.browse.path": "Chemin du dossier",
   "agentSettings.folders.browse.home": "Dossier personnel",
   "agentSettings.folders.browse.parent": "Remonter à {folder}",
   "agentSettings.folders.browse.failed": "Impossible d’ouvrir ce dossier.",
@@ -84,10 +87,11 @@ export const messages = {
   "agentSettings.backupModels.intro":
     "Quand {model} atteint sa limite d’utilisation avant que {name} commence à écrire, {name} vous demande quel modèle utiliser.",
   "agentSettings.backupModels.introAutomatic":
-    "Quand {model} atteint sa limite d’utilisation ou échoue sur une erreur du fournisseur avant que {name} commence à écrire, {name} passe au premier modèle disponible dans l’ordre.",
+    "Quand {model} atteint sa limite d’utilisation ou de dépenses, {name} passe au premier modèle disponible dans l’ordre. {name} peut aussi changer de modèle quand {model} échoue sur une erreur du fournisseur.",
   "agentSettings.backupModels.ask": "Demander avant de changer",
   "agentSettings.backupModels.order": "Ordre",
   "agentSettings.backupModels.listLabel": "Modèles de secours, dans l’ordre",
+  "agentSettings.backupModels.position": "Modèle de secours {position}",
   "agentSettings.backupModels.empty": "Aucun ordre défini. {name} propose chaque modèle disponible.",
   "agentSettings.backupModels.add": "Ajouter un modèle de secours",
   "agentSettings.backupModels.moveUp": "Monter {model}",
@@ -95,14 +99,29 @@ export const messages = {
   "agentSettings.backupModels.remove": "Retirer {model}",
   "agentSettings.backupModels.limited": "Limite d’utilisation atteinte · ignoré",
   "agentSettings.backupModels.unavailable": "Indisponible pour le moment · ignoré",
+  "agentSettings.backupModels.workspaceOnly": "Incompatible avec Espace de travail seul · ignoré",
   "agentSettings.backupModels.withAccount": "{model} · {account}",
+  "agentSettings.backupModels.withProvider": "{model} · {provider}",
   "agentSettings.backupModels.note":
-    "{name} ne change jamais de modèle après avoir commencé à écrire. Il revient à {model} quand la limite prend fin, ou 10 minutes après une erreur du fournisseur.",
+    "Si une limite d’utilisation arrête {name} après le début du travail, {name} poursuit le même travail avec le premier modèle disponible dans l’ordre. Il revient à {model} quand la limite prend fin, ou 10 minutes après une erreur du fournisseur.",
   "agentSettings.groups.brain": "Cerveau",
   "agentSettings.groups.knows": "Connaissances",
   "agentSettings.groups.does": "Actions",
   "agentSettings.groups.rules": "Règles",
   "agentSettings.saveFailed": "Impossible d’enregistrer les réglages de l’agent.",
+  "agentSettings.voice.title": "Voix",
+  "agentSettings.voice.default": "Par défaut",
+  "agentSettings.voice.female": "Féminine",
+  "agentSettings.voice.male": "Masculine",
+  "agentSettings.voice.other": "Autres",
+  "agentSettings.voice.liveFor": "Conversation vocale de {name}",
+  "agentSettings.voice.spokenFor": "Réponses parlées de {name}",
+  "agentSettings.voice.liveNote": "Les modifications de Conversation vocale s’appliquent à la prochaine conversation.",
+  "agentSettings.voice.list.title": "Voix des agents",
+  "agentSettings.voice.list.search": "Rechercher des agents",
+  "agentSettings.voice.list.distinct": "Donner une voix différente à chaque agent",
+  "agentSettings.voice.list.noMatch": "Aucun agent ne correspond.",
+  "agentSettings.voice.list.saveFailed": "Impossible d’enregistrer les voix des agents. Réessayez.",
 
   "agentSettings.name": "Nom",
   "agentSettings.nameLabel": "Nom de l’agent",
@@ -130,6 +149,9 @@ export const messages = {
   "agentSettings.avatar.resetToId": "Réinitialiser selon l’ID",
   "agentSettings.avatar.shape": "Forme",
   "agentSettings.avatar.shuffle": "Visage au hasard",
+  "agentSettings.avatar.style": "Style d’avatar",
+  "agentSettings.avatar.stylePlush": "Peluche",
+  "agentSettings.avatar.styleFlat": "Plat",
   "agentSettings.avatar.shapes": "Formes de l’avatar",
   "agentSettings.avatar.shapeOption": "Forme {number}",
   "agentSettings.avatar.eyes": "Yeux",
@@ -145,17 +167,11 @@ export const messages = {
 
   "agentSettings.runtime.model": "Modèle de l’agent",
   "agentSettings.runtime.modelUnavailable": "Les modèles sont disponibles après la connexion d’une CLI d’agent.",
-  "agentSettings.runtime.reasoning": "Raisonnement",
-  "agentSettings.runtime.reasoningLabel": "Niveau de raisonnement de l’agent",
-  "agentSettings.runtime.selectReasoning": "Choisir le raisonnement",
-  "agentSettings.runtime.reasoningSetByProvider": "Selon {provider}",
   "agentSettings.runtime.access": "Accès",
   "agentSettings.runtime.accessLabel": "Accès de l’agent",
   "agentSettings.runtime.busyMessage": "Pendant le travail",
   "agentSettings.runtime.busyMessageLabel": "Messages pendant le travail de l’agent",
 
-  "agentSettings.runtime.taskLimit": "Fils en parallèle",
-  "agentSettings.runtime.taskLimitLabel": "Fils exécutés en même temps",
   "agentSettings.runtime.workingDirectory": "Répertoire de travail",
   "agentSettings.runtime.notAvailable": "Pas encore disponible",
   "agentSettings.runtime.fullAccessNote":
@@ -175,22 +191,35 @@ export const messages = {
   "agentSettings.busyMessage.steer": "Orienter",
   "agentSettings.busyMessage.steerUnsupported":
     "{provider} ne peut pas orienter un tour en cours. Les messages envoyés pendant son travail attendent dans la file.",
-  "agentSettings.taskLimit.default": "Par défaut ({count})",
-  "agentSettings.taskLimit.oneTurn":
-    "{provider} exécute un seul tour à la fois. Les fils de cet agent s’attendent les uns les autres.",
   "agentSettings.notificationLevel.title": "Me notifier",
   "agentSettings.notificationLevel.server": "Par défaut du serveur ({level})",
   "agentSettings.notificationLevel.note":
     "Ce choix ne concerne que vous, sur tous vos appareils. Si le serveur est en sourdine ou réglé sur « Rien », cet agent reste aussi silencieux.",
 
   "agentSettings.newChat.title": "Nouvelle discussion",
-  "agentSettings.newChat.description": "L’agent oublie cette discussion. Sa configuration reste.",
+  "agentSettings.newChat.description":
+    "L’agent repart de zéro dans le chat principal et peut encore consulter les anciens messages au besoin. Les fils secondaires et sa configuration restent.",
   "agentSettings.newChat.button": "Commencer",
   "agentSettings.newChat.confirmTitle": "Commencer une nouvelle discussion avec {name} ?",
   "agentSettings.newChat.confirmDescription":
-    "L’agent oublie cette discussion. Les messages restent visibles au-dessus d’un séparateur. Les instructions, le modèle, les outils, les souvenirs, l’espace de travail et le navigateur ne changent pas.",
+    "L’agent repart de zéro dans le chat principal et peut encore consulter les anciens messages au besoin. Les messages restent visibles au-dessus d’un séparateur. Les fils secondaires, les instructions, le modèle, les outils, les souvenirs, l’espace de travail et le navigateur ne changent pas.",
   "agentSettings.newChat.confirm": "Nouvelle discussion",
   "agentSettings.newChat.failed": "Impossible de commencer une nouvelle discussion.",
+  "agentSettings.newChat.busy":
+    "L’agent travaille. Pour commencer une nouvelle discussion, attendez qu’il termine ou arrêtez-le.",
+  "agentSettings.deleteHistory.title": "Supprimer l’historique",
+  "agentSettings.deleteHistory.description":
+    "Les messages de cette discussion sont supprimés et l’agent les oublie. Sa configuration reste.",
+  "agentSettings.deleteHistory.button": "Supprimer",
+  "agentSettings.deleteHistory.confirmTitle": "Supprimer l’historique de la discussion avec {name} ?",
+  "agentSettings.deleteHistory.confirmDescription":
+    "Tous les messages et fichiers de cette discussion sont supprimés d’OpenBot et l’agent les oublie. Cette action est irréversible. Les fils secondaires, les instructions, le modèle, les outils, les mémoires, l’espace de travail et le navigateur ne changent pas.",
+  "agentSettings.deleteHistory.confirm": "Supprimer l’historique",
+  "agentSettings.deleteHistory.failed": "Impossible de supprimer l’historique.",
+  "agentSettings.deleteAgent.title": "Supprimer l’agent",
+  "agentSettings.deleteAgent.description":
+    "L’agent, sa discussion, ses souvenirs, ses routines et son espace de travail sont retirés d’OpenBot.",
+  "agentSettings.deleteAgent.button": "Supprimer",
 
   "agentSettings.fullAccess.title": "Donner un accès complet à cet agent ?",
   "agentSettings.fullAccess.askTitle": "Laisser cet agent travailler hors de son espace de travail ?",
@@ -202,6 +231,8 @@ export const messages = {
   "agentSettings.fullAccess.askConfirm": "Demander d’abord",
 
   "agentSettings.links.usage": "Utilisation",
+  "agentSettings.links.apps": "Apps",
+  "agentSettings.links.appsScope": "Tous les agents",
   "agentSettings.links.memories": "Souvenirs",
   "agentSettings.links.memoriesCount": { one: "{count} enregistré", other: "{count} enregistrés" },
   "agentSettings.links.skills": "Compétences",
@@ -211,6 +242,9 @@ export const messages = {
   "agentSettings.links.files": "Fichiers",
   "agentSettings.links.routines": "Routines",
   "agentSettings.links.routinesCount": { one: "{count} configurée", other: "{count} configurées" },
+  "agentSettings.checkIn.label": "Fait le point seul",
+  "agentSettings.checkIn.routineName": "Point régulier",
+  "agentSettings.checkIn.failed": "Impossible de modifier le point régulier. Réessayez.",
   "agentSettings.runtime.workspaceNote":
     "« Espace de travail uniquement » limite les écritures à l’espace de travail de cet agent, au dossier partagé et aux dossiers temporaires. La lecture et le réseau restent disponibles.",
   "agentSettings.runtime.workspaceEnforcedCommand": "Une commande qui doit écrire à l’extérieur vous demande d’abord.",
@@ -225,10 +259,45 @@ export const messages = {
     "Autoriser les scripts de l’hôte à envoyer des messages, exécuter des routines, répondre aux questions et accepter ou refuser les approbations",
   "agentSettings.agentNewChat.title": "L’agent démarre de nouvelles discussions",
   "agentSettings.agentNewChat.description":
-    "L’agent peut démarrer une nouvelle discussion quand la sienne devient longue. Il enregistre d’abord des notes.",
+    "L’agent peut démarrer une nouvelle discussion quand la sienne devient longue. Il enregistre d’abord des notes. D’autres agents peuvent aussi en démarrer une pour lui.",
   "agentSettings.quickAcknowledgement.title": "Montrer le plan avant les longues tâches",
-  "agentSettings.quickAcknowledgement.description":
-    "Avant une longue tâche, l’agent montre son plan. Il commence après 10 s ou quand vous appuyez sur Démarrer.",
+  "agentSettings.quickAcknowledgement.description": "Avant une longue tâche, l’agent montre son plan.",
+  "agentSettings.emailSendWithoutAsking.title": "Envoyer des e-mails sans demander",
+  "agentSettings.emailSendWithoutAsking.description":
+    "L'agent envoie des e-mails depuis vos comptes sans carte de confirmation. Vous voyez chaque e-mail envoyé dans le chat.",
+  "agentSettings.emailSendWithoutAsking.failed": "Impossible de modifier le réglage des e-mails. Réessayez.",
+  "agentSettings.builtinMemory.title": "Mémoire OpenBot",
+  "agentSettings.builtinMemory.description":
+    "L’agent enregistre et lit ses propres souvenirs. Désactivez-la pour utiliser seulement une app de mémoire, comme Mem0. Les souvenirs enregistrés restent.",
+  "agentSettings.memorySource.title": "Mémoire",
+  "agentSettings.memorySource.openbot": "OpenBot",
+  "agentSettings.memorySource.off": "Désactivée",
+  "agentSettings.memorySource.account": "Compte {name}",
+  "agentSettings.memorySource.server": "Serveur {name}",
+  "agentSettings.memorySource.signedIn": "Connecté",
+  "agentSettings.memorySource.connected": "Connecté",
+  "agentSettings.memorySource.signIn": "Se connecter",
+  "agentSettings.memorySource.signingIn": "Connexion",
+  "agentSettings.memorySource.connect": "Connecter",
+  "agentSettings.memorySource.connecting": "Connexion",
+  "agentSettings.memorySource.cloud": "Cloud",
+  "agentSettings.memorySource.localServer": "Serveur local",
+  "agentSettings.memorySource.signInTitle": "Se connecter à {name} pour {agent}",
+  "agentSettings.memorySource.signInDescription":
+    "{agent} enregistre et retrouve ses souvenirs dans votre compte {name}. Chaque agent utilise sa propre connexion. Les souvenirs enregistrés par OpenBot restent.",
+  "agentSettings.memorySource.localTitle": "Connecter {name} pour {agent}",
+  "agentSettings.memorySource.localDescription":
+    "{agent} enregistre et retrouve ses souvenirs sur votre serveur {name}. Les souvenirs enregistrés par OpenBot restent.",
+  "agentSettings.memorySource.serverAddress": "Adresse du serveur",
+  "agentSettings.memorySource.apiKey": "Clé API (facultative)",
+  "agentSettings.memorySource.apiKeyPlaceholder": "Laisser vide si inutile",
+  "agentSettings.memorySource.apiKeySavedPlaceholder": "Enregistrée — laisser vide pour la garder",
+  "agentSettings.memorySource.removeApiKey": "Supprimer la clé API enregistrée",
+  "agentSettings.memorySource.bank": "Banque de mémoire (facultative)",
+  "agentSettings.memorySource.bankPlaceholder": "Par défaut pour cet agent",
+  "agentSettings.memorySource.urlInvalid": "Saisissez une adresse de serveur http:// ou https://.",
+  "agentSettings.memorySource.bankInvalid": "Saisissez un nom de banque de mémoire plus court.",
+  "agentSettings.memorySource.readFailed": "Impossible de lire le réglage de mémoire.",
   "agentSettings.browserProfile.label": "Profil de navigateur",
   "agentSettings.browserProfile.shared": "Partagé",
   "agentSettings.browserProfile.agent": "Cet agent uniquement",
@@ -238,6 +307,8 @@ export const messages = {
   "agentSettings.browserProfile.manageDescription":
     "Chaque profil garde ses propres connexions et cookies. Un changement ferme les onglets ouverts de l’agent.",
   "agentSettings.browserProfile.manage": "Gérer",
+  "agentSettings.browserProfile.movedNote":
+    "Les connexions aux sites restent dans l’ancien profil. L’agent doit se reconnecter à ces sites.",
   "agentSettings.runtime.workspaceEnforcedProcess":
     "Tout le processus {provider} s’exécute dans un bac à sable : une écriture à l’extérieur échoue donc. Disponible sur macOS uniquement.",
 } as const satisfies PartialTranslation<typeof source>;

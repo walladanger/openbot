@@ -1,12 +1,3 @@
-// Runs the real host key handover of the account server on a migrated SQLite database (#2745). A host
-// that both keys signed for moves to the new key. It keeps its machine token and its auth epoch, so
-// paired devices stay signed in, and its Mobile Connect links stop. The same request again changes
-// nothing. A step from a key that the host no longer has, an earlier step, a bad signature, a wrong
-// machine token and another account are refused. The host list and the invitation preview send the
-// latest 32 steps, the earliest first.
-//
-// Run: bun run test:host-key-handover
-// It writes .openbot-build/host-key-handover-e2e/report.json and exits non-zero on a failure.
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -31,6 +22,7 @@ const OWNER: AuthUser = {
   name: "Owner",
   avatarUrl: null,
   analyticsEnabled: null,
+  chatColor: null,
 };
 const OTHER: AuthUser = {
   id: "user-other",
@@ -38,6 +30,7 @@ const OTHER: AuthUser = {
   name: "Other",
   avatarUrl: null,
   analyticsEnabled: null,
+  chatColor: null,
 };
 
 const checks: { name: string; passed: boolean; detail?: unknown }[] = [];
@@ -61,7 +54,6 @@ interface HostKey {
   privateKey: CryptoKey;
 }
 
-/** An Ed25519 key in the PEM form that the host sends: 64 characters for each line. */
 async function hostKey(): Promise<HostKey> {
   const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
   const spki = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
@@ -77,7 +69,6 @@ async function sign(key: CryptoKey, message: Uint8Array<ArrayBuffer>) {
   return encodeBase64Url(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, message)));
 }
 
-/** A step that `previousSigner` and `nextSigner` sign. By default they are the two keys of the step. */
 async function handover(
   previous: HostKey,
   next: HostKey,
@@ -93,7 +84,6 @@ async function handover(
   };
 }
 
-/** A migrated database with a registered host, an open Mobile Connect link, and the real control plane. */
 async function setup() {
   const database = await migratedDatabase();
   const now = Date.now();
@@ -141,7 +131,6 @@ async function setup() {
   return { plane, first, now, host, storedSteps, openLinks, events, hand, machineToken: registered.machineToken };
 }
 
-/** The error code of an operation, or null when it succeeds. */
 async function result<A, E extends object>(operation: Effect.Effect<A, E>) {
   const outcome = await Effect.runPromise(Effect.result(operation));
   if (outcome._tag === "Success") return { code: null, status: 200, value: outcome.success };
@@ -187,7 +176,6 @@ async function theHostMovesToTheNewKey() {
   check("the invitation preview sends the step", JSON.stringify(preview.keyHandovers) === JSON.stringify([step]));
   check("the invitation preview has the new key", preview.devicePublicKey === next.pem);
 
-  // The host publishes itself again on its next start, now with the new key.
   const published = await result(
     plane.registerHost(OWNER, {
       hostId: HOST_ID,
@@ -281,7 +269,6 @@ async function onlyTheLatestStepsStay() {
 async function aRegistrationWithAnotherKeyDropsTheSteps() {
   const { plane, first, now, host, storedSteps, hand } = await setup();
   await hand(await handover(first, await hostKey(), now));
-  // The host lost its machine token, so it dropped its pending handover and registers its old key.
   const registered = await result(
     plane.registerHost(OWNER, {
       hostId: HOST_ID,
@@ -315,6 +302,23 @@ async function aRegistrationWithAnotherKeyDropsTheSteps() {
     code: again.code,
     stored: storedSteps(),
   });
+
+  const renamed = await result(
+    plane.registerHost(OWNER, {
+      hostId: HOST_ID,
+      name: "Studio 2",
+      ownerMembershipId: "membership-owner",
+      devicePublicKey: third.pem,
+      rotateCredential: false,
+      machineToken: again.value?.machineToken ?? "",
+    }),
+  );
+  const hostName = (await Effect.runPromise(plane.listHosts(OWNER.id))).find((entry) => entry.hostId === HOST_ID)?.name;
+  check(
+    "a registration that keeps its machine token renames the host and gets no new token",
+    renamed.code === null && renamed.value?.machineToken === null && hostName === "Studio 2",
+    { code: renamed.code, hostName },
+  );
 }
 
 async function aHostThatLeavesDropsItsSteps() {
@@ -326,13 +330,47 @@ async function aHostThatLeavesDropsItsSteps() {
   });
 }
 
+async function aUsedOwnerMembershipIdConflicts() {
+  const { plane } = await setup();
+  const register = (user: AuthUser, hostId: string, ownerMembershipId: string) =>
+    result(plane.registerHost(user, { hostId, name: "Copy", ownerMembershipId }));
+  const sameUser = await register(OWNER, "host-2", "membership-owner");
+  check(
+    "a second host of the same account with a used owner membership ID gets 409",
+    sameUser.status === 409 && sameUser.code === "owner_membership_conflict",
+    sameUser,
+  );
+  const otherUser = await register(OTHER, "host-3", "membership-owner");
+  check(
+    "a host of another account with a used owner membership ID gets 409",
+    otherUser.status === 409 && otherUser.code === "owner_membership_conflict",
+    otherUser,
+  );
+  const fresh = await register(OWNER, "host-2", "membership-host-2");
+  check("the same host registers with a new owner membership ID", fresh.status === 200, fresh);
+}
+
+async function anAcceptedOwnerTransferGivesTheHostAnOwnerSession() {
+  const { plane, machineToken } = await setup();
+  const offered = await Effect.runPromise(plane.createOwnerTransfer(OWNER, { hostId: HOST_ID, email: OTHER.email }));
+  await Effect.runPromise(plane.acceptOwnerTransfer(OTHER, offered.transferId));
+  const issued = await result(plane.issueTransferredOwnerSession(HOST_ID, machineToken ?? "", null));
+  check(
+    "after an accepted owner transfer the host gets a session of the new owner",
+    issued.code === null && typeof issued.value?.sessionToken === "string",
+    { code: issued.code },
+  );
+}
+
 const scenarios = [
+  aUsedOwnerMembershipIdConflicts,
   theHostMovesToTheNewKey,
   refusedHandoversChangeNothing,
   aStaleHandoverConflicts,
   onlyTheLatestStepsStay,
   aRegistrationWithAnotherKeyDropsTheSteps,
   aHostThatLeavesDropsItsSteps,
+  anAcceptedOwnerTransferGivesTheHostAnOwnerSession,
 ];
 for (const scenario of scenarios) {
   try {

@@ -2,7 +2,6 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/marketplace";
 
 export const messages = {
-  // Agent marketplace and agent link errors.
   "error.marketplace.timezoneInvalid": "Le fuseau horaire local n’est pas valide.",
   "error.marketplace.installedAgentMissing": "L’agent installé n’existe plus.",
   "error.marketplace.differentListing": "Cet agent local a été installé à partir d’un autre agent de la marketplace.",
@@ -48,8 +47,6 @@ export const messages = {
   "error.marketplace.linkInvalid": "Le lien de l’agent n’est pas valide.",
   "error.marketplace.changedSinceOpened":
     "Cet agent a changé depuis que vous l’avez ouvert. Ouvrez de nouveau le lien pour voir la nouvelle version.",
-  "error.marketplace.skillNameConflict":
-    "Vous avez déjà une autre compétence locale nommée « {name} ». Renommez-la ou supprimez-la, puis ajoutez de nouveau cet agent.",
   "error.marketplace.avatarInvalid": "L’avatar de l’agent n’est pas valide.",
   "error.marketplace.secretInName": "Retirez le secret ou l’adresse e-mail du nom avant la publication.",
   "error.marketplace.secretInTitle": "Retirez le secret ou l’adresse e-mail du titre avant la publication.",
@@ -59,6 +56,16 @@ export const messages = {
     "Retirez le secret ou l’adresse e-mail de la routine « {name} » avant la publication.",
   "error.marketplace.secretInSkill":
     "Retirez le secret ou l’adresse e-mail de la compétence « {name} » avant la publication.",
+  "error.marketplace.savedSecretInName":
+    "Un mot du nom est un mot de passe ou un autre secret qu’OpenBot conserve, ou en contient un. Modifiez ce mot ou ce secret, puis publiez à nouveau.",
+  "error.marketplace.savedSecretInTitle":
+    "Un mot du titre est un mot de passe ou un autre secret qu’OpenBot conserve, ou en contient un. Modifiez ce mot ou ce secret, puis publiez à nouveau.",
+  "error.marketplace.savedSecretInInstructions":
+    "Un mot des instructions est un mot de passe ou un autre secret qu’OpenBot conserve, ou en contient un. Modifiez ce mot ou ce secret, puis publiez à nouveau.",
+  "error.marketplace.savedSecretInRoutine":
+    "Un mot de la routine « {name} » est un mot de passe ou un autre secret qu’OpenBot conserve, ou en contient un. Modifiez ce mot ou ce secret, puis publiez à nouveau.",
+  "error.marketplace.savedSecretInSkill":
+    "Un mot de la compétence « {name} » est un mot de passe ou un autre secret qu’OpenBot conserve, ou en contient un. Modifiez ce mot ou ce secret, puis publiez à nouveau.",
   "error.marketplace.catalogLoadFailed": "Impossible de charger la marketplace. Réessayez.",
   "error.marketplace.templateUnreadable":
     "Impossible de lire cet agent partagé. Son propriétaire l’a peut-être supprimé.",

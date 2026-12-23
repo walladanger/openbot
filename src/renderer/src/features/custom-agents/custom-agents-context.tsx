@@ -1,19 +1,17 @@
-import { onSettled } from "solid-js";
+import { createEffect, createMemo } from "solid-js";
 import { createSimpleContext } from "../../simple-context";
-import { customAgentsPort } from "./custom-agents-port";
+import { useServers } from "../servers/servers-context";
+import { localCustomAgentsApi } from "./custom-agents-port";
 import { createCustomAgentsStore } from "./stores/custom-agents-store";
 
-/**
- * The user's own ACP agents. Mounted beside `CustomProvidersProvider`, for the same reason: an agent
- * is a command on *this* computer, so a server switch must not discard and reload the list.
- */
 const CustomAgents = createSimpleContext({
   name: "Custom agents",
   init: () => {
-    const store = createCustomAgentsStore(() => customAgentsPort().customAgents);
-    onSettled(() => {
-      // As for the endpoints: a failure leaves the list empty, and Settings lists again on open.
-      void store.refreshCustomAgents().catch(() => undefined);
+    const store = createCustomAgentsStore(localCustomAgentsApi);
+    const { servers } = useServers();
+    const hasLocalServer = createMemo(() => servers().some((server) => server.kind === "local"));
+    createEffect(hasLocalServer, (available) => {
+      if (available) void store.refreshCustomAgents().catch(() => undefined);
     });
     return store;
   },

@@ -1,21 +1,13 @@
-// Checks what OpenBot sends to the provider at each turn start, so that turns repeat less context.
-// Runs the real agent service on a temporary profile with a fake Codex app-server that logs each
-// `turn/start` input:
-// (a) messages that the person sends while a turn runs start one next turn together, in their order;
-// (b) a Discord conversation gets the messaging guidance and the saved facts of its server in its
-//     first turn only. The next turn on the same provider session names them, and a changed fact
-//     sends them again. Every turn keeps the framing of external input.
-// No provider, account or network is used. `bun run test:turn-input`.
-// Writes .openbot-build/turn-input-e2e/report.json with the characters of each turn input.
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { AGENT_PROVIDERS } from "@openbot/contracts/ipc";
+import { AGENT_PROVIDERS, CONVERSATION_SNAPSHOT_MESSAGE_LIMIT } from "@openbot/contracts/ipc";
 import { Effect } from "effect";
 import type { AgentBrowserHost } from "../src/backend/agent/turn-lifecycle";
 import { getString, isRecord } from "../src/backend/protocol";
+import { completeLines } from "./complete-lines";
 
 const OUT = resolve(import.meta.dirname, "../.openbot-build/turn-input-e2e");
 const root = await mkdtemp(join(tmpdir(), "openbot-turn-input-"));
@@ -25,7 +17,6 @@ const logPath = join(root, "protocol.jsonl");
 const controlPath = join(root, "control.json");
 const fakeCodex = join(root, "codex");
 
-// Before the service modules load: the Codex process and the stores read the home folder.
 process.env.HOME = home;
 process.env.CODEX_HOME = join(home, ".codex");
 process.env.OPENBOT_CODEX_PATH = fakeCodex;
@@ -39,10 +30,6 @@ const { runCauseEffect } = await import("../src/backend/effect-boundary");
 const { MailboxStore } = await import("../src/backend/mailbox-store");
 const { OpenBotDatabase } = await import("../src/backend/openbot-database");
 
-/**
- * A Codex app-server with the methods that the service calls. A turn runs for `turnMs` of
- * `control.json`, and reports a small part of the context window, so no compaction starts.
- */
 const FAKE_CODEX = `#!/usr/bin/env node
 const fs = require("node:fs");
 if (process.argv.includes("--version")) {
@@ -88,6 +75,7 @@ const answer = (message) => {
       }, control().turnMs);
       return;
     }
+    case "turn/steer": return write({ id: message.id, result: { turnId: params.expectedTurnId } });
     case "turn/interrupt": {
       write({ id: message.id, result: {} });
       return write({ method: "turn/completed", params: { threadId: params.threadId, turn: { id: params.turnId, status: "interrupted" } } });
@@ -113,7 +101,6 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
-/** One `turn/start` that OpenBot sent: its provider thread and the text of its input. */
 interface TurnStart {
   threadId: string;
   text: string;
@@ -129,6 +116,7 @@ interface TurnReport {
 const report: {
   queuedMessages?: { turnStarts: number; mergedTurnCharacters: number; sharedTurnId: boolean; passed: boolean };
   messaging?: { turns: TurnReport[]; passed: boolean };
+  oldReply?: { savedMessages: number; quotes: Record<string, string>; passed: boolean };
   passed: boolean;
   error?: string;
 } = { passed: false };
@@ -136,6 +124,7 @@ const report: {
 const unused = () => Effect.die(new Error("Not used by this check."));
 const browser: AgentBrowserHost = {
   listTabs: () => [],
+  toolCanUseTab: () => false,
   beginTakeover: unused,
   endTakeover: () => {},
   resolveUploadTarget: unused,
@@ -149,18 +138,21 @@ const browser: AgentBrowserHost = {
   endControl: () => {},
   close: () => Effect.void,
   clearAgentSession: () => Effect.void,
+  shareTab: () => undefined,
+  unshareThread: () => undefined,
+  agentTab: () => null,
 };
 
-function turnStarts(): TurnStart[] {
+function turnInputs(method: "turn/start" | "turn/steer"): TurnStart[] {
   let lines: string[];
   try {
-    lines = readFileSync(logPath, "utf8").split("\n").filter(Boolean);
+    lines = completeLines(readFileSync(logPath, "utf8")).filter(Boolean);
   } catch {
     return [];
   }
   return lines.flatMap((line) => {
     const entry = JSON.parse(line);
-    if (!isRecord(entry) || getString(entry, "method") !== "turn/start" || !isRecord(entry.params)) return [];
+    if (!isRecord(entry) || getString(entry, "method") !== method || !isRecord(entry.params)) return [];
     const threadId = getString(entry.params, "threadId");
     const input = Array.isArray(entry.params.input) ? entry.params.input : [];
     const text = input.flatMap((item) => (isRecord(item) && getString(item, "text")) || []).join("\n");
@@ -168,7 +160,13 @@ function turnStarts(): TurnStart[] {
   });
 }
 
-/** Waits for a state of the service or of the fake Codex. */
+const turnStarts = () => turnInputs("turn/start");
+
+function quoteBefore(reply: string, method: "turn/start" | "turn/steer"): string | null {
+  const text = turnInputs(method).find((input) => input.text.includes(reply))?.text;
+  return text?.split("--- referenced message ---\n")[1]?.split("\n--- user reply ---")[0] ?? null;
+}
+
 async function waitFor<T>(label: string, read: () => T | null | undefined | false, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -199,7 +197,6 @@ const settled = (deliveryId: string) => {
 try {
   await runCauseEffect(agents.initialize());
 
-  // (a) The first turn runs long enough for three more messages to wait behind it.
   await writeFile(controlPath, JSON.stringify({ turnMs: 1_500 }));
   const agent = await runCauseEffect(
     agents.createAgent({
@@ -242,7 +239,6 @@ try {
   assert.ok(report.queuedMessages.sharedTurnId, "the queued messages ran in different turns");
   report.queuedMessages.passed = true;
 
-  // (b) Three Discord messages in one conversation, with a new saved fact before the third.
   const threads = agents.messaging;
   const connection = threads.store.ensureConnection("discord", "guild-1", "Test server");
   threads.store.updateConnection(connection.connectionId, { enabled: true });
@@ -305,6 +301,58 @@ try {
   );
   assert.ok(messagingStarts[2]?.text.includes("Hotfixes ship on any day."), "the new saved fact is missing");
   report.messaging.passed = true;
+
+  await writeFile(controlPath, JSON.stringify({ turnMs: 5 }));
+  const sendAndFinish = async (text: string, extra: { attachmentDraftIds?: string[]; replyToMessageId?: string }) => {
+    const receipt = await runCauseEffect(agents.sendMessage({ agentId: agent.id, text, ...extra }));
+    const deliveryId = receipt.deliveries[0]?.id;
+    assert.ok(deliveryId, `no delivery for ${text}`);
+    const status = await waitFor("a chat message to end", () => settled(deliveryId));
+    assert.equal(status, "completed", mailbox.getDelivery(deliveryId)?.delivery.error ?? status);
+    return deliveryId;
+  };
+  const chatThreadId = store.get(agent.id)?.threadId ?? null;
+  const savedMessages = () => database.readConversation(agent.id, chatThreadId).messages;
+  const planPath = join(root, "plan.md");
+  await writeFile(planPath, "# Plan\n");
+  const drafts = await runCauseEffect(agents.prepareAttachments([planPath]));
+  const oldMessageId = await sendAndFinish("Read this plan.", { attachmentDraftIds: drafts.map((draft) => draft.id) });
+  await sendAndFinish("Reply to a recent message.", { replyToMessageId: oldMessageId });
+  while (savedMessages().length <= CONVERSATION_SNAPSHOT_MESSAGE_LIMIT + 10) await sendAndFinish("Go on.", {});
+  await sendAndFinish("Reply to an old message.", { replyToMessageId: oldMessageId });
+  await sendAndFinish("Reply to a missing message.", { replyToMessageId: "missing-message" });
+  const otherChatMessageId = database.readConversation(agent.id, link.threadId).messages[0]?.id;
+  assert.ok(otherChatMessageId, "the Discord conversation has no messages");
+  await sendAndFinish("Reply to a message of another chat.", { replyToMessageId: otherChatMessageId });
+
+  await writeFile(controlPath, JSON.stringify({ turnMs: 1_500 }));
+  await runCauseEffect(agents.sendMessage({ agentId: agent.id, text: "Work for a while." }));
+  const expectedTurnId = await waitFor("the long turn to run", () => {
+    const running = agents.listQueue(agent.id).deliveries.find((delivery) => delivery.status === "running");
+    return running?.turnId;
+  });
+  const steered = await runCauseEffect(
+    agents.sendMessage({ agentId: agent.id, text: "Steer with an old message.", replyToMessageId: oldMessageId }),
+  );
+  const steeredId = steered.deliveries[0]?.id;
+  assert.ok(steeredId, "no delivery for the steered message");
+  await runCauseEffect(agents.steerQueuedMessage({ agentId: agent.id, deliveryId: steeredId, expectedTurnId }));
+  await waitFor("the steered message to end", () => settled(steeredId));
+
+  const quotes = {
+    recent: quoteBefore("Reply to a recent message.", "turn/start") ?? "",
+    old: quoteBefore("Reply to an old message.", "turn/start") ?? "",
+    steered: quoteBefore("Steer with an old message.", "turn/steer") ?? "",
+    missing: quoteBefore("Reply to a missing message.", "turn/start") ?? "",
+    otherChat: quoteBefore("Reply to a message of another chat.", "turn/start") ?? "",
+  };
+  report.oldReply = { savedMessages: savedMessages().length, quotes, passed: false };
+  assert.equal(quotes.recent, "Read this plan.\n[attachment: plan.md; text/markdown; 7 bytes]");
+  assert.equal(quotes.old, quotes.recent, "the agent did not get the old message");
+  assert.equal(quotes.steered, quotes.recent, "the agent did not get the old message during a turn");
+  assert.equal(quotes.missing, "(The referenced message is unavailable.)");
+  assert.equal(quotes.otherChat, "(The referenced message is unavailable.)");
+  report.oldReply.passed = true;
   report.passed = true;
 } catch (error) {
   report.error = error instanceof Error ? (error.stack ?? error.message) : String(error);

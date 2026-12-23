@@ -1,9 +1,9 @@
 import type { BrowserViewCursor, BrowserViewInput } from "@openbot/contracts/team-protocol/browser-view-v1";
 import { Canvas, FilterMode, Group, Image, MipmapMode, type SkImage } from "@shopify/react-native-skia";
-import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { type Ref, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type LayoutChangeEvent, StyleSheet, View } from "react-native";
 import { Gesture, GestureDetector, type TouchData } from "react-native-gesture-handler";
-import { type SharedValue, useDerivedValue, useSharedValue } from "react-native-reanimated";
+import Animated, { type SharedValue, useAnimatedStyle, useDerivedValue, useSharedValue } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 import { haptics } from "@/shared/lib/haptics";
 import {
@@ -18,26 +18,25 @@ import {
   shownRect,
   visibleCenter,
   type Zoom,
+  zoomAt,
 } from "../model/live-view-geometry";
 import {
   createLiveViewGestures,
   type LiveViewButton,
   type LiveViewGestureHost,
   type LiveViewMode,
+  type LiveViewPinch,
+  pinchedZoom,
 } from "../model/live-view-gestures";
 import { BrowserCursor } from "./browser-cursor";
 
-/** How close to the stage edge, in points, the trackpad pointer may come before the zoomed page follows it. */
 const POINTER_MARGIN = 32;
 const CENTER: Point = { x: 0.5, y: 0.5 };
 const EMPTY_RECT: Rect = { x: 0, y: 0, width: 0, height: 0 };
-// The frame is drawn smooth when it is scaled, as a photo is.
 const SAMPLING = { filter: FilterMode.Linear, mipmap: MipmapMode.None };
 
 export interface BrowserLiveStageHandle {
-  /** Puts the pointer in the middle of the part of the page that shows. */
   recenterPointer(): void;
-  /** Where the pointer is on the stage, in points. Null before a frame shows. */
   pointerPosition(): Point | null;
 }
 
@@ -46,11 +45,6 @@ function touch(data: TouchData) {
   return { id: data.id, x: data.x, y: data.y };
 }
 
-/**
- * The host's page on the phone: the newest frame, the page's cursor at the pointer, and the
- * touches that become the page's mouse. The whole stage takes touches, the bars around the page
- * too, so a finger can move the trackpad pointer from anywhere.
- */
 export function BrowserLiveStage({
   ref,
   image,
@@ -60,24 +54,45 @@ export function BrowserLiveStage({
   drawnSequence,
   send,
   accessibilityLabel,
+  typingInsets,
 }: {
   ref?: Ref<BrowserLiveStageHandle>;
   image: SharedValue<SkImage | null>;
-  /** The size of the page in the newest frame. Null until a frame shows. */
   frame: Size | null;
   cursor: BrowserViewCursor;
   mode: LiveViewMode;
-  /** The frame on screen, which a point on the page belongs to. */
   drawnSequence: () => number | null;
   send: (input: BrowserViewInput) => void;
   accessibilityLabel: string;
+  typingInsets: { left: number; right: number } | null;
 }) {
-  const [stage, setStage] = useState<Size>({ width: 0, height: 0 });
+  const [bounds, setBounds] = useState<Size>({ width: 0, height: 0 });
+  const overviewWidth = typingInsets
+    ? Math.max(0, Math.min(168, (bounds.width - typingInsets.left - typingInsets.right) * 0.28))
+    : 0;
+  const left = typingInsets ? typingInsets.left + overviewWidth + 12 : 0;
+  const right = typingInsets?.right ?? 0;
+  const stage = useMemo(
+    () => ({ width: Math.max(0, bounds.width - left - right), height: bounds.height }),
+    [bounds, left, right],
+  );
+  const typing = typingInsets !== null;
+  const browsing = useRef<{ center: Point; scale: number } | null>(null);
+  const previous = useRef<{ stage: Size; frame: Size } | null>(null);
   const fitted = useSharedValue<Rect>(EMPTY_RECT);
   const zoom = useSharedValue<Zoom>(NO_ZOOM);
   const pointer = useSharedValue<Point>(CENTER);
-  // The gestures run on the JS thread and read these; the shared values are what the UI thread draws.
-  const current = useRef({ stage, frame, mode, zoom: NO_ZOOM, pointer: CENTER, drawnSequence, send });
+  const pinch = useSharedValue<LiveViewPinch | null>(null);
+  const current = useRef({
+    stage,
+    frame,
+    mode,
+    zoom: NO_ZOOM,
+    pinching: false,
+    pointer: CENTER,
+    drawnSequence,
+    send,
+  });
   current.current.stage = stage;
   current.current.frame = frame;
   current.current.mode = mode;
@@ -87,9 +102,17 @@ export function BrowserLiveStage({
   const setZoom = useCallback(
     (next: Zoom) => {
       current.current.zoom = next;
-      zoom.value = next;
+      if (!current.current.pinching) zoom.value = next;
     },
     [zoom],
+  );
+  const setPinch = useCallback(
+    (start: LiveViewPinch | null) => {
+      current.current.pinching = start !== null;
+      pinch.value = start;
+      if (!start) zoom.value = current.current.zoom;
+    },
+    [pinch, zoom],
   );
   const setPointer = useCallback(
     (next: Point) => {
@@ -103,12 +126,6 @@ export function BrowserLiveStage({
   );
 
   const rect = useMemo(() => fittedRect(stage, frame ?? { width: 0, height: 0 }), [stage, frame]);
-  useEffect(() => {
-    fitted.value = rect;
-    // A new page size or a new stage, such as with the keyboard open, keeps the zoom inside the page.
-    if (frame) setZoom(clampZoom(stage, frame, current.current.zoom));
-  }, [fitted, rect, frame, stage, setZoom]);
-
   const gestures = useMemo(() => {
     const pointerInput = (
       action: "move" | "down" | "up" | "wheel",
@@ -135,7 +152,7 @@ export function BrowserLiveStage({
     const host: LiveViewGestureHost = {
       layout: () => {
         const { stage: size, frame: page, zoom: shown } = current.current;
-        return page && size.width > 0 ? { stage: size, frame: page, zoom: shown } : null;
+        return page && size.width > 0 && size.height > 0 ? { stage: size, frame: page, zoom: shown } : null;
       },
       mode: () => current.current.mode,
       pointer: () => current.current.pointer,
@@ -143,6 +160,7 @@ export function BrowserLiveStage({
       press: (action, at, button, clickCount) => current.current.send(pointerInput(action, at, button, clickCount)),
       wheel: (at, deltaX, deltaY) => current.current.send(pointerInput("wheel", at, "left", 1, deltaX, deltaY)),
       setZoom,
+      pinch: setPinch,
       feedback: (kind) => {
         void (kind === "secondary-click" ? haptics.impact("medium") : haptics.selection());
       },
@@ -157,8 +175,40 @@ export function BrowserLiveStage({
         return () => cancelAnimationFrame(id);
       },
     });
-  }, [setPointer, setZoom]);
-  useEffect(() => () => gestures.cancel(), [gestures]);
+  }, [setPinch, setPointer, setZoom]);
+
+  useLayoutEffect(() => {
+    fitted.value = rect;
+    if (!frame) {
+      browsing.current = null;
+      previous.current = null;
+      setZoom(NO_ZOOM);
+      return;
+    }
+    if (!rect.width || !rect.height) return;
+    const before = previous.current;
+    previous.current = { stage, frame };
+    const view = current.current;
+    if (typing) {
+      if (!browsing.current) {
+        browsing.current = {
+          center: before ? visibleCenter(before.stage, before.frame, view.zoom) : view.pointer,
+          scale: view.zoom.scale,
+        };
+      }
+      const scale = Math.max(browsing.current.scale, frame.width / rect.width);
+      setZoom(zoomAt(stage, frame, view.pointer, scale));
+    } else if (browsing.current) {
+      const { center, scale } = browsing.current;
+      browsing.current = null;
+      setZoom(zoomAt(stage, frame, center, scale));
+    } else if (before && view.zoom.scale > 1) {
+      setZoom(zoomAt(stage, frame, visibleCenter(before.stage, before.frame, view.zoom), view.zoom.scale));
+    } else {
+      setZoom(clampZoom(stage, frame, view.zoom));
+    }
+    return gestures.cancel;
+  }, [fitted, rect, frame, gestures, stage, setZoom, typing]);
 
   useImperativeHandle(
     ref,
@@ -172,15 +222,15 @@ export function BrowserLiveStage({
       },
       pointerPosition: () => {
         const { stage: size, frame: page, zoom: shown, pointer: at } = current.current;
-        return page ? fromFraction(at, shownRect(size, page, shown)) : null;
+        if (!page) return null;
+        const point = fromFraction(at, shownRect(size, page, shown));
+        return { x: point.x + left, y: point.y };
       },
     }),
-    [setPointer],
+    [setPointer, left],
   );
 
   const touches = useMemo(() => {
-    // The callbacks run on the UI thread, where the gesture's state can change: a call to the state
-    // manager from the JS thread only logs a warning. The touches go to the gestures on the JS thread.
     const { down, move, up, cancel } = gestures;
     return Gesture.Manual()
       .onTouchesDown((event, manager) => {
@@ -190,12 +240,17 @@ export function BrowserLiveStage({
       })
       .onTouchesMove((event) => {
         "worklet";
+        const started = pinch.value;
+        if (started) {
+          const first = event.allTouches.find((held) => held.id === started.ids[0]);
+          const second = event.allTouches.find((held) => held.id === started.ids[1]);
+          if (first && second) zoom.value = pinchedZoom(started, first, second);
+        }
         scheduleOnRN(move, event.allTouches.map(touch), Date.now());
       })
       .onTouchesUp((event, manager) => {
         "worklet";
         const lifted = event.changedTouches.map(touch);
-        // The gesture ends with the last finger, which the UI thread knows without the JS thread.
         const remaining = event.allTouches.filter((held) => !lifted.some((finger) => finger.id === held.id));
         if (remaining.length === 0) manager.end();
         scheduleOnRN(up, lifted, Date.now());
@@ -205,7 +260,7 @@ export function BrowserLiveStage({
         manager.end();
         scheduleOnRN(cancel);
       });
-  }, [gestures]);
+  }, [gestures, pinch, zoom]);
 
   const transform = useDerivedValue(() => [
     { translateX: zoom.value.x },
@@ -213,37 +268,84 @@ export function BrowserLiveStage({
     { scale: zoom.value.scale },
   ]);
 
+  const overview = fittedRect({ width: overviewWidth, height: Math.max(0, bounds.height - 16) }, frame ?? EMPTY_RECT);
+  const viewportStyle = useAnimatedStyle(() => {
+    const fit = fitted.value;
+    const { x, y, scale } = zoom.value;
+    const width = fit.width * scale;
+    const height = fit.height * scale;
+    if (!width || !height) return { opacity: 0 };
+    return {
+      opacity: 1,
+      left: Math.max(0, -(fit.x * scale + x) / width) * overview.width,
+      top: Math.max(0, -(fit.y * scale + y) / height) * overview.height,
+      width: Math.min(1, stage.width / width) * overview.width,
+      height: Math.min(1, stage.height / height) * overview.height,
+    };
+  });
+
   return (
-    <GestureDetector gesture={touches}>
-      <View
-        collapsable={false}
-        style={StyleSheet.absoluteFill}
-        accessible
-        accessibilityRole="image"
-        accessibilityLabel={accessibilityLabel}
-        onLayout={(event: LayoutChangeEvent) => {
-          const { width, height } = event.nativeEvent.layout;
-          setStage((previous) =>
-            previous.width === width && previous.height === height ? previous : { width, height },
-          );
-        }}
-      >
-        <Canvas style={StyleSheet.absoluteFill}>
-          <Group transform={transform}>
+    <View
+      style={StyleSheet.absoluteFill}
+      pointerEvents="box-none"
+      onLayout={(event: LayoutChangeEvent) => {
+        const { width, height } = event.nativeEvent.layout;
+        setBounds((previous) =>
+          previous.width === width && previous.height === height ? previous : { width, height },
+        );
+      }}
+    >
+      {typingInsets && overview.width > 0 ? (
+        <View
+          pointerEvents="none"
+          className="absolute overflow-hidden rounded-xl"
+          style={{
+            direction: "ltr",
+            width: overview.width,
+            height: overview.height,
+            left: typingInsets.left + overview.x,
+            top: 8 + overview.y,
+          }}
+        >
+          <Canvas style={StyleSheet.absoluteFill}>
             <Image
               image={image}
-              x={rect.x}
-              y={rect.y}
-              width={rect.width}
-              height={rect.height}
+              x={0}
+              y={0}
+              width={overview.width}
+              height={overview.height}
               fit="fill"
               sampling={SAMPLING}
             />
-          </Group>
-        </Canvas>
-        {frame ? <BrowserCursor cursor={cursor} pointer={pointer} fitted={fitted} zoom={zoom} /> : null}
-      </View>
-    </GestureDetector>
+          </Canvas>
+          <Animated.View className="absolute rounded border-2 border-white bg-accent/20" style={viewportStyle} />
+        </View>
+      ) : null}
+      <GestureDetector gesture={touches}>
+        <View
+          collapsable={false}
+          style={{ position: "absolute", top: 0, bottom: 0, left, right, direction: "ltr", overflow: "hidden" }}
+          accessible
+          accessibilityRole="image"
+          accessibilityLabel={accessibilityLabel}
+        >
+          <Canvas style={StyleSheet.absoluteFill}>
+            <Group transform={transform}>
+              <Image
+                image={image}
+                x={rect.x}
+                y={rect.y}
+                width={rect.width}
+                height={rect.height}
+                fit="fill"
+                sampling={SAMPLING}
+              />
+            </Group>
+          </Canvas>
+          {frame ? <BrowserCursor cursor={cursor} pointer={pointer} fitted={fitted} zoom={zoom} /> : null}
+        </View>
+      </GestureDetector>
+    </View>
   );
 }
 

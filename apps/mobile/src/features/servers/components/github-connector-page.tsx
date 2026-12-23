@@ -1,22 +1,22 @@
-import type { HostGitHubConnectorStatus } from "@openbot/contracts/ipc";
+import {
+  type GitHubConnectorAccount,
+  githubConnectorAccountsState,
+  type HostGitHubConnectorStatus,
+  MAX_GITHUB_CONNECTOR_ACCOUNTS,
+} from "@openbot/contracts/ipc";
 import type { UseQueryResult } from "@tanstack/react-query";
 import * as Clipboard from "expo-clipboard";
 import { router } from "expo-router";
 import { openBrowserAsync } from "expo-web-browser";
 import { Typography } from "heroui-native";
-import { Alert } from "react-native";
-import { ConnectorError, ConnectorHeader } from "@/features/servers/components/connector-header";
+import { ConnectorError, ConnectorHeader, ConnectorLoading } from "@/features/servers/components/connector-header";
 import { TrailingValue } from "@/features/servers/components/trailing-value";
 import { platformPage } from "@/features/servers/model/connectors";
 import { useConnectorAction, useGitHubRepositories } from "@/features/servers/model/use-server-connectors";
-import {
-  SettingsContent,
-  SettingsNote,
-  SettingsRow,
-  SettingsSection,
-} from "@/features/settings/components/settings-content";
+import { SettingsContent, SettingsRow, SettingsSection } from "@/features/settings/components/settings-content";
 import { useMobileWorkspaceActions } from "@/features/workspace/context/mobile-workspace-context";
 import type { GitHubConnectorRoute, MobileServer } from "@/features/workspace/model/workspace-types";
+import { showConfirmSheet } from "@/shared/lib/state-feedback";
 import { currentText, useText } from "@/shared/lib/text";
 
 const STATUS_KEYS = {
@@ -26,17 +26,12 @@ const STATUS_KEYS = {
   expired: "mobile.server.connectors.statusExpired",
 } as const;
 
-/** Opens a GitHub page that the host named. The host opens no page of its own. */
 async function openGitHub(address: string | null): Promise<void> {
   const page = platformPage("github", address);
   if (!page) throw new Error(currentText().t("mobile.server.connectors.openFailed"));
   await openBrowserAsync(page);
 }
 
-/**
- * Server settings › Connectors › GitHub of a joined server. The host runs the device flow: the phone
- * shows the code and opens GitHub's page, where the user types it. The host sees the sign-in by itself.
- */
 export function GitHubConnectorPage({
   server,
   query,
@@ -45,21 +40,13 @@ export function GitHubConnectorPage({
   query: UseQueryResult<HostGitHubConnectorStatus>;
 }) {
   const { t, format, errorMessage } = useText();
-  const { githubConnector } = useMobileWorkspaceActions();
+  const { githubConnector, disconnectGitHubAccount } = useMobileWorkspaceActions();
   const action = useConnectorAction(query.refetch);
   const status = query.data;
-  const repositories = useGitHubRepositories(server.id, status?.state === "connected");
+  const accountsState = status ? githubConnectorAccountsState(status) : null;
+  const repositories = useGitHubRepositories(server.id, accountsState === "connected");
   const host = server.name;
-  if (!status)
-    return (
-      <SettingsContent>
-        <SettingsNote>
-          {query.isError
-            ? errorMessage(query.error, t("mobile.server.connectors.readFailed"))
-            : t("mobile.server.connectors.loading")}
-        </SettingsNote>
-      </SettingsContent>
-    );
+  if (!status) return <ConnectorLoading query={query} />;
   const send = (route: GitHubConnectorRoute) => githubConnector(route, server.id);
   const connect = () =>
     void action.perform(async () => {
@@ -71,10 +58,37 @@ export function GitHubConnectorPage({
       await openGitHub(status.verificationUri);
     });
   const login = status.login ?? "";
+  const accounts = status.accounts ?? [];
+  const listsAccounts =
+    status.accounts !== null && accounts.length > 0 && (accountsState === "connected" || accountsState === "expired");
+  const canAddAccount = listsAccounts && accounts.length < MAX_GITHUB_CONNECTOR_ACCOUNTS;
+  const removeAccount = (account: GitHubConnectorAccount) =>
+    void action.perform(async () => {
+      const next = await disconnectGitHubAccount(account.login, server.id);
+      if (next.revokeUrl) await openGitHub(next.revokeUrl);
+    });
+  const chooseAccount = (account: GitHubConnectorAccount) =>
+    showConfirmSheet(
+      account.state === "expired"
+        ? t("mobile.server.connectors.github.expiredAccountTitle", { login: account.login })
+        : t("mobile.server.connectors.github.removeAccountTitle", { login: account.login }),
+      t("mobile.server.connectors.github.removeAccountBody", { login: account.login, host }),
+      [
+        { text: t("common.cancel"), style: "cancel" },
+        ...(account.state === "expired" ? [{ text: t("mobile.server.connectors.reconnect"), onPress: connect }] : []),
+        {
+          text: t("mobile.server.connectors.github.removeAccount"),
+          style: "destructive",
+          onPress: () => removeAccount(account),
+        },
+      ],
+    );
   const disconnect = () =>
-    Alert.alert(
+    showConfirmSheet(
       t("mobile.server.connectors.github.disconnectTitle"),
-      t("mobile.server.connectors.github.disconnectBody", { login, host }),
+      accounts.length > 1
+        ? t("mobile.server.connectors.github.disconnectAllBody", { host })
+        : t("mobile.server.connectors.github.disconnectBody", { login, host }),
       [
         { text: t("common.cancel"), style: "cancel" },
         {
@@ -82,7 +96,6 @@ export function GitHubConnectorPage({
           style: "destructive",
           onPress: () =>
             void action.perform(async () => {
-              // GitHub's revoke page opens only when a sign-in was stored, as on the desktop.
               const signedIn = status.state === "connected" || status.state === "expired";
               const next = await send("githubDisconnect");
               if (signedIn && next.revokeUrl) await openGitHub(next.revokeUrl);
@@ -105,7 +118,7 @@ export function GitHubConnectorPage({
         attention={status.state === "expired"}
         description={t("mobile.server.connectors.github.description", { host })}
       />
-      <ConnectorError message={failure} />
+      <ConnectorError message={failure} cause={action.error ?? (status.error ? undefined : query.error)} />
       {status.state === "disconnected" ? (
         <SettingsSection footer={status.available ? undefined : t("mobile.server.connectors.github.unavailable")}>
           <SettingsRow disclosure={false} disabled={action.busy || !status.available} onPress={connect}>
@@ -118,7 +131,11 @@ export function GitHubConnectorPage({
       {status.state === "pending" ? (
         <SettingsSection
           title={t("mobile.server.connectors.github.codeTitle")}
-          footer={t("mobile.server.connectors.github.codeFooter")}
+          footer={
+            accounts.length > 0
+              ? t("mobile.server.connectors.github.addAccountFooter")
+              : t("mobile.server.connectors.github.codeFooter")
+          }
         >
           <SettingsRow disclosure={false}>
             <Typography.Heading type="h3" selectable accessibilityLabel={status.userCode ?? undefined}>
@@ -142,13 +159,42 @@ export function GitHubConnectorPage({
           </SettingsRow>
         </SettingsSection>
       ) : null}
+      {listsAccounts ? (
+        <SettingsSection
+          title={t("mobile.server.connectors.github.accountsTitle")}
+          footer={accounts.length > 1 ? t("mobile.server.connectors.github.accountsFooter") : undefined}
+        >
+          {accounts.map((account) => (
+            <SettingsRow
+              key={account.login}
+              disclosure={false}
+              disabled={action.busy}
+              supportingText={account.state === "expired" ? t(STATUS_KEYS.expired) : undefined}
+              onPress={accounts.length > 1 ? () => chooseAccount(account) : undefined}
+            >
+              <Typography.Paragraph>{`@${account.login}`}</Typography.Paragraph>
+            </SettingsRow>
+          ))}
+          {canAddAccount ? (
+            <SettingsRow disclosure={false} disabled={action.busy || !status.available} onPress={connect}>
+              <Typography.Paragraph className="text-accent">
+                {t("mobile.server.connectors.github.addAccount")}
+              </Typography.Paragraph>
+            </SettingsRow>
+          ) : null}
+        </SettingsSection>
+      ) : null}
       {status.state === "connected" ? (
         <>
-          <SettingsSection title={t("mobile.server.connectors.github.accountTitle")}>
-            <SettingsRow disclosure={false}>
-              <Typography.Paragraph>{t("mobile.server.connectors.github.connectedAs", { login })}</Typography.Paragraph>
-            </SettingsRow>
-          </SettingsSection>
+          {listsAccounts ? null : (
+            <SettingsSection title={t("mobile.server.connectors.github.accountTitle")}>
+              <SettingsRow disclosure={false}>
+                <Typography.Paragraph>
+                  {t("mobile.server.connectors.github.connectedAs", { login })}
+                </Typography.Paragraph>
+              </SettingsRow>
+            </SettingsSection>
+          )}
           <SettingsSection footer={t("mobile.server.connectors.github.repositoriesFooter")}>
             <SettingsRow
               trailing={
@@ -174,7 +220,6 @@ export function GitHubConnectorPage({
                 onPress={() =>
                   void action.perform(async () => {
                     await openGitHub(status.installUrl);
-                    // The user can change the repositories on GitHub's page, so the list is read again.
                     await repositories.refetch();
                   })
                 }

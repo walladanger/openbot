@@ -2,14 +2,8 @@ import { INPUT_LIMITS } from "./input-limits";
 import { isBoundedString, isIdentifier } from "./ipc-bounded-values";
 import { isBoolean, isDynamicRecord } from "./runtime-values";
 
-/**
- * An agent the user hid. It keeps its thread, files, memories, settings and sidebar section. Its
- * routines do not run and it receives no new messages until the user restores it. The state belongs
- * to the server, so every device that shows the server shows the same hidden agents.
- */
 export interface HiddenAgent {
   agentId: string;
-  /** ISO 8601 time of the hide. */
   hiddenAt: string;
 }
 
@@ -39,7 +33,7 @@ export function isHiddenAgentsSnapshot(value: unknown): value is HiddenAgentsSna
   return (
     isDynamicRecord(value) &&
     Array.isArray(value.agents) &&
-    value.agents.length <= INPUT_LIMITS.agents &&
+    value.agents.length <= INPUT_LIMITS.hostAgents &&
     value.agents.every(isHiddenAgent) &&
     new Set(value.agents.map((agent) => agent.agentId)).size === value.agents.length
   );

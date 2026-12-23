@@ -1,11 +1,8 @@
 import type { FilePreview } from "@openbot/contracts/ipc";
 import { strToU8, zipSync } from "fflate";
-import { INLINE_SVG_CHART } from "./chat-visual-fixtures";
-
-/**
- * File previews for the Storybook stories of the file preview panel. The panel takes
- * the bytes that the main process read, so each fixture is written here as text.
- */
+import { createSignal, onCleanup } from "solid-js";
+import { buildPdf } from "../src/preview/mock-pdf";
+import { INLINE_SVG_CHART, publishChatVisualPage } from "./chat-visual-fixtures";
 
 const encode = (value: string) => new TextEncoder().encode(value);
 
@@ -53,8 +50,6 @@ Set the provider in \`~/OpenBot/config.json\`:
 3. Open it externally when you need the full application
 `;
 
-// Text keeps its spacing and does not wrap. The long lines show the horizontal
-// scroll, and the indented lines show that the spacing stays as it is in the file.
 const TEXT = `2026-09-13T09:12:04.118Z  info   provider.claude-code   session started  id=sess_8f31c2
 2026-09-13T09:12:04.402Z  debug  ipc.attachments        preview requested  name=RELEASE-NOTES.md kind=markdown bytes=1043
 2026-09-13T09:12:05.907Z  warn   team-api.host          adapter v2 client asked for a v3 field; the response keeps the v2 shape and drops "routines"
@@ -90,37 +85,6 @@ const SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200" width
 </svg>
 `;
 
-// A one-page PDF, written here so the stories need no binary asset. Each offset in
-// the cross-reference table must give the byte position of its object, so the table
-// is built after the objects. All bytes are ASCII: a string index is a byte offset.
-const buildPdf = () => {
-  const stream = "BT /F1 18 Tf 24 150 Td (OpenBot file preview) Tj ET";
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 200]" +
-      " /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ];
-  const offsets: number[] = [];
-  let body = "%PDF-1.4\n";
-  objects.forEach((object, index) => {
-    offsets.push(body.length);
-    body += `${index + 1} 0 obj\n${object}\nendobj\n`;
-  });
-  const startXref = body.length;
-  const entries = offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("");
-  const size = objects.length + 1;
-  return `${body}xref\n0 ${size}\n0000000000 65535 f \n${entries}trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${startXref}\n%%EOF\n`;
-};
-
-/**
- * A silent MPEG-1 Layer III stream: 40 frames of 417 bytes at 128 kbit/s and 44.1 kHz, which is
- * about one second. Only the four header bytes of each frame carry meaning; the rest stays zero,
- * so the decoder reads silence. A QuickTime container has no equally short honest form, so there
- * is no video fixture: point the panel at a real .mov to check that kind.
- */
 const buildMp3 = (): Uint8Array => {
   const frameBytes = 417;
   const frames = 40;
@@ -150,30 +114,121 @@ const buildXlsx = (): Uint8Array =>
     ),
   });
 
-// Expected row 2: $1,234.50 | USD 1234.50 | Gain 12.5% | 2.50 kg | 1,234.50 | 12.5% | 1234.5 | % 1.00 | 2024-01-01 | 12:00 | -$1,234.50 | Total.
-const buildLiteralPrefixesXlsx = (): Uint8Array =>
+function literalPrefixSheet(): Uint8Array {
+  const columns: [caption: string, value: number, format: string][] = [
+    ["Dollar prefix", 1234.5, '"$"#,##0.00'],
+    ["Spaced prefix", 1234.5, '"USD "0.00'],
+    ["Prefix and percent", 0.125, '"Gain "0.0%'],
+    ["Suffix", 2.5, '0.00" kg"'],
+    ["Number", 1234.5, "#,##0.00"],
+    ["Percentage", 0.125, "0.0%"],
+    ["Scientific fallback", 1234.5, "0.00E+00"],
+    ["Quoted percent prefix", 1, '"% "0.00'],
+    ["Date", 45292, "yyyy-mm-dd"],
+    ["Time", 0.5, "h:mm"],
+    ["Negative prefix", -1234.5, '"$"#,##0.00'],
+    ["Text only", 1234.5, '"Total"'],
+  ];
+  const formats = Array.from(new Set(columns.map(([, , code]) => code)));
+  const headers: string[] = [];
+  const cells: string[] = [];
+  for (const [i, [caption, value, format]] of columns.entries()) {
+    const letter = String.fromCharCode(65 + i);
+    const style = formats.indexOf(format) + 1;
+    headers.push(`<c t="inlineStr" r="${letter}1"><is><t>${caption}</t></is></c>`);
+    cells.push(`<c s="${style}" r="${letter}2"><v>${value}</v></c>`);
+  }
+
+  const root = "http://schemas.openxmlformats.org";
+  const sheet = `${root}/spreadsheetml/2006/main`;
+  const relations = `${root}/officeDocument/2006/relationships`;
+  const relationshipXml = (links: Record<string, string>) => {
+    const entries = Object.entries(links).map(
+      ([type, target], index) => `<Relationship Id="rId${index + 1}" Target="${target}" Type="${relations}/${type}"/>`,
+    );
+    return strToU8(`<Relationships xmlns="${root}/package/2006/relationships">${entries.join("")}</Relationships>`);
+  };
+  const names = { workbook: "sheet.main", styles: "styles", "worksheets/sheet1": "worksheet" };
+  const types = Object.entries(names).map(
+    ([path, kind]) =>
+      `<Override PartName="/xl/${path}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.${kind}+xml"/>`,
+  );
+  const numbers = formats.map(
+    (code, index) => `<numFmt numFmtId="${164 + index}" formatCode="${code.replaceAll('"', "&quot;")}"/>`,
+  );
+  const styles = formats.map((_, index) => `<xf applyNumberFormat="1" numFmtId="${164 + index}"/>`);
+  return zipSync({
+    "[Content_Types].xml": strToU8(`<Types xmlns="${root}/package/2006/content-types">
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      ${types.join("")}</Types>`),
+    "_rels/.rels": relationshipXml({ officeDocument: "xl/workbook.xml" }),
+    "xl/_rels/workbook.xml.rels": relationshipXml({ worksheet: "worksheets/sheet1.xml", styles: "styles.xml" }),
+    "xl/workbook.xml": strToU8(`<workbook xmlns:r="${relations}" xmlns="${sheet}">
+      <sheets><sheet sheetId="1" name="Literal prefixes" r:id="rId1"/></sheets></workbook>`),
+    "xl/worksheets/sheet1.xml": strToU8(`<worksheet xmlns="${sheet}"><sheetData>
+      <row r="1">${headers.join("")}</row><row r="2">${cells.join("")}</row>
+      </sheetData></worksheet>`),
+    "xl/styles.xml": strToU8(`<styleSheet xmlns="${sheet}">
+      <numFmts count="${numbers.length}">${numbers.join("")}</numFmts>
+      <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+      <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+      <borders count="1"><border/></borders>
+      <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+      <cellXfs count="${styles.length + 1}"><xf numFmtId="0"/>${styles.join("")}</cellXfs>
+      <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+      </styleSheet>`),
+  });
+}
+
+const WORD_NAMESPACE = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+
+const buildDocx = (): Uint8Array =>
   zipSync({
-    "[Content_Types].xml": strToU8(
-      '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+    "word/document.xml": strToU8(
+      `<?xml version="1.0"?><w:document ${WORD_NAMESPACE}><w:body><w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Launch review</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">The release is </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>ready</w:t></w:r><w:r><w:t xml:space="preserve"> after the </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>final checks</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Open items</w:t></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Confirm the store listing</w:t></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Send the partner email</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Steps</w:t></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>Tag the build</w:t></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>Publish the notes</w:t></w:r></w:p><w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Area</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Desktop</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Builder</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:rPr><w:strike/></w:rPr><w:t>Mobile moved to next week</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>`,
     ),
-    "_rels/.rels": strToU8(
-      '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    "word/styles.xml": strToU8(
+      `<?xml version="1.0"?><w:styles ${WORD_NAMESPACE}><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style></w:styles>`,
     ),
-    "xl/workbook.xml": strToU8(
-      '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Literal prefixes" sheetId="1" r:id="rId1"/></sheets></workbook>',
-    ),
-    "xl/_rels/workbook.xml.rels": strToU8(
-      '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
-    ),
-    "xl/styles.xml": strToU8(
-      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="11"><numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0.00"/><numFmt numFmtId="165" formatCode="&quot;USD &quot;0.00"/><numFmt numFmtId="166" formatCode="&quot;Gain &quot;0.0%"/><numFmt numFmtId="167" formatCode="0.00&quot; kg&quot;"/><numFmt numFmtId="168" formatCode="#,##0.00"/><numFmt numFmtId="169" formatCode="0.0%"/><numFmt numFmtId="170" formatCode="0.00E+00"/><numFmt numFmtId="171" formatCode="&quot;% &quot;0.00"/><numFmt numFmtId="172" formatCode="yyyy-mm-dd"/><numFmt numFmtId="173" formatCode="h:mm"/><numFmt numFmtId="174" formatCode="&quot;Total&quot;"/></numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="12"><xf numFmtId="0"/><xf numFmtId="164" applyNumberFormat="1"/><xf numFmtId="165" applyNumberFormat="1"/><xf numFmtId="166" applyNumberFormat="1"/><xf numFmtId="167" applyNumberFormat="1"/><xf numFmtId="168" applyNumberFormat="1"/><xf numFmtId="169" applyNumberFormat="1"/><xf numFmtId="170" applyNumberFormat="1"/><xf numFmtId="171" applyNumberFormat="1"/><xf numFmtId="172" applyNumberFormat="1"/><xf numFmtId="173" applyNumberFormat="1"/><xf numFmtId="174" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
-    ),
-    "xl/worksheets/sheet1.xml": strToU8(
-      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Dollar prefix</t></is></c><c r="B1" t="inlineStr"><is><t>Spaced prefix</t></is></c><c r="C1" t="inlineStr"><is><t>Prefix and percent</t></is></c><c r="D1" t="inlineStr"><is><t>Suffix</t></is></c><c r="E1" t="inlineStr"><is><t>Number</t></is></c><c r="F1" t="inlineStr"><is><t>Percentage</t></is></c><c r="G1" t="inlineStr"><is><t>Scientific fallback</t></is></c><c r="H1" t="inlineStr"><is><t>Quoted percent prefix</t></is></c><c r="I1" t="inlineStr"><is><t>Date</t></is></c><c r="J1" t="inlineStr"><is><t>Time</t></is></c><c r="K1" t="inlineStr"><is><t>Negative prefix</t></is></c><c r="L1" t="inlineStr"><is><t>Text only</t></is></c></row><row r="2"><c r="A2" s="1"><v>1234.5</v></c><c r="B2" s="2"><v>1234.5</v></c><c r="C2" s="3"><v>0.125</v></c><c r="D2" s="4"><v>2.5</v></c><c r="E2" s="5"><v>1234.5</v></c><c r="F2" s="6"><v>0.125</v></c><c r="G2" s="7"><v>1234.5</v></c><c r="H2" s="8"><v>1</v></c><c r="I2" s="9"><v>45292</v></c><c r="J2" s="10"><v>0.5</v></c><c r="K2" s="1"><v>-1234.5</v></c><c r="L2" s="11"><v>1234.5</v></c></row></sheetData></worksheet>',
+    "word/numbering.xml": strToU8(
+      `<?xml version="1.0"?><w:numbering ${WORD_NAMESPACE}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>`,
     ),
   });
 
 export const MARKDOWN_PREVIEW = filePreview("RELEASE-NOTES.md", "text/markdown", "markdown", MARKDOWN);
+
+export const MARKDOWN_REVIEW_PREVIEW = filePreview(
+  "import-review.md",
+  "text/markdown",
+  "markdown",
+  [
+    "# Import review",
+    "",
+    "Check the number of records in each batch before the import.",
+    "",
+    ...Array.from({ length: 120 }, (_, index) => [
+      `## Batch ${index + 1}`,
+      "",
+      "**Expected result** All records have a name and a valid ID.",
+      "",
+      `\`\`\`ts batch-${index + 1}.ts`,
+      `const rows = readBatch(${index + 1});`,
+      "for (const row of rows) {",
+      "  if (!row.id || !row.name) {",
+      "    report(row);",
+      "  }",
+      "}",
+      "```",
+      "",
+    ]).flat(),
+    "## End of review",
+    "",
+    "Keep the [import guide][guide] with the report.",
+    "",
+    "[guide]: https://openbot.run/docs",
+  ].join("\n"),
+);
 
 export const MARKDOWN_SHORT_PREVIEW = filePreview(
   "NOTES.md",
@@ -200,27 +255,43 @@ export const AUDIO_PREVIEW: FilePreview = {
   size: buildMp3().byteLength,
 };
 
-export const XLSX_PREVIEW: FilePreview = {
-  name: "operating-plan.xlsx",
-  size: buildXlsx().byteLength,
-  mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  previewKind: "spreadsheet",
-  bytes: buildXlsx(),
+function spreadsheet(name: string, bytes: Uint8Array): FilePreview {
+  return {
+    bytes,
+    name,
+    size: bytes.byteLength,
+    previewKind: "spreadsheet",
+    mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  };
+}
+
+export const XLSX_PREVIEW = spreadsheet("operating-plan.xlsx", buildXlsx());
+export const XLSX_LITERAL_PREFIXES_PREVIEW = spreadsheet("literal-prefixes.xlsx", literalPrefixSheet());
+
+const docxBytes = buildDocx();
+
+export const DOCX_PREVIEW: FilePreview = {
+  name: "launch-review.docx",
+  size: docxBytes.byteLength,
+  mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  previewKind: "document",
+  bytes: docxBytes,
 };
 
-const literalPrefixesBytes = buildLiteralPrefixesXlsx();
+export const SIGNUPS_PREVIEW = filePreview("weekly-signups.html", "text/html", "text", INLINE_SVG_CHART);
 
-export const XLSX_LITERAL_PREFIXES_PREVIEW: FilePreview = {
-  name: "literal-prefixes.xlsx",
-  size: literalPrefixesBytes.byteLength,
-  mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  previewKind: "spreadsheet",
-  bytes: literalPrefixesBytes,
-};
+export function createSignupsPage() {
+  const [url, setUrl] = createSignal<string>();
+  let active = true;
+  onCleanup(() => {
+    active = false;
+  });
+  void publishChatVisualPage(INLINE_SVG_CHART).then((page) => {
+    if (active) setUrl(page);
+  });
+  return url;
+}
 
-const HTML_PREVIEW = filePreview("weekly-signups.html", "text/html", "text", INLINE_SVG_CHART);
-
-/** A kind that the panel cannot show. The user opens the file externally. */
 export const UNSUPPORTED_PREVIEW: FilePreview = {
   name: "archive.zip",
   size: 68 * 1024,
@@ -229,7 +300,6 @@ export const UNSUPPORTED_PREVIEW: FilePreview = {
   bytes: null,
 };
 
-/** The workspace files that the chat story links to, in the order that the chat names them. */
 export const WORKSPACE_FILE_PREVIEWS: FilePreview[] = [
   MARKDOWN_PREVIEW,
   TEXT_PREVIEW,
@@ -239,10 +309,10 @@ export const WORKSPACE_FILE_PREVIEWS: FilePreview[] = [
   PDF_PREVIEW,
   AUDIO_PREVIEW,
   XLSX_PREVIEW,
-  HTML_PREVIEW,
+  DOCX_PREVIEW,
+  SIGNUPS_PREVIEW,
 ];
 
-/** Find the preview for a file path, as the main process does for a file link in a message. */
 export function filePreviewForPath(path: string): FilePreview | null {
   const name = path.replaceAll("\\", "/").split("/").pop();
   return WORKSPACE_FILE_PREVIEWS.find((preview) => preview.name === name) ?? null;

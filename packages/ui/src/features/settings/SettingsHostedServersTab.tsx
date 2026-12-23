@@ -1,4 +1,4 @@
-import { BILLING_PLANS, type BillingPlanId } from "@openbot/contracts/billing";
+import { type BillingPlanId, serverStorageGb } from "@openbot/contracts/billing";
 import {
   HOSTED_SERVER_SIZES,
   type HostedServerState,
@@ -17,7 +17,6 @@ import {
   ItemDescription,
   ItemGroup,
   ItemTitle,
-  Plus,
   PlushLoader,
   SettingsSection,
   Text,
@@ -25,14 +24,13 @@ import {
 } from "@openbot/ui";
 import { For, Show } from "solid-js";
 import { useText } from "../../text";
+import { configuredServerDescription } from "../billing/custom-server";
 import type { SettingsHostedServersStore } from "./stores/hosted-servers-store";
 
 interface SettingsHostedServersTabProps {
   store: SettingsHostedServersStore;
   excludedServerIds?: readonly string[];
   inBilling?: boolean;
-  /** Opens the add server dialog, where the user picks a plan and pays. */
-  onAddServer?: (() => void) | undefined;
 }
 
 const PLAN_NAMES = {
@@ -69,22 +67,28 @@ const STATE_VARIANTS: Record<
 };
 
 export function SettingsHostedServersTab(props: SettingsHostedServersTabProps) {
-  const { t } = useText();
+  const { t, format } = useText();
   const state = () => props.store.state;
   const servers = () => state().servers.filter((server) => !props.excludedServerIds?.includes(server.serverId));
-  // Also a server whose setup failed: it has no sandbox to stop, so it stays in `error`.
   const planEnded = (server: HostedServerSummary) => server.error === "plan_ended";
   const description = (server: HostedServerSummary) => {
     if (server.state === "awaiting_payment") return t("settings.hostedServers.paymentDescription");
-    if (planEnded(server)) return t("settings.hostedServers.planEndedDescription");
+    if (planEnded(server))
+      return server.dataKeptUntil
+        ? t("settings.hostedServers.planEndedKeptUntil", {
+            date: format.date(server.dataKeptUntil, { dateStyle: "long" }),
+          })
+        : t("settings.hostedServers.planEndedDescription");
     if (server.state === "error") return t("settings.hostedServers.errorDescription");
+    if (server.deliveryPending) return t("billing.custom.delivery");
+    const configured = configuredServerDescription(server.configuration, t);
+    if (configured) return configured;
     const size = HOSTED_SERVER_SIZES[server.size];
     return t("settings.hostedServers.planSpec", {
       plan: t(PLAN_NAMES[server.plan]),
       vcpu: size.vcpu,
       memory: size.memoryGb,
-      // The plan's storage, as the plan cards show it. The machine disk can be larger.
-      disk: BILLING_PLANS.find((plan) => plan.id === server.plan)?.storageGb ?? size.diskGb,
+      disk: serverStorageGb(server),
     });
   };
 
@@ -93,16 +97,6 @@ export function SettingsHostedServersTab(props: SettingsHostedServersTabProps) {
       title={t(props.inBilling ? "billing.otherServers" : "settings.hostedServers.title")}
       description={props.inBilling ? undefined : t("settings.hostedServers.description")}
     >
-      <Show when={props.onAddServer}>
-        {(addServer) => (
-          <div class="hosted-servers-add">
-            <Button onClick={() => addServer()()}>
-              <Plus size={14} aria-hidden="true" />
-              {t("settings.hostedServers.add")}
-            </Button>
-          </div>
-        )}
-      </Show>
       <Text tone="muted" variant="caption">
         {t("settings.hostedServers.usageNote")}
       </Text>
@@ -134,7 +128,17 @@ export function SettingsHostedServersTab(props: SettingsHostedServersTabProps) {
                     {server.name}
                     <Show
                       when={planEnded(server)}
-                      fallback={<Badge variant={STATE_VARIANTS[server.state]}>{t(STATE_LABELS[server.state])}</Badge>}
+                      fallback={
+                        <Badge variant={STATE_VARIANTS[server.state]}>
+                          {server.movingTo
+                            ? t("settings.hostedServers.state.moving", { plan: t(PLAN_NAMES[server.movingTo]) })
+                            : t(
+                                server.restoring
+                                  ? "settings.hostedServers.state.restoring"
+                                  : STATE_LABELS[server.state],
+                              )}
+                        </Badge>
+                      }
                     >
                       <Badge variant="warning-light">{t("settings.hostedServers.state.planEnded")}</Badge>
                     </Show>

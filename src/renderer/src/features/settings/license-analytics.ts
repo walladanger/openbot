@@ -1,9 +1,10 @@
-import type { LicenseStoreEvent } from "@openbot/ui/features/billing/license-store";
-import { desktopAnalytics } from "../../analytics";
+import { type DesktopAnalyticsProperties, type DesktopAnalyticsScope, desktopAnalytics } from "../../analytics";
 
-/** Sends a license store step. Desktop and web use the same event. */
-export function trackLicenseEvent(event: LicenseStoreEvent): void {
-  desktopAnalytics.track("license_action", {
+export function trackLicenseEvent(
+  event: DesktopAnalyticsProperties<"license_action">,
+  analytics: DesktopAnalyticsScope = desktopAnalytics,
+): void {
+  analytics.track("license_action", {
     ...event,
     ...(event.result === "failed"
       ? { failure_code: event.action === "checkout_opened" ? "checkout_failed" : "update_failed" }
@@ -11,7 +12,6 @@ export function trackLicenseEvent(event: LicenseStoreEvent): void {
   });
 }
 
-/** Opens the sales contact from the license section. */
 export function licenseContactUs(open: (() => void) | undefined): (() => void) | undefined {
   return (
     open &&

@@ -1,7 +1,6 @@
 import { type Href, Link, router } from "expo-router";
 import { Typography } from "heroui-native";
 import { useThemeColor } from "heroui-native/hooks";
-import Eye from "lucide-react-native/icons/eye";
 import { type ReactNode, useMemo } from "react";
 import { Pressable, View } from "react-native";
 import { BloubAvatar } from "@/features/agents/components/bloub-avatar";
@@ -12,6 +11,7 @@ import { showsOnline } from "@/features/workspace/model/server-status";
 import { SheetScrollView } from "@/shared/components/sheet-scroll-view";
 import { haptics } from "@/shared/lib/haptics";
 import { useText } from "@/shared/lib/text";
+import { Eye } from "@/shared/ui/icons";
 
 export function HiddenChatsScreen() {
   const { t } = useText();
@@ -21,6 +21,7 @@ export function HiddenChatsScreen() {
     hiddenAgents,
     unhideAgent,
     hidesAgentsOnServer,
+    hiddenAgentsWorkOnServer,
     canUnhideAgent,
     hiddenChannelIds,
     unhideChannel,
@@ -39,18 +40,18 @@ export function HiddenChatsScreen() {
     hiddenAgents.map((agent) => ({
       id: agent.id,
       name: agent.name,
-      href: { pathname: "/chat/[agentId]" as const, params: { agentId: agent.id } },
+      href: { pathname: "/chat/[agentId]" as const, params: { agentId: agent.id, serverId: agent.serverId } },
       avatar: (
         <BloubAvatar
           agentId={agent.id}
           serverId={agent.serverId}
           hue={agent.avatarHue}
+          color={agent.avatarColor}
           seed={agent.avatarSeed}
           size={46}
           animateIdle={false}
         />
       ),
-      // A member cannot show an agent that the host hid; the host refuses the request.
       show: canUnhideAgent(agent.id)
         ? () => {
             unhideAgent(agent.id);
@@ -59,14 +60,21 @@ export function HiddenChatsScreen() {
           }
         : null,
     }));
-  // The phone hides a channel only for itself.
   const items = [
     ...agentItems,
     ...hiddenChannels.map((channel) => ({
       id: channel.id,
       name: channel.name,
       href: { pathname: "/channel/[channelId]" as const, params: { channelId: channel.id, serverId: activeServer.id } },
-      avatar: <ChannelAvatar channel={channel} agents={members} size={46} disconnected={!showsOnline(activeServer)} />,
+      avatar: (
+        <ChannelAvatar
+          channel={channel}
+          agents={members}
+          size={46}
+          serverId={activeServer.id}
+          disconnected={!showsOnline(activeServer)}
+        />
+      ),
       show: () => {
         if (!unhideChannel(channel.id, activeServer.id)) return;
         void haptics.notification();
@@ -75,6 +83,10 @@ export function HiddenChatsScreen() {
     })),
   ];
   const synced = hidesAgentsOnServer(activeServer.id) || agentItems.some((item) => item.show === null);
+  const syncedKey = hiddenAgentsWorkOnServer(activeServer.id)
+    ? "mobile.agent.hidden.bodySyncedWorking"
+    : "mobile.agent.hidden.bodySynced";
+  const bodyKey = synced ? syncedKey : "mobile.agent.hidden.body";
 
   return (
     <SheetScrollView contentContainerClassName="gap-5 px-5 pb-safe-offset-5 pt-7">
@@ -83,7 +95,7 @@ export function HiddenChatsScreen() {
           {t("mobile.agent.hidden.title")}
         </Typography.Heading>
         <Typography.Paragraph type="body-xs" align="center" className="text-text-secondary">
-          {t(synced ? "mobile.agent.hidden.bodySynced" : "mobile.agent.hidden.body")}
+          {t(bodyKey)}
         </Typography.Paragraph>
       </View>
 
@@ -119,7 +131,7 @@ export function HiddenChatsScreen() {
                 className="min-h-10 flex-row items-center gap-1.5 rounded-full bg-control-active px-3"
                 onPress={item.show}
               >
-                <Eye color={String(foreground)} size={16} strokeWidth={1.9} />
+                <Eye color={String(foreground)} size={16} />
                 <Typography.Paragraph type="body-xs" weight="semibold">
                   {t("mobile.agent.hidden.show")}
                 </Typography.Paragraph>

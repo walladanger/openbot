@@ -1,4 +1,4 @@
-import { AttachmentCards } from "@openbot/ui/features/conversation/AttachmentCards";
+import { AttachmentCards, type AttachmentDownloadState } from "@openbot/ui/features/conversation/AttachmentCards";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { AUDIO_PREVIEW } from "./file-previews";
@@ -90,4 +90,72 @@ export const NarrowAudioTakes: Story = {
       <AttachmentCards {...storyArgs} />
     </div>
   ),
+};
+
+const videoClip = new URL("../../../packages/ui/src/assets/plush/fishing.webm", import.meta.url).href;
+
+export const VideoFile: Story = {
+  name: "Inline video",
+  args: {
+    attachments: [
+      {
+        id: "video-episode-report",
+        name: "episode-report-720p.webm",
+        size: 9.8 * 1024 * 1024,
+        kind: "file",
+        mimeType: "video/webm",
+        previewKind: "video",
+        previewUrl: videoClip,
+      },
+    ],
+  },
+};
+
+export const VideoFromHost: Story = {
+  name: "Inline video that loads from a host",
+  args: {
+    attachments: [
+      {
+        id: "video-host-report",
+        name: "episode-report-720p.mp4",
+        size: 9.8 * 1024 * 1024,
+        kind: "file",
+        mimeType: "video/mp4",
+        previewKind: "video",
+        previewUrl: null,
+      },
+    ],
+    mediaSource: {
+      url: () => undefined,
+      load: () => new Promise<boolean>(() => undefined),
+      thumbnailLimit: 2 * 1024 * 1024,
+      mediaLimit: 25 * 1024 * 1024,
+    },
+  },
+};
+
+const remoteArchive = {
+  ...compactFile,
+  id: "attachment-release-archive",
+  name: "release-assets-2026-11.zip",
+  size: 412 * 1024 * 1024,
+  mimeType: "application/zip",
+  previewKind: "none" as const,
+};
+
+function downloadsOf(state: AttachmentDownloadState) {
+  return { state: () => state, stop: fn(), retry: fn() };
+}
+
+export const Downloading: Story = {
+  name: "Download from a joined server",
+  args: {
+    attachments: [remoteArchive],
+    downloads: downloadsOf({ phase: "downloading", received: 148 * 1024 * 1024, total: remoteArchive.size }),
+  },
+};
+
+export const DownloadFailed: Story = {
+  name: "Failed download",
+  args: { attachments: [remoteArchive], downloads: downloadsOf({ phase: "failed" }) },
 };

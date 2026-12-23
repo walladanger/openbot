@@ -1,13 +1,7 @@
-/**
- * The one list style of every menu on the workflow canvas, as the Higgsfield model picker has it: an
- * optional search field, groups with a heading, and rows with an icon tile, the name, and small chips
- * with facts about the row. A choice list has a check on the chosen row; an action list does a thing.
- * Each trigger keeps its own root and puts this list in its `DropdownMenu.Portal`.
- */
-
-import { Check, DropdownMenu, Input, Search } from "@openbot/ui";
+import { Check, ChevronRight, DropdownMenu, Input, Search } from "@openbot/ui";
 import type { JSX } from "@solidjs/web";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createScrollFades } from "../../components/createScrollFades";
 import { useText } from "../../text";
 
 export interface PickerChip {
@@ -18,29 +12,31 @@ export interface PickerChip {
 export interface PickerOption<T extends string> {
   value: T;
   label: string;
-  /** A list that names its group elsewhere, such as the model list beside its provider rail, has no tiles. */
   tile?: () => JSX.Element;
-  /** A node kind gives the tile the colour of that kind. */
   kind?: string;
   chips?: readonly PickerChip[];
-  /** An action that removes something, such as Delete. */
+  searchText?: string;
   danger?: boolean;
-  /** An action that moves the focus, such as Rename, runs after the menu closes. */
   afterClose?: boolean;
+  submenu?: readonly PickerOption<T>[];
 }
 
 export interface PickerGroup<T extends string> {
-  /** A list with one group has no heading. */
   label?: string;
   icon?: () => JSX.Element;
   options: readonly PickerOption<T>[];
 }
 
-/** True when the name or a chip of the option holds the query, which is lower case. */
 export const pickerMatches = (option: PickerOption<string>, query: string) =>
-  [option.label, ...(option.chips ?? []).map((chip) => chip.text)].some((text) => text.toLowerCase().includes(query));
+  [option.label, option.searchText ?? "", ...(option.chips ?? []).map((chip) => chip.text)].some((text) =>
+    text.toLowerCase().includes(query),
+  );
 
-/** The heading of a group. The group has its own label, so screen readers skip this one. */
+const searchOptions = <T extends string>({ submenu, ...option }: PickerOption<T>): readonly PickerOption<T>[] =>
+  submenu
+    ? [option, ...submenu.map((entry) => ({ ...entry, chips: [...(entry.chips ?? []), { text: option.label }] }))]
+    : [option];
+
 export function PickerHeading(props: { group: Pick<PickerGroup<string>, "label" | "icon"> }) {
   return (
     <Show when={props.group.label}>
@@ -52,7 +48,6 @@ export function PickerHeading(props: { group: Pick<PickerGroup<string>, "label" 
   );
 }
 
-/** The tile, the name and the chips of a row, and a check when the row is the choice. */
 export function PickerRow(props: { option: PickerOption<string>; checked?: boolean }) {
   return (
     <>
@@ -83,11 +78,25 @@ export function PickerRow(props: { option: PickerOption<string>; checked?: boole
   );
 }
 
-/**
- * The panel, the search field and the filter. With `search`, the field takes focus when the menu
- * opens, typing filters the rows by name and chip text, and the down arrow moves to the first row.
- * With `loading`, a line under the rows tells that more rows come.
- */
+export function createPickerFades() {
+  const fades = createScrollFades();
+  let rows: MutationObserver | undefined;
+  onCleanup(() => {
+    fades.stop();
+    rows?.disconnect();
+  });
+  return {
+    bind(element: HTMLElement) {
+      fades.bind(element);
+      rows?.disconnect();
+      rows = new MutationObserver(fades.remeasure);
+      rows.observe(element, { childList: true, subtree: true });
+    },
+    classes: fades.classes,
+    measure: fades.measure,
+  };
+}
+
 function PickerShell<T extends string>(props: {
   label: string;
   groups: readonly PickerGroup<T>[];
@@ -100,11 +109,15 @@ function PickerShell<T extends string>(props: {
   let field: HTMLInputElement | undefined;
   let list: HTMLDivElement | undefined;
   let opening = true;
+  const fades = createPickerFades();
   const shown = createMemo(() => {
     const text = query().trim().toLowerCase();
     if (!text) return props.groups;
     return props.groups
-      .map((group) => ({ ...group, options: group.options.filter((option) => pickerMatches(option, text)) }))
+      .map((group) => ({
+        ...group,
+        options: group.options.flatMap(searchOptions).filter((option) => pickerMatches(option, text)),
+      }))
       .filter((group) => group.options.length > 0);
   });
   const firstRow = () => list?.querySelector<HTMLElement>('[role^="menuitem"]:not([data-disabled])');
@@ -114,8 +127,6 @@ function PickerShell<T extends string>(props: {
       data-wfn-portal=""
       aria-label={props.label}
       onFocusIn={(event: FocusEvent) => {
-        // The menu focuses its panel once it opens. Then the chosen row scrolls into view, and the
-        // search field takes the focus.
         if (!opening || event.target !== event.currentTarget) return;
         opening = false;
         list?.querySelector("[data-checked]")?.scrollIntoView({ block: "nearest" });
@@ -137,13 +148,11 @@ function PickerShell<T extends string>(props: {
               onValueChange={setQuery}
               onKeyDown={(event: KeyboardEvent) => {
                 if (event.key === "Escape" || event.key === "Tab") return;
-                // The menu reads letters as a jump to a row; here they belong to the field.
                 event.stopPropagation();
                 if (event.key !== "ArrowDown" && event.key !== "Enter") return;
                 event.preventDefault();
                 const row = firstRow();
                 row?.focus();
-                // Enter takes the first match, as in the menu that a dropped connection opens.
                 if (event.key === "Enter")
                   row?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
               }}
@@ -154,19 +163,22 @@ function PickerShell<T extends string>(props: {
       <div
         ref={(element: HTMLDivElement) => {
           list = element;
-          // A letter typed while a row has focus goes back to the field, so typing always searches.
+          fades.bind(element);
           element.addEventListener(
             "keydown",
             (event) => {
               if (!field || event.target === field) return;
               if (event.key.length !== 1 || event.metaKey || event.ctrlKey || event.altKey) return;
+              const checkRow = event.target instanceof HTMLElement && event.target.role === "menuitemcheckbox";
+              if (event.key === " " && checkRow) return;
               event.stopPropagation();
               field.focus();
             },
             true,
           );
         }}
-        class="wfn-picker-list"
+        class={["wfn-picker-list", fades.classes()]}
+        onScroll={fades.measure}
       >
         <For each={shown()} fallback={<p class="wfn-picker-empty">{t("workflow.picker.noMatches")}</p>}>
           {(group) => props.children(group)}
@@ -179,15 +191,12 @@ function PickerShell<T extends string>(props: {
   );
 }
 
-/** A choice menu: one row is the value, and it has a check. */
 export function PickerMenu<T extends string>(props: {
   label: string;
   groups: readonly PickerGroup<T>[];
   value: T | undefined;
   onSelect: (value: T) => void;
-  /** The placeholder of the search field. Without it, the list has no search. */
   search?: string | undefined;
-  /** More rows come, such as the labels of a repository that the host still reads. */
   loading?: boolean | undefined;
 }) {
   const choose = (value: string) => {
@@ -219,10 +228,88 @@ export function PickerMenu<T extends string>(props: {
   );
 }
 
-/**
- * An action menu: each row does a thing. With `current`, one row is the thing on view, such as the open
- * workflow in the workflow switcher, and it has a check.
- */
+export function PickerChecks<T extends string>(props: {
+  label: string;
+  groups: readonly PickerGroup<T>[];
+  values: readonly T[];
+  onChange: (values: readonly T[]) => void;
+  search?: string | undefined;
+}) {
+  const checked = (value: T) => props.values.includes(value);
+  const toggle = (value: T, on: boolean) =>
+    props.onChange(on ? [...props.values, value] : props.values.filter((other) => other !== value));
+  return (
+    <PickerShell label={props.label} groups={props.groups} search={props.search}>
+      {(group) => (
+        <fieldset class="wfn-picker-group" aria-label={group.label ?? props.label}>
+          <PickerHeading group={group} />
+          <For each={group.options}>
+            {(option) => (
+              <DropdownMenu.CheckboxItem
+                class="wfn-picker-row"
+                checked={checked(option.value)}
+                closeOnSelect={false}
+                onChange={(on: boolean) => toggle(option.value, on)}
+              >
+                <PickerRow option={option} checked={checked(option.value)} />
+              </DropdownMenu.CheckboxItem>
+            )}
+          </For>
+        </fieldset>
+      )}
+    </PickerShell>
+  );
+}
+
+function PickerAction<T extends string>(props: {
+  option: PickerOption<T>;
+  onSelect: (value: T) => void;
+  current: T | undefined;
+}) {
+  return (
+    <DropdownMenu.Item
+      class={props.option.danger ? "wfn-picker-row ui-action-menu-danger" : "wfn-picker-row"}
+      data-checked={props.option.value === props.current ? "" : undefined}
+      {...(props.option.afterClose
+        ? { onSelectAfterClose: () => props.onSelect(props.option.value) }
+        : { onSelect: () => props.onSelect(props.option.value) })}
+    >
+      <PickerRow option={props.option} checked={props.option.value === props.current} />
+    </DropdownMenu.Item>
+  );
+}
+
+function PickerSubmenu<T extends string>(props: {
+  option: PickerOption<T>;
+  entries: readonly PickerOption<T>[];
+  onSelect: (value: T) => void;
+  current: T | undefined;
+}) {
+  return (
+    <DropdownMenu.Sub>
+      <DropdownMenu.SubTrigger class="wfn-picker-row" onSelect={() => props.onSelect(props.option.value)}>
+        <PickerRow option={props.option} />
+        <ChevronRight class="agent-context-submenu-chevron" aria-hidden="true" />
+      </DropdownMenu.SubTrigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.SubContent
+          class="ui-action-menu wfn-menu wfn-picker"
+          data-wfn-portal=""
+          aria-label={props.option.label}
+        >
+          <div class="wfn-picker-list">
+            <fieldset class="wfn-picker-group" aria-label={props.option.label}>
+              <For each={props.entries}>
+                {(entry) => <PickerAction option={entry} onSelect={props.onSelect} current={props.current} />}
+              </For>
+            </fieldset>
+          </div>
+        </DropdownMenu.SubContent>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Sub>
+  );
+}
+
 export function PickerActions<T extends string>(props: {
   label: string;
   groups: readonly PickerGroup<T>[];
@@ -237,15 +324,19 @@ export function PickerActions<T extends string>(props: {
           <PickerHeading group={group} />
           <For each={group.options}>
             {(option) => (
-              <DropdownMenu.Item
-                class={option.danger ? "wfn-picker-row ui-action-menu-danger" : "wfn-picker-row"}
-                data-checked={option.value === props.current ? "" : undefined}
-                {...(option.afterClose
-                  ? { onSelectAfterClose: () => props.onSelect(option.value) }
-                  : { onSelect: () => props.onSelect(option.value) })}
+              <Show
+                when={option.submenu}
+                fallback={<PickerAction option={option} onSelect={props.onSelect} current={props.current} />}
               >
-                <PickerRow option={option} checked={option.value === props.current} />
-              </DropdownMenu.Item>
+                {(entries) => (
+                  <PickerSubmenu
+                    option={option}
+                    entries={entries()}
+                    onSelect={props.onSelect}
+                    current={props.current}
+                  />
+                )}
+              </Show>
             )}
           </For>
         </fieldset>

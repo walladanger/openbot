@@ -1,43 +1,44 @@
 import type { ServerSummary } from "@openbot/contracts/ipc";
 import { RemoteCompatibilityScreen } from "@openbot/ui/features/remote-desktop/RemoteCompatibilityScreen";
+import { type ServerPaywall, ServerPaywallScreen } from "@openbot/ui/features/servers/ServerPaywall";
+import { ServerPlanEndedScreen, serverPlanScreenShown } from "@openbot/ui/features/servers/ServerPlanEnd";
 import type { JSX } from "@solidjs/web";
 import { omit, type ParentProps, Show } from "solid-js";
+import type { NarrowPane } from "./features/window/narrow-window";
 import { type WindowPage, windowPageKind } from "./features/window/window-page-context";
 import { useLayout } from "./layout";
 import { LEFT_PANEL_COMPACT } from "./layout-constants";
 import { usePlatform } from "./platform";
 import { WorkspaceLeftPanelResizer } from "./WorkspaceLeftPanelResizer";
 
+type TopRowControls = { history: boolean; toggle: boolean; update: boolean };
+
+const flag = (shown: boolean) => (shown ? "" : undefined);
+
 type WorkspaceFrameProps = ParentProps<
   {
-    /** Whether the sidebar is drawn compact. The web keeps it wide on a phone, where it is a full pane. */
     compact: boolean;
-    /** Set while the remote-desktop workspace covers the frame. */
+    narrowPane?: NarrowPane | undefined;
+    narrowEdge?: boolean;
     hidden?: boolean;
-    /** A remote server this build cannot talk to. Its screen replaces the middle panes. */
     blockedServer: ServerSummary | null;
+    paywall?: ServerPaywall;
     onRetryServer: (serverId: string) => Promise<void>;
-    /** The rails and the sidebar, in paint order. */
+    planDeletesAt: (serverId: string) => number | null;
+    onRenewPlan?: ((serverId: string) => Promise<void>) | undefined;
     left: JSX.Element;
-    /** The page of the rail. A page of another kind than the agents covers the middle panes, and makes them inert. */
     windowPage: WindowPage;
-    /** Hides the sidebar below the top row. The middle panes then span it; the server menu stays. */
-    sidebarHidden?: boolean;
+    topRowControls: TopRowControls;
     page?: JSX.Element;
     connection?: JSX.Element;
     initialLoading?: boolean;
-    /** Dialogs and overlays after the panes. */
+    pageLoading?: boolean;
+    loadingCover?: boolean;
+    empty?: JSX.Element;
     after?: JSX.Element;
   } & Omit<JSX.HTMLAttributes<HTMLDivElement>, "children">
 >;
 
-/**
- * The application frame that the desktop shell and the web client share: the grid classes, the left
- * column width and its resizer, the compatibility screen, and the slot of the rail page. The panes come
- * from the caller, because the desktop reads them from its contexts and the web passes props.
- *
- * The order of the children is the paint order the stylesheet expects.
- */
 export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const platform = usePlatform();
   const layout = useLayout();
@@ -45,57 +46,106 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const rest = omit(
     props,
     "compact",
+    "narrowPane",
+    "narrowEdge",
     "hidden",
     "blockedServer",
+    "paywall",
     "onRetryServer",
+    "planDeletesAt",
+    "onRenewPlan",
     "left",
     "windowPage",
-    "sidebarHidden",
+    "topRowControls",
     "page",
     "after",
     "children",
     "connection",
     "initialLoading",
+    "pageLoading",
+    "loadingCover",
+    "empty",
     "class",
+  );
+
+  const compactWidth = () => props.compact && (!pageOpen() || layout.leftPanelNarrow());
+  const planScreenShown = () => serverPlanScreenShown(props.blockedServer, props.planDeletesAt);
+  const paywallView = () => {
+    const paywall = props.paywall;
+    const server = paywall?.server();
+    return paywall && server ? { paywall, server } : null;
+  };
+  const fullScreen = () => planScreenShown() || paywallView() !== null;
+  const leftPanelWidth = () => {
+    if (fullScreen()) return 0;
+    return compactWidth() ? LEFT_PANEL_COMPACT : layout.leftPanelWidth();
+  };
+
+  const blockedContent = () => (
+    <Show when={props.blockedServer} keyed fallback={props.children}>
+      {(server) => (
+        <Show
+          when={planScreenShown()}
+          fallback={<RemoteCompatibilityScreen server={server} onRetry={() => props.onRetryServer(server.id)} />}
+        >
+          <ServerPlanEndedScreen
+            server={server}
+            deleteAt={props.planDeletesAt(server.id)}
+            onRenew={props.onRenewPlan}
+            onRetry={() => void props.onRetryServer(server.id)}
+          />
+        </Show>
+      )}
+    </Show>
   );
 
   return (
     <div
       {...rest}
       ref={platform.setAppFrameElement}
+      data-narrow-pane={props.narrowPane}
       data-window-page={props.windowPage}
       data-window-page-kind={windowPageKind(props.windowPage)}
+      data-top-row-history={flag(props.topRowControls.history)}
+      data-top-row-toggle={flag(props.topRowControls.toggle)}
+      data-top-row-update={flag(props.topRowControls.update)}
       class={[
         "app-frame",
         props.class,
         {
           "app-frame-sidebar-compact": props.compact,
+          "app-frame-sidebar-closed": layout.sidebarClosed() && !layout.narrowWindow(),
           "app-frame-edge": platform.appInfo() !== null,
+          "app-frame-edge-layout": platform.appInfo() !== null && (props.narrowEdge === true || !layout.narrowWindow()),
           "app-frame-with-server-rail": layout.serverRailVisible(),
           "app-frame-page-open": pageOpen(),
-          "app-frame-sidebar-hidden": props.sidebarHidden === true,
           "app-frame-platform-darwin": platform.appInfo()?.platform === "darwin",
         },
       ]}
       aria-hidden={props.hidden ? "true" : undefined}
-      style={`--left-panel-width: ${props.compact ? LEFT_PANEL_COMPACT : layout.leftPanelWidth()}px`}
+      style={`--left-panel-width: ${leftPanelWidth()}px`}
     >
-      {props.left}
-      <WorkspaceLeftPanelResizer />
-      <div
-        class="app-frame-panes server-connection-workspace"
-        inert={pageOpen()}
-        aria-hidden={pageOpen() ? "true" : undefined}
-      >
-        {props.connection}
-        <div class="server-connection-content" hidden={props.initialLoading && !props.blockedServer}>
-          <Show when={props.blockedServer} keyed fallback={props.children}>
-            {(server) => <RemoteCompatibilityScreen server={server} onRetry={() => props.onRetryServer(server.id)} />}
-          </Show>
+      <Show when={!props.empty} fallback={props.empty}>
+        {props.left}
+        <Show when={!fullScreen()}>
+          <WorkspaceLeftPanelResizer />
+        </Show>
+        <div
+          class="app-frame-panes server-connection-workspace"
+          data-page-loading={flag(props.pageLoading === true)}
+          data-loading-cover={flag(props.loadingCover === true)}
+          aria-hidden={pageOpen() ? "true" : undefined}
+        >
+          {props.connection}
+          <div class="server-connection-content" hidden={props.initialLoading && !props.blockedServer}>
+            <Show when={paywallView()} fallback={blockedContent()}>
+              {(view) => <ServerPaywallScreen server={view().server} paywall={view().paywall} />}
+            </Show>
+          </div>
         </div>
-      </div>
-      <Show when={pageOpen()}>
-        <div class="conversation-panel window-page">{props.page}</div>
+        <Show when={pageOpen()}>
+          <div class="conversation-panel window-page">{props.page}</div>
+        </Show>
       </Show>
       {props.after}
     </div>

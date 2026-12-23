@@ -1,6 +1,3 @@
-// Frozen payloads for the additive agent-profile-generation capability. These bounds and keys
-// belong to its first wire version except for this fork's expanded agent description bound.
-// Long descriptions require a matching fork client and host.
 import { isDynamicRecord, isString } from "../runtime-values";
 import { isUuidV4 } from "../validation";
 import { decodeTeamProtocolV4BaseHttpResponse, type TeamProtocolV4BaseJsonObject } from "./v4-base";
@@ -17,7 +14,7 @@ export function decodeProfileV4Draft(value: unknown, complete: boolean): TeamPro
     !isDynamicRecord(value) ||
     !bounded(value.name, 80) ||
     !bounded(value.title, 120) ||
-    !bounded(value.description, 16_000) ||
+    !bounded(value.description, 2_000) ||
     (complete && (!value.name.trim() || !value.description.trim())) ||
     !isString(value.avatarSeed) ||
     !/^[a-z0-9:-]{1,128}$/u.test(value.avatarSeed) ||
@@ -67,7 +64,6 @@ export function decodeProfileV4Request(generate: boolean, value: unknown): TeamP
 export function decodeProfileV4Response(generate: boolean, value: unknown): TeamProtocolV4BaseJsonObject {
   if (generate) return decodeProfileV4Draft(value, true);
   if (!isDynamicRecord(value)) throw new Error("Invalid profile v4 response.");
-  // Agent and sidebar fields retain their already frozen v1 representations and projections.
   return {
     agent: decodeTeamProtocolV4BaseHttpResponse("PATCH", "/v1/agents/profile-saved", 200, value.agent),
     layout: decodeTeamProtocolV4BaseHttpResponse("GET", "/v1/sidebar-layout", 200, value.layout),
