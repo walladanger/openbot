@@ -150,8 +150,8 @@ the check fails and the last completed report stays on the PR.
 NorbiAI uses `claude-opus-5-6` through Claude Code CLI (`claude`) on the runner Mac, always at `high`
 effort.
 
-The [workflow](.github/workflows/norbiai-review.yml) loads the runner, the
-[review profile](.github/norbiai-review-prompt.md) and the applicable nested `AGENTS.md` files from one
+The [workflow](https://github.com/nightly-labs/openbot/blob/main/.github/workflows/norbiai-review.yml) loads the runner, the
+[review profile](https://github.com/nightly-labs/openbot/blob/main/.github/norbiai-review-prompt.md) and the applicable nested `AGENTS.md` files from one
 commit. Automatic reviews use the PR base commit. Reviews requested in a comment use the default
 branch commit that triggered the workflow. The PR base still determines the full diff.
 Bun uses an empty config, `--no-env-file` and `--no-install`.
