@@ -130,6 +130,8 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "صف ما تفعله هذه القناة",
   "mobile.channel.form.instructions": "التعليمات",
   "mobile.channel.form.instructionsPlaceholder": "على ماذا ستعمل هذه القناة؟",
+  "mobile.channel.form.instructionsTooLong": "اختصر تعليمات القناة قبل حفظ إعداد التقارير المحدد.",
+  "mobile.channel.form.verbosity": "مستوى تفصيل الردود",
   "mobile.channel.form.agents": "الوكلاء",
   "mobile.channel.form.noAgents": "لا وكلاء على هذا الخادم.",
   "mobile.channel.form.removeUnavailable": "إزالة الوكيل غير المتاح",

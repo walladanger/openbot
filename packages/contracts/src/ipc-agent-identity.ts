@@ -151,7 +151,7 @@ function hasAgentModelOptionFields(value: DynamicRecord): boolean {
   return (
     isAgentModel(value.id) &&
     isBoundedString(value.name, INPUT_LIMITS.modelName) &&
-    isBoundedString(value.description, INPUT_LIMITS.agentDescription) &&
+    isBoundedString(value.description, INPUT_LIMITS.modelDescription) &&
     isReasoningEffort(value.defaultReasoningEffort) &&
     Array.isArray(value.supportedReasoningEfforts) &&
     value.supportedReasoningEfforts.every(isReasoningEffort) &&

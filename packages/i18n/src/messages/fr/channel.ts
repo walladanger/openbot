@@ -127,6 +127,7 @@ export const messages = {
   "channel.form.instructionsLabel": "Instructions du canal",
   "channel.form.instructionsResize": "Redimensionner les instructions",
   "channel.form.instructionsPlaceholder": "Sur quoi ce canal va-t-il travailler ?",
+  "channel.form.verbosity": "Verbosité des réponses",
   "channel.members.title": "Membres",
   "channel.members.unavailable": "Membre indisponible {id}",
   "channel.members.isLead": "{name} est le responsable du canal",

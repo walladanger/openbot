@@ -18,7 +18,7 @@ export interface ChannelRetry {
 }
 export const CHANNEL_TASK_CANCEL_CAPABILITY = "channel-task-cancel-v1";
 export const SIGNED_OUT_CHANNEL_MEMBER_ID = "local";
-export const CHANNEL_PARALLEL_LIMIT = 2;
+export const CHANNEL_PARALLEL_LIMIT = 5;
 export const CHANNEL_PARALLEL_LIMIT_MAX = 8;
 export const CHANNEL_PARALLEL_LIMIT_CAPABILITY = "channel-parallel-limit-v1";
 
@@ -300,7 +300,7 @@ function readableBrowser(channel: DynamicRecord | undefined): DynamicRecord | un
 
 export function isChannelDraft(
   value: unknown,
-  instructionsLimit: number = INPUT_LIMITS.agentDescription,
+  instructionsLimit: number = INPUT_LIMITS.channelInstructions,
 ): value is ChannelDraft {
   return (
     isDynamicRecord(value) &&

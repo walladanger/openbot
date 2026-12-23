@@ -109,6 +109,8 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "이 채널이 하는 일을 설명해 주세요",
   "mobile.channel.form.instructions": "지침",
   "mobile.channel.form.instructionsPlaceholder": "이 채널에서 어떤 일을 할까요?",
+  "mobile.channel.form.instructionsTooLong": "선택한 보고 프리셋을 저장하기 전에 채널 지침을 줄이세요.",
+  "mobile.channel.form.verbosity": "응답 상세도",
   "mobile.channel.form.agents": "에이전트",
   "mobile.channel.form.noAgents": "이 서버에 에이전트가 없어요.",
   "mobile.channel.form.removeUnavailable": "사용할 수 없는 에이전트 제거",

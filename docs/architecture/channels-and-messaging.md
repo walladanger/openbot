@@ -398,7 +398,7 @@ request is queued, running or waiting: another task made it post the same answer
 that root task is completed, a call is refused too, and the refusal gives the member's answer and the id of
 that task, because the caller's packet leaves the answer out. A call with that id in `dependencies` starts
 a later step, such as a deploy after a merge (#36362). After the member has completed such a step, more
-steps need no id. The packet of the step tells the member not to write its earlier answer again. The limit is eight automatic assignments per root request and, by default, two active assignments
+steps need no id. The packet of the step tells the member not to write its earlier answer again. The limit is eight automatic assignments per root request and, by default, five active assignments (this fork; upstream uses two)
 per channel (`CHANNEL_PARALLEL_LIMIT`). A person who can chat with every member sets 1 to 8 for one
 channel in Channel settings > Agents at once (command `set-parallel-limit`, stored as
 `parallelLimit`). A higher limit starts queued work at once; a lower limit lets running work finish.

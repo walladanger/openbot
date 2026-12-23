@@ -124,6 +124,7 @@ export const messages = {
   "channel.form.instructionsLabel": "頻道的指令",
   "channel.form.instructionsResize": "調整指令大小",
   "channel.form.instructionsPlaceholder": "此頻道將處理什麼工作？",
+  "channel.form.verbosity": "回覆詳細程度",
   "channel.members.title": "成員",
   "channel.members.unavailable": "成員 {id}（不可用）",
   "channel.members.isLead": "{name}是頻道負責人",

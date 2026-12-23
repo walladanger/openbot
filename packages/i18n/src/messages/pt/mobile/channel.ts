@@ -111,6 +111,9 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "Descreva o que este canal faz",
   "mobile.channel.form.instructions": "Instruções",
   "mobile.channel.form.instructionsPlaceholder": "No que este canal vai trabalhar?",
+  "mobile.channel.form.instructionsTooLong":
+    "Reduza as instruções do canal antes de salvar o preset de relatórios selecionado.",
+  "mobile.channel.form.verbosity": "Verbosidade das respostas",
   "mobile.channel.form.agents": "Agentes",
   "mobile.channel.form.noAgents": "Nenhum agente neste servidor.",
   "mobile.channel.form.removeUnavailable": "Remover agente indisponível",

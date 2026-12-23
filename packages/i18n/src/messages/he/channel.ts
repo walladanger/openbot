@@ -125,6 +125,7 @@ export const messages = {
   "channel.form.instructionsLabel": "הנחיות הערוץ",
   "channel.form.instructionsResize": "שינוי גודל ההנחיות",
   "channel.form.instructionsPlaceholder": "על מה הערוץ הזה יעבוד?",
+  "channel.form.verbosity": "רמת פירוט התשובות",
   "channel.members.title": "חברים",
   "channel.members.unavailable": "חבר לא זמין {id}",
   "channel.members.isLead": "{name} הוא מוביל הערוץ",

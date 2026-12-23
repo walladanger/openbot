@@ -110,6 +110,9 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "Jelaskan fungsi saluran ini",
   "mobile.channel.form.instructions": "Instruksi",
   "mobile.channel.form.instructionsPlaceholder": "Apa yang akan dikerjakan di saluran ini?",
+  "mobile.channel.form.instructionsTooLong":
+    "Persingkat instruksi saluran sebelum menyimpan preset pelaporan yang dipilih.",
+  "mobile.channel.form.verbosity": "Tingkat detail balasan",
   "mobile.channel.form.agents": "Agen",
   "mobile.channel.form.noAgents": "Tidak ada agen di server ini.",
   "mobile.channel.form.removeUnavailable": "Hapus agen yang tidak tersedia",

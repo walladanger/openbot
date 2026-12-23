@@ -119,6 +119,7 @@ export const messages = {
   "channel.form.instructionsLabel": "คำสั่งของช่อง",
   "channel.form.instructionsResize": "ปรับขนาดคำสั่ง",
   "channel.form.instructionsPlaceholder": "ช่องนี้จะทำงานอะไร",
+  "channel.form.verbosity": "ระดับรายละเอียดของคำตอบ",
   "channel.members.title": "สมาชิก",
   "channel.members.unavailable": "สมาชิกที่ใช้งานไม่ได้ {id}",
   "channel.members.isLead": "{name} เป็นหัวหน้าช่อง",

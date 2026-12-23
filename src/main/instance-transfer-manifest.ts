@@ -151,7 +151,7 @@ const Channel = Schema.Struct({
   key: name(INPUT_LIMITS.identifier),
   name: name(INPUT_LIMITS.agentName),
   title: text(INPUT_LIMITS.agentTitle),
-  instructions: text(INPUT_LIMITS.agentDescription),
+  instructions: text(INPUT_LIMITS.channelInstructions),
   members: Schema.Array(Key).check(Schema.isMaxLength(INPUT_LIMITS.hostAgents)),
   lead: Schema.NullOr(Key),
   isolated: Schema.optionalKey(Schema.Boolean),

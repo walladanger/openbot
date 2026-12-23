@@ -123,6 +123,7 @@ export const messages = {
   "channel.form.instructionsLabel": "频道的指令",
   "channel.form.instructionsResize": "调整指令大小",
   "channel.form.instructionsPlaceholder": "此频道将处理什么工作？",
+  "channel.form.verbosity": "回复详细程度",
   "channel.members.title": "成员",
   "channel.members.unavailable": "成员 {id}（不可用）",
   "channel.members.isLead": "{name}是频道负责人",

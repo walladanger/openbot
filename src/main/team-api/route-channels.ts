@@ -459,8 +459,8 @@ function restoreOmittedMembers(
 }
 
 function peerInstructions(text: string): string {
-  if (text.length <= INPUT_LIMITS.agentDescription) return text;
-  const cut = text.slice(0, INPUT_LIMITS.agentDescription);
+  if (text.length <= INPUT_LIMITS.channelInstructions) return text;
+  const cut = text.slice(0, INPUT_LIMITS.channelInstructions);
   return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
 
@@ -472,7 +472,7 @@ export function peerChannel<T extends { instructions: string }>(channel: T): T {
 function keepLongInstructions(input: ChannelCommand, channels: ChannelService): ChannelCommand {
   if (input.type !== "save" || !channels.store.exists(input.channelId)) return input;
   const stored = channels.store.get(input.channelId).instructions;
-  if (stored.length <= INPUT_LIMITS.agentDescription || input.draft.instructions !== peerInstructions(stored))
+  if (stored.length <= INPUT_LIMITS.channelInstructions || input.draft.instructions !== peerInstructions(stored))
     return input;
   return { ...input, draft: { ...input.draft, instructions: stored } };
 }

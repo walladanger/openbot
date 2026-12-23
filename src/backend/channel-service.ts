@@ -785,7 +785,7 @@ export class ChannelService {
       if (!existing && command.update)
         return yield* channelFailure(new Error(sourceText("error.backend.channelNotFound")));
       if (
-        command.draft.instructions.length > INPUT_LIMITS.agentDescription &&
+        command.draft.instructions.length > INPUT_LIMITS.channelInstructions &&
         command.draft.instructions !== existing?.instructions
       )
         return yield* channelFailure(new Error(sourceText("error.backend.channelInstructionsTooLong")));

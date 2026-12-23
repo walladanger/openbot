@@ -142,6 +142,7 @@ export const messages = {
   "channel.form.instructionsLabel": "تعليمات القناة",
   "channel.form.instructionsResize": "تغيير حجم التعليمات",
   "channel.form.instructionsPlaceholder": "على ماذا ستعمل هذه القناة؟",
+  "channel.form.verbosity": "مستوى تفصيل الردود",
   "channel.members.title": "الأعضاء",
   "channel.members.unavailable": "عضو غير متاح {id}",
   "channel.members.isLead": "{name} هو قائد القناة",

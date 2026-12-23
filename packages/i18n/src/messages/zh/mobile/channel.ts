@@ -109,6 +109,8 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "描述此频道的用途",
   "mobile.channel.form.instructions": "频道指令",
   "mobile.channel.form.instructionsPlaceholder": "此频道要处理什么？",
+  "mobile.channel.form.instructionsTooLong": "保存所选报告预设前请先缩短频道指令。",
+  "mobile.channel.form.verbosity": "回复详细程度",
   "mobile.channel.form.agents": "智能体",
   "mobile.channel.form.noAgents": "此服务器上没有智能体。",
   "mobile.channel.form.removeUnavailable": "移除不可用的智能体",

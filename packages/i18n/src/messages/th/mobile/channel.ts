@@ -107,6 +107,8 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "อธิบายว่าช่องนี้ทำอะไร",
   "mobile.channel.form.instructions": "คำสั่ง",
   "mobile.channel.form.instructionsPlaceholder": "ช่องนี้จะทำงานเรื่องอะไร",
+  "mobile.channel.form.instructionsTooLong": "ย่อคำสั่งของช่องให้สั้นลงก่อนบันทึกค่าการรายงานที่เลือก",
+  "mobile.channel.form.verbosity": "ระดับรายละเอียดของคำตอบ",
   "mobile.channel.form.agents": "เอเจนต์",
   "mobile.channel.form.noAgents": "ไม่มีเอเจนต์บนเซิร์ฟเวอร์นี้",
   "mobile.channel.form.removeUnavailable": "นำเอเจนต์ที่ใช้ไม่ได้ออก",

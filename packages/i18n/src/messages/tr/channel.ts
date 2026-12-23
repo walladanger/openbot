@@ -126,6 +126,7 @@ export const messages = {
   "channel.form.instructionsLabel": "Kanalın talimatları",
   "channel.form.instructionsResize": "Talimatları yeniden boyutlandır",
   "channel.form.instructionsPlaceholder": "Bu kanalda hangi işler yapılacak?",
+  "channel.form.verbosity": "Yanıt ayrıntısı",
   "channel.members.title": "Üyeler",
   "channel.members.unavailable": "Ulaşılamayan üye {id}",
   "channel.members.isLead": "{name} kanal lideri",

@@ -110,6 +110,8 @@ export const messages = {
   "mobile.channel.form.titlePlaceholder": "描述此頻道的用途",
   "mobile.channel.form.instructions": "頻道指令",
   "mobile.channel.form.instructionsPlaceholder": "此頻道要處理什麼？",
+  "mobile.channel.form.instructionsTooLong": "儲存所選回報預設前，請先縮短頻道指令。",
+  "mobile.channel.form.verbosity": "回覆詳細程度",
   "mobile.channel.form.agents": "智慧體",
   "mobile.channel.form.noAgents": "此伺服器上沒有智慧體。",
   "mobile.channel.form.removeUnavailable": "移除不可用的智慧體",

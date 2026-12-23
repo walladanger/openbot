@@ -125,6 +125,7 @@ export const messages = {
   "channel.form.instructionsLabel": "Instruksi saluran",
   "channel.form.instructionsResize": "Ubah ukuran area instruksi",
   "channel.form.instructionsPlaceholder": "Apa yang akan dikerjakan di saluran ini?",
+  "channel.form.verbosity": "Tingkat detail balasan",
   "channel.members.title": "Anggota",
   "channel.members.unavailable": "Anggota {id} tidak tersedia",
   "channel.members.isLead": "{name} adalah pemimpin saluran",

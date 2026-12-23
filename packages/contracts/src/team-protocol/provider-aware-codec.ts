@@ -459,7 +459,7 @@ function isProviderAwareBotSummary(
     isProviderAwareIdentifier(value.id) &&
     isProviderAwareBoundedString(value.name, 80) &&
     isProviderAwareBoundedString(value.title, 120) &&
-    isProviderAwareBoundedString(value.description, 2_000) &&
+    isProviderAwareBoundedString(value.description, 16_000) &&
     isBoolean(value.notifications) &&
     isProfileProvider(profile.providers, value.provider) &&
     isString(value.model) &&
@@ -2219,7 +2219,7 @@ function validateTeamProtocolProviderAwareHttpRequest(
     case "POST agents":
       valid =
         isProviderAwareLimitedString(value.name, 80) &&
-        isProviderAwareBoundedString(value.description, 2_000) &&
+        isProviderAwareBoundedString(value.description, 16_000) &&
         isString(value.avatarSeed) &&
         (value.avatarHue === null ||
           isProviderAwareOneOf([0, 30, 55, 100, 150, 185, 215, 245, 280, 320], value.avatarHue)) &&
@@ -2883,7 +2883,7 @@ function isProviderAwareBotUpdate(profile: ProviderAwareProfile, value: TeamProt
   return (
     (value.name === undefined || isProviderAwareBoundedString(value.name, 80)) &&
     (value.title === undefined || isProviderAwareBoundedString(value.title, 120)) &&
-    (value.description === undefined || isProviderAwareBoundedString(value.description, 2_000)) &&
+    (value.description === undefined || isProviderAwareBoundedString(value.description, 16_000)) &&
     (value.notifications === undefined || isBoolean(value.notifications)) &&
     (value.provider === undefined || isProfileProvider(profile.providers, value.provider)) &&
     (value.model === undefined || isProviderAwareBoundedString(value.model, 160)) &&
