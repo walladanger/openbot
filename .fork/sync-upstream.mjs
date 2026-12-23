@@ -117,6 +117,10 @@ if (config.postSync) {
   execFileSync(config.postSync[0], config.postSync.slice(1), { cwd: root, stdio: "inherit" });
 }
 
+// 7. Point doc links at upstream where they lead to files this repo leaves out.
+const fixLinks = path.join(root, ".fork", "fix-doc-links.mjs");
+if (fs.existsSync(fixLinks)) execFileSync(process.execPath, [fixLinks], { cwd: root, stdio: "inherit" });
+
 fs.rmSync(tmp, { recursive: true, force: true });
 git(["add", "-A"]);
 const changed = git(["diff", "--cached", "--name-only"]).split("\n").filter(Boolean).length;
