@@ -20,8 +20,7 @@ on:
         default: main
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: upstream-sync
@@ -31,6 +30,10 @@ jobs:
   sync:
     if: github.repository_owner == 'walladanger'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
     env:
       BASE: main
       SYNC: upstream-sync
@@ -54,7 +57,9 @@ jobs:
 
       - name: Rebuild from upstream
         id: sync
-        run: node .fork/sync-upstream.mjs --ref "${{ inputs.ref || 'main' }}"
+        env:
+          REF: ${{ inputs.ref || 'main' }}
+        run: node .fork/sync-upstream.mjs --ref "$REF"
 
       - name: Check the result
         id: check
@@ -67,12 +72,14 @@ jobs:
 
       - name: Push and open the pull request
         if: steps.sync.outputs.changed != '0'
+        env:
+          short: ${{ steps.sync.outputs.short }}
+          version: ${{ steps.sync.outputs.version }}
+          check_outcome: ${{ steps.check.outcome }}
         run: |
-          short="${{ steps.sync.outputs.short }}"
-          version="${{ steps.sync.outputs.version }}"
           git commit -q -m "chore: sync upstream OpenBot ${version} (${short})"
           git push --force origin "HEAD:refs/heads/$SYNC"
-          if [ "${{ steps.check.outcome }}" = "success" ]; then
+          if [ "$check_outcome" = "success" ]; then
             result="Install and the check in .fork/config.json passed."
           else
             result="**The install or the check in .fork/config.json failed.** See the run log before merging."
@@ -93,4 +100,6 @@ jobs:
 
       - name: Nothing to do
         if: steps.sync.outputs.changed == '0'
-        run: echo "Already matches upstream ${{ steps.sync.outputs.short }}."
+        env:
+          short: ${{ steps.sync.outputs.short }}
+        run: echo "Already matches upstream $short."
