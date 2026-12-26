@@ -156,6 +156,13 @@ interface ClientEvents {
 }
 
 /** Owns Pi's native sessions. The database owns OpenBot history and agent identity. */
+const PI_THINKING_EFFORTS = new Set(["medium", "high", "xhigh", "max", "ultra"]);
+
+/** True when the stored effort asks for thinking. The default low, and none, stay off. */
+export function piThinkingRequested(effort: string): boolean {
+  return PI_THINKING_EFFORTS.has(effort);
+}
+
 export class PiAgentClient extends EventEmitter<ClientEvents> implements AgentClient {
   readonly contextCompaction = "request";
   readonly provider: "pi" | KeyOnlyProviderId;
@@ -633,7 +640,9 @@ export class PiAgentClient extends EventEmitter<ClientEvents> implements AgentCl
       });
     }
     const effort = getString(params, "effort") ?? getString(params, "reasoningEffort");
-    if (effort) yield* thread.rpc.request({ type: "set_thinking_level", level: effort === "none" ? "off" : effort });
+    // The product default is low. Sending it turns thinking on for a plain chat. Send a level only
+    // when the stored effort asks for more than that.
+    if (effort && piThinkingRequested(effort)) yield* thread.rpc.request({ type: "set_thinking_level", level: effort });
   });
 
   readonly #prompt = Effect.fn("PiAgentClient.prompt")(function* (
