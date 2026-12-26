@@ -7,6 +7,8 @@ export const messages = {
   "mcp.connect.notConnected": "연결 안 됨",
   "mcp.connect.close": "{name} 연결 닫기",
   "mcp.connect.getKey": "키 발급받기",
+  "mcp.connect.useKey": "대신 API 키 사용",
+  "mcp.connect.useSignIn": "대신 로그인",
   "mcp.connect.keyDescription":
     "{name} 계정의 인증 정보를 붙여넣으세요. OpenBot이 이 정보로 연결하고 {host}에 보관해요.",
   "mcp.connect.thisComputer": "이 컴퓨터",
@@ -26,8 +28,13 @@ export const messages = {
   "mcp.signIn.waiting": "브라우저를 기다리는 중…",
   "mcp.signIn.continue": "{name}(으)로 계속",
   "mcp.signIn.pageDescription": "이 페이지는 {host}의 브라우저에서 열려 있어요. 여기에서 로그인하세요.",
-  "mcp.server.loadFailed": "MCP 서버를 불러오지 못했어요.",
+  "mcp.signIn.copyHint": "페이지가 열리지 않으면 링크를 복사해 다른 브라우저에서 여세요.",
+  "mcp.signIn.copyLink": "링크 복사",
+  "mcp.signIn.pasteHint":
+    "다른 기기에서 로그인했다면 마지막에 그 브라우저에 표시된 주소를 복사해 여기에 붙여 넣으세요.",
   "mcp.test.connected": { other: "연결됨 · 도구 {count}개" },
+  "mcp.test.noTools":
+    "연결됐지만 서버에 도구가 없어요. 서비스 자체 설정에서 켜진 도구를 확인한 다음 다시 테스트하세요.",
   "mcp.status.testing": "테스트 중…",
   "mcp.status.failed": "실패",
   "mcp.status.enabled": "사용 중",
@@ -35,6 +42,7 @@ export const messages = {
   "mcp.status.signedIn": "로그인됨",
   "mcp.status.signingIn": "로그인 중…",
   "mcp.status.signInNeeded": "로그인 필요",
+  "mcp.status.signInAppNeeded": "로그인 앱 필요",
   "mcp.status.refused": "거부됨",
   "mcp.status.checkUrl": "URL을 확인하세요",
   "mcp.status.noAnswer": "응답 없음",
@@ -51,12 +59,6 @@ export const messages = {
   "mcp.panel.noAnswer": "해당 서버가 응답하지 않았어요.",
   "mcp.panel.connectTitle": "사용자 지정 MCP 연결",
   "mcp.panel.editTitle": "MCP 서버 편집",
-  "mcp.panel.changesNotSaved": "변경 사항이 저장되지 않았어요",
-  "mcp.panel.title": "MCP 서버",
-  "mcp.panel.description":
-    "Model Context Protocol 서버는 이 서버의 에이전트에게 추가 도구를 제공해요. Claude와 Codex 에이전트는 이 목록에 있는 서버만 사용하고, OpenCode와 Grok 에이전트는 자체 설정 파일에서도 서버를 시작할 수 있어요.",
-  "mcp.panel.connectCustom": "사용자 지정 MCP 연결",
-  "mcp.panel.empty": "아직 MCP 서버가 없어요.",
   "mcp.panel.enable": "{name} 사용",
   "mcp.panel.detailsTitle": "세부 정보",
   "mcp.panel.detailsDescription": "서버 이름을 정하고 OpenBot이 연결하는 방식을 선택하세요.",
@@ -68,6 +70,8 @@ export const messages = {
   "mcp.panel.commandDescription":
     "프로그램만 입력하세요. 이 필드는 명령줄로 해석되지 않으므로 serve-sqlite 같은 단어는 아래 인수에 입력하세요.",
   "mcp.panel.arguments": "인수",
+  "mcp.panel.argumentsDescription":
+    "인수는 한 줄에 하나씩 입력하세요. 예를 들어 -y는 한 줄에, 패키지 이름은 다음 줄에 입력해요. 공백이 있는 폴더 경로는 한 줄에 그대로 두세요.",
   "mcp.panel.addArgument": "인수 추가",
   "mcp.panel.argument": "인수 {position}",
   "mcp.panel.removeArgument": "인수 {position} 삭제",
@@ -94,26 +98,24 @@ export const messages = {
   "mcp.panel.key": "키",
   "mcp.panel.value": "값",
   "mcp.panel.testTitle": "테스트",
-  "mcp.panel.testDescription":
-    "이 설정으로 한 번 연결해 제공하는 도구를 알려줘요. 아무것도 저장되거나 보관되지 않아요.",
+  "mcp.panel.testDescription": "이 설정으로 한 번 연결해 제공하는 도구를 알려줘요. 서버 설정은 저장되지 않아요.",
   "mcp.panel.testConnection": "연결 테스트",
   "mcp.panel.notTested": "아직 테스트하지 않았어요.",
-  "mcp.panel.removeTitle": "{name}을(를) 삭제할까요?",
-  "mcp.panel.removeDescription": "이 서버의 도구가 더 이상 에이전트에게 제공되지 않아요. 구성은 저장되지 않아요.",
-  "mcp.panel.removeConfirm": "MCP 서버 삭제",
-  "mcp.panel.actionsFor": "{name} 작업",
-  "mcp.panel.testUnavailable": "여기에서는 이 서버를 테스트할 수 없어요.",
   "mcp.panel.signIn": "로그인",
   "mcp.panel.signOut": "로그아웃",
+  "mcp.panel.alreadySignedIn":
+    "OpenBot이 이미 {name}에 로그인되어 있어요. 다시 로그인하려면 “로그아웃”을 선택한 다음 “로그인”을 선택하세요.",
   "mcp.panel.cancelSignIn": "로그인 취소",
+  "mcp.panel.useAddress": "이 주소 사용",
   "mcp.panel.signInTo": "{name}에 로그인",
-  "mcp.panel.cancelSignInTo": "{name} 로그인 취소",
+  "mcp.panel.noSignInNeeded": "{name}은(는) 로그인이 필요 없어요. 지금 그대로 작동해요.",
   "mcp.panel.signInWaiting": {
     other: "브라우저에서 로그인을 완료하세요. OpenBot은 {count}분 후 대기를 중지해요.",
   },
   "mcp.panel.signInWaitingOn": {
     other: "{host}에서 로그인 페이지를 여는 중이에요. OpenBot은 {count}분 후 대기를 중지해요.",
   },
+  "mcp.panel.addSignInApp": "로그인 앱 추가",
   "mcp.panel.appTitle": "로그인 앱",
   "mcp.panel.appDescription":
     "서버 제공자에 직접 등록한 OAuth 앱을 사용하세요. 서버가 OpenBot을 직접 등록할 수 없을 때 OpenBot이 이 앱을 사용해요. 비워 두면 OpenBot이 등록해요.",
@@ -139,12 +141,13 @@ export const messages = {
   "mcp.panel.appSaved": "앱이 저장되었어요. 로그인해서 사용하세요.",
   "mcp.panel.appRemoved": "앱이 삭제되었어요.",
   "mcp.signIn.relayDescription":
-    "로그인 페이지가 {page}에 있는지 확인한 다음 브라우저에서 여세요. 완료하면 OpenBot이 로그인 정보를 {host}로 보내요.",
+    "브라우저에서 {page}에 로그인하세요. 완료하면 OpenBot이 로그인 정보를 {host}로 보내요.",
   "mcp.signIn.relayOpenDescription":
-    "브라우저에서 {page}의 로그인 페이지를 여세요. 완료하면 브라우저에 표시되는 주소를 여기에 붙여넣으세요. 그러면 OpenBot이 로그인 정보를 {host}로 보내요.",
+    "브라우저에서 {page}에 로그인하세요. 완료하면 브라우저에 표시되는 주소를 여기에 붙여넣으세요. 그러면 OpenBot이 로그인 정보를 {host}로 보내요.",
   "mcp.signIn.relayDeviceDescription":
-    "로그인 페이지가 {page}에 있는지 확인한 다음 브라우저에서 열어 그곳에서 완료하세요. {host}가 로그인을 자동으로 인식해요.",
+    "브라우저에서 {page}에 로그인하고 그곳에서 완료하세요. {host}가 로그인을 자동으로 인식해요.",
   "mcp.signIn.relayOpen": "로그인 페이지 열기",
+  "mcp.signIn.relayCopy": "링크 복사",
   "mcp.signIn.relayPasteHint":
     "브라우저가 OpenBot으로 돌아오지 않으면 브라우저에 표시되는 주소를 복사해 여기에 붙여넣으세요.",
   "mcp.signIn.relayPasteRequired":
@@ -153,4 +156,22 @@ export const messages = {
   "mcp.signIn.relaySend": "보내기",
   "mcp.panel.callbackUrlRelayed":
     "로그인 페이지는 브라우저에서 열리고, 컴퓨터의 OpenBot이 로그인 정보를 {host}로 보내요. 이 URL을 그대로 앱의 허용된 리디렉션 URL에 추가하세요.",
+  "mcp.installLink.title": "링크로 MCP 서버 추가",
+  "mcp.installLink.refusedTitle": "OpenBot이 이 MCP 링크를 사용할 수 없습니다",
+  "mcp.installLink.description":
+    "OpenBot 외부의 앱이 이 링크를 보냈습니다. OpenBot이 양식을 채웁니다. 값을 확인하고 저장을 선택하기 전까지는 아무것도 저장하지 않습니다.",
+  "mcp.installLink.noServer":
+    "내 OpenBot 서버에서 MCP 서버를 추가할 수 없습니다. 서버 관리자에게 접근 권한을 요청하세요.",
+  "mcp.installLink.server": "추가할 서버",
+  "mcp.installLink.noticeTitle": "이 값은 링크에서 왔습니다",
+  "mcp.installLink.notice":
+    "OpenBot 외부의 앱이 이 이름과 주소를 보냈습니다. 저장하기 전에 확인하세요. 신뢰하는 서버만 추가하세요.",
+  "mcp.installLink.refused.config": "링크가 손상되었거나 불완전합니다.",
+  "mcp.installLink.refused.name": "링크의 이름이 없거나 너무 길거나 OpenBot이 이미 사용 중입니다.",
+  "mcp.installLink.refused.stdio":
+    "이 링크는 OpenBot에 명령 실행을 요청합니다. OpenBot은 링크로 HTTP MCP 서버만 추가합니다.",
+  "mcp.installLink.refused.transport": "이 서버는 SSE를 사용합니다. OpenBot은 Streamable HTTP MCP 서버에만 연결합니다.",
+  "mcp.installLink.refused.credentials":
+    "링크에 헤더나 환경 변수가 있습니다. OpenBot은 링크에서 키를 받지 않습니다. 서버는 로그인을 사용해야 합니다.",
+  "mcp.installLink.refused.url": "링크의 서버 주소가 올바른 http 또는 https 주소가 아닙니다.",
 } as const satisfies PartialTranslation<typeof source>;

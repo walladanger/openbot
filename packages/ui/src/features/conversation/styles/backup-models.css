@@ -39,6 +39,7 @@
 
 .backup-models-list {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   margin: 0;
   padding: 0;
@@ -50,7 +51,8 @@
   min-height: 40px;
   align-items: center;
   gap: var(--openbot-space-2);
-  padding: var(--openbot-space-1) var(--openbot-space-2) var(--openbot-space-1) var(--openbot-space-3);
+  padding-block: var(--openbot-space-1);
+  padding-inline: var(--openbot-space-3) var(--openbot-space-2);
 }
 
 .backup-models-number {
@@ -70,11 +72,10 @@
 }
 
 .backup-models-name {
-  overflow: hidden;
   color: var(--openbot-text-primary);
   font-size: var(--openbot-text-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: var(--openbot-leading-sm);
+  overflow-wrap: anywhere;
 }
 
 .backup-models-state {
@@ -83,7 +84,6 @@
   line-height: var(--openbot-leading-sm);
 }
 
-/* The same dimming the provider picker uses for an unavailable provider. */
 .backup-models-row:not([data-state="ready"]) .backup-model-logo svg {
   opacity: 0.44;
 }
@@ -93,27 +93,67 @@
   text-decoration: line-through;
 }
 
+.backup-models-row[data-picker] .backup-models-state {
+  padding-inline-start: var(--openbot-space-1);
+}
+
+.backup-models-row[data-picker] .provider-model-field-label {
+  display: none;
+}
+
+.provider-model-popover.backup-model-popover {
+  width: 340px;
+}
+
+.backup-models-row[data-picker] .provider-model-trigger-field {
+  justify-content: flex-start;
+  height: auto;
+  min-height: 40px;
+  padding-block: var(--openbot-space-1);
+  padding-inline: var(--openbot-space-1) var(--openbot-space-2);
+  background: transparent;
+}
+
+.backup-models-row[data-picker] .provider-model-trigger-name {
+  color: var(--openbot-text-primary);
+}
+
+.backup-models-row[data-picker] .provider-model-trigger-value {
+  display: grid;
+  flex: 1;
+  max-width: none;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--openbot-space-2);
+  row-gap: 0;
+  margin-inline-start: 0;
+  text-align: start;
+}
+
+.backup-models-row[data-picker] .provider-model-trigger-value .ui-swap {
+  overflow: hidden;
+}
+
+.backup-models-row[data-picker] .provider-model-trigger-mark {
+  grid-row: span 2;
+}
+
+.backup-models-row[data-picker] .provider-model-trigger-effort {
+  grid-column: 2;
+  font-size: var(--openbot-text-sm);
+}
+
+.backup-models-row[data-picker] .provider-model-trigger-effort::before {
+  display: none;
+}
+
 .backup-models-actions {
   display: inline-flex;
   flex: none;
 }
 
 .usage-limit-ask-card {
-  display: flex;
   max-width: 560px;
-  flex-direction: column;
-  gap: var(--openbot-space-3);
   margin: var(--openbot-space-4) 0 0;
-}
-
-.usage-limit-ask-body {
-  margin: 0;
-  color: var(--openbot-text-secondary);
-  font-size: var(--openbot-text-md);
-}
-
-.usage-limit-ask-select {
-  max-width: 320px;
 }
 
 .usage-limit-ask-remember {
@@ -129,10 +169,4 @@
   margin: 0;
   color: var(--openbot-danger);
   font-size: var(--openbot-text-sm);
-}
-
-.usage-limit-ask-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--openbot-space-2);
 }

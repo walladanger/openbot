@@ -1,3 +1,4 @@
+import { CHANNEL_ASSIGNMENT_LIMIT_ERROR } from "@openbot/contracts/ipc";
 import type { AgentMessage } from "@openbot/ui/data";
 import type { AwaitingReplyItem } from "@openbot/ui/features/conversation/AwaitingReplies";
 import { createSignal, onCleanup } from "solid-js";
@@ -12,14 +13,7 @@ import {
   StoryChannelConversation,
   CHANNEL_STORY_SALES as sales,
 } from "./channel-story-support";
-
-/*
- * A channel in the conversation view, as the app shows it. What is under test here is what the
- * reader sees: the coloured author name and the face beside the bubble that opens a run, the run of
- * messages that names its author once, the reader's own messages on the right and other members' with
- * their name, one activity row for every agent at work, and the blocks above the
- * composer. Compare with `Conversation/Conversation`: the two chats draw the same rows.
- */
+import { MANY_AGENTS } from "./marketplace-story-support";
 
 const meta = {
   title: "Conversation/Channel",
@@ -40,7 +34,6 @@ export const SeveralAuthors: Story = {
   },
 };
 
-/** One agent at work: the sentence has to read for a single name too. */
 export const OneWorker: Story = {
   args: {
     messages: messages.slice(0, 4),
@@ -49,7 +42,6 @@ export const OneWorker: Story = {
   },
 };
 
-/** Wrapped text, a long name, and an author whose profile is no longer available. */
 export const AuthorLayout: Story = {
   args: {
     messages: [
@@ -64,7 +56,6 @@ export const AuthorLayout: Story = {
   },
 };
 
-/** The plan of a member's run, as in an agent chat. */
 export const PlanCard: Story = {
   args: {
     activeTurnId: "turn-channel-plan",
@@ -113,12 +104,39 @@ const waitingSubtasks: AwaitingReplyItem[] = [
   { id: "task-sales", agent: sales, name: sales.name, state: "working", preview: "Check the sources in the notes" },
 ];
 
+const longSubtaskList: AwaitingReplyItem[] = [
+  ...Array.from({ length: 24 }, (_, index): AwaitingReplyItem => {
+    const agent = index % 2 === 0 ? research : sales;
+    return {
+      id: `task-replied-${index + 1}`,
+      agent,
+      name: agent.name,
+      state: "replied",
+      preview: `Check part ${index + 1} of the launch plan`,
+      detail: `${chief.name} reads it next`,
+    };
+  }),
+  { id: "task-working", agent: sales, name: sales.name, state: "working", preview: "Write the final launch post" },
+];
+
 const stoppedTask = (agentId: string, long = false) => ({
   id: `stopped-${agentId}`,
   ownerAgentId: agentId,
-  error: long
-    ? "The automatic assignment limit was reached. Continue or reassign this task. The source report still needs review before the team can complete the work."
-    : "The agent could not complete this task.",
+  instruction:
+    agentId === sales.id
+      ? "Check the sources in the notes and mark each claim that has no source"
+      : agentId === research.id
+        ? "Compare the three pricing pages and list what each one leaves out"
+        : "Draft the pricing section for the launch post",
+  ...(long
+    ? {
+        error: CHANNEL_ASSIGNMENT_LIMIT_ERROR,
+        runAgentIds: [
+          agentId,
+          ...[chief.id, sales.id, research.id].filter((id) => id !== agentId).slice(0, agentId === chief.id ? 1 : 2),
+        ],
+      }
+    : { error: "The agent could not complete this task." }),
 });
 
 const longHistory = (length: number): AgentMessage[] =>
@@ -137,12 +155,18 @@ const longHistory = (length: number): AgentMessage[] =>
     return { ...message, createdAt: createdAt.toISOString() };
   });
 
-/** Scroll the messages while the stopped task stays above the input. */
 export const StoppedTaskAboveComposer: Story = {
   args: { messages: longHistory(40), stopped: [stoppedTask(chief.id)] },
 };
 
-/** Resize the viewport to check the composer with several long stopped tasks. */
+export const StoppedAndRetrying: Story = {
+  args: { messages: longHistory(40), stopped: [stoppedTask(chief.id)], scheduled: true },
+};
+
+export const ScheduledRetries: Story = {
+  args: { messages: longHistory(40), stopped: [stoppedTask(chief.id), stoppedTask(sales.id)], scheduled: true },
+};
+
 export const StoppedTasks: Story = {
   args: {
     messages: longHistory(40),
@@ -150,7 +174,6 @@ export const StoppedTasks: Story = {
   },
 };
 
-/** An owner waits for its sub-tasks while another task is stopped: the two blocks stack. */
 export const WaitingSubtasksAboveStoppedTask: Story = {
   args: { messages: longHistory(40), awaiting: waitingSubtasks, stopped: [stoppedTask(sales.id)] },
 };
@@ -159,17 +182,16 @@ export const WaitingSubtasksAboveComposer: Story = {
   args: { messages: longHistory(40), awaiting: waitingSubtasks },
 };
 
-/** Five days of history, 120 messages: the scroll rail is on the right edge. */
+export const LongSubtaskList: Story = {
+  args: { messages: longHistory(40), awaiting: longSubtaskList },
+};
+
 export const LongHistory: Story = {
   args: { messages: longHistory(120) },
 };
 
 const streamSentence = "I am still checking the launch plan and adding each finding to this reply. ";
 
-/**
- * A reply that grows for as long as the story is open, under a history that is long enough to scroll.
- * The reader can scroll up while an agent works. `scripts/chat-scroll-streaming-e2e.ts` drives it.
- */
 function StreamingWhileReadingHistoryChannel(props: { args: ChannelStoryProps; history: AgentMessage[] }) {
   const [tick, setTick] = createSignal(0);
   const reply = channelStoryAgentMessage("reading-history-reply", chief.id, "", "13:10", true);
@@ -190,10 +212,6 @@ function StreamingWhileReadingHistoryChannel(props: { args: ChannelStoryProps; h
   );
 }
 
-/**
- * A new message from one of the agents every 400ms for as long as the story is open, and the newest one
- * is still streaming. The reader can scroll up and read. `scripts/chat-scroll-streaming-e2e.ts` drives it.
- */
 function ReplyBurstChannel(props: { args: ChannelStoryProps; history: AgentMessage[] }) {
   const [count, setCount] = createSignal(1);
   const replies = () =>
@@ -217,7 +235,6 @@ function ReplyBurstChannel(props: { args: ChannelStoryProps; history: AgentMessa
   );
 }
 
-/** The reader and the agents in turn, as in the agent chat's scroll stories, so both chats scroll the same rows. */
 const readingHistory = (length: number): AgentMessage[] =>
   Array.from({ length }, (_, index) =>
     index % 2 === 0
@@ -234,7 +251,6 @@ const readingHistory = (length: number): AgentMessage[] =>
         ),
   );
 const shortReadingHistory = readingHistory(40);
-/** More than 100 rows, so the timeline draws only the rows near the screen. */
 const longReadingHistory = readingHistory(120);
 
 export const StreamingWhileReadingHistory: Story = {
@@ -253,17 +269,56 @@ export const ReplyBurstWhileReadingLongHistory: Story = {
   render: (args) => <ReplyBurstChannel args={args} history={longReadingHistory} />,
 };
 
-/** New replies since the reader was here: the divider stands above the first one. */
 export const UnreadReplies: Story = {
   args: { messages: longHistory(40), unreadCount: 4, firstUnreadMessageId: "long-35" },
 };
 
-/** An archived channel takes no message: the notice stands in place of the composer. */
+export const UnreadRepliesInLongHistory: Story = {
+  args: { messages: longHistory(120), unreadCount: 4, firstUnreadMessageId: "long-117" },
+};
+
 export const Archived: Story = {
   args: { archived: true },
 };
 
-/** A channel with no message shows its name, title and instructions. */
 export const Empty: Story = {
   args: { messages: [] },
+};
+
+const waitingAgents = MANY_AGENTS.slice(3, 9);
+const busyAgents = waitingAgents.slice(0, 2);
+const queuedAgents = waitingAgents.slice(2);
+
+export const ManyWaitsOnMessage: Story = {
+  args: {
+    messages: [
+      ...messages.slice(0, 2),
+      channelStoryMemberMessage("waits", "@everyone read the launch notes and list anything we missed.", "13:10"),
+    ],
+    activeTurnId: "story-run",
+    workers: busyAgents.map((agent) => ({ id: agent.id, name: agent.name, agent })),
+    messageWaits: {
+      messageId: "waits",
+      agents: waitingAgents,
+      working: busyAgents.map((agent) => agent.name),
+      waits: [
+        ...busyAgents.map((agent) => ({
+          taskId: `task-${agent.id}`,
+          agentId: agent.id,
+          name: agent.name,
+          sentence: `Waiting - ${agent.name} finishes another task first`,
+          reason: "Finishes another task first",
+          reassignTo: waitingAgents.filter((other) => other.id !== agent.id),
+        })),
+        ...queuedAgents.map((agent) => ({
+          taskId: `task-${agent.id}`,
+          agentId: agent.id,
+          name: agent.name,
+          sentence: `Waiting - ${agent.name} starts when a place is free`,
+          reason: "Starts when a place is free",
+          reassignTo: [],
+        })),
+      ],
+    },
+  },
 };

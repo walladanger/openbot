@@ -7,6 +7,8 @@ export const messages = {
   "mcp.connect.notConnected": "未接続",
   "mcp.connect.close": "{name} の接続画面を閉じる",
   "mcp.connect.getKey": "キーを取得",
+  "mcp.connect.useKey": "代わりに API キーを使う",
+  "mcp.connect.useSignIn": "代わりにサインインする",
   "mcp.connect.keyDescription":
     "{name} アカウントの認証情報を貼り付けてください。OpenBot はそれを使って接続し、{host} に保存します。",
   "mcp.connect.thisComputer": "このコンピューター",
@@ -26,8 +28,13 @@ export const messages = {
   "mcp.signIn.waiting": "ブラウザーを待機中…",
   "mcp.signIn.continue": "{name} に進む",
   "mcp.signIn.pageDescription": "このページは {host} のブラウザーで開いています。ここでサインインしてください。",
-  "mcp.server.loadFailed": "MCP サーバーを読み込めませんでした。",
+  "mcp.signIn.copyHint": "ページが読み込まれない場合は、リンクをコピーして別のブラウザーで開いてください。",
+  "mcp.signIn.copyLink": "リンクをコピー",
+  "mcp.signIn.pasteHint":
+    "別のデバイスでサインインした場合は、最後にそのブラウザーに表示されたアドレスをコピーしてここに貼り付けてください。",
   "mcp.test.connected": { other: "接続済み · ツール {count} 個" },
+  "mcp.test.noTools":
+    "接続済みですが、サーバーにツールがありません。サービス側の設定で有効になっているツールを確認して、もう一度テストしてください。",
   "mcp.status.testing": "テスト中…",
   "mcp.status.failed": "失敗",
   "mcp.status.enabled": "有効",
@@ -35,6 +42,7 @@ export const messages = {
   "mcp.status.signedIn": "サインイン済み",
   "mcp.status.signingIn": "サインイン中…",
   "mcp.status.signInNeeded": "サインインが必要",
+  "mcp.status.signInAppNeeded": "サインインアプリが必要",
   "mcp.status.refused": "拒否されました",
   "mcp.status.checkUrl": "URL を確認",
   "mcp.status.noAnswer": "応答なし",
@@ -52,12 +60,6 @@ export const messages = {
   "mcp.panel.noAnswer": "そのサーバーから応答がありませんでした。",
   "mcp.panel.connectTitle": "カスタム MCP に接続",
   "mcp.panel.editTitle": "MCP サーバーを編集",
-  "mcp.panel.changesNotSaved": "変更は保存されていません",
-  "mcp.panel.title": "MCP サーバー",
-  "mcp.panel.description":
-    "Model Context Protocol サーバーは、このサーバーのエージェントにツールを追加します。Claude と Codex のエージェントはこのリストのサーバーだけを使います。OpenCode と Grok のエージェントは、自身の設定ファイルからもサーバーを起動できます。",
-  "mcp.panel.connectCustom": "カスタム MCP に接続",
-  "mcp.panel.empty": "MCP サーバーはまだありません。",
   "mcp.panel.enable": "{name} を有効にする",
   "mcp.panel.detailsTitle": "詳細",
   "mcp.panel.detailsDescription": "このサーバーに名前を付け、OpenBot の接続方法を選んでください。",
@@ -69,6 +71,8 @@ export const messages = {
   "mcp.panel.commandDescription":
     "プログラムだけを入力します。このフィールドはコマンドラインとして読まれないため、serve-sqlite などの語は下の「引数」に入力してください。",
   "mcp.panel.arguments": "引数",
+  "mcp.panel.argumentsDescription":
+    "引数は 1 行に 1 つずつ入力します。たとえば -y を 1 行目に、パッケージ名を次の行に入力します。スペースを含むフォルダーのパスは 1 行のままにします。",
   "mcp.panel.addArgument": "引数を追加",
   "mcp.panel.argument": "引数 {position}",
   "mcp.panel.removeArgument": "引数 {position} を削除",
@@ -95,25 +99,24 @@ export const messages = {
   "mcp.panel.key": "キー",
   "mcp.panel.value": "値",
   "mcp.panel.testTitle": "テスト",
-  "mcp.panel.testDescription": "この設定で一度接続し、提供されるツールを表示します。何も保存されません。",
+  "mcp.panel.testDescription": "この設定で一度接続し、提供されるツールを表示します。サーバーの設定は保存されません。",
   "mcp.panel.testConnection": "接続をテスト",
   "mcp.panel.notTested": "まだテストしていません。",
-  "mcp.panel.removeTitle": "{name} を削除しますか？",
-  "mcp.panel.removeDescription": "このサーバーのエージェントにそのツールが提供されなくなります。設定は保持されません。",
-  "mcp.panel.removeConfirm": "MCP サーバーを削除",
-  "mcp.panel.actionsFor": "{name} の操作",
-  "mcp.panel.testUnavailable": "このサーバーはここではテストできません。",
   "mcp.panel.signIn": "サインイン",
   "mcp.panel.signOut": "サインアウト",
+  "mcp.panel.alreadySignedIn":
+    "OpenBot はすでに {name} にサインインしています。もう一度サインインするには、「サインアウト」を選んでから「サインイン」を選んでください。",
   "mcp.panel.cancelSignIn": "サインインをキャンセル",
+  "mcp.panel.useAddress": "このアドレスを使う",
   "mcp.panel.signInTo": "{name} にサインイン",
-  "mcp.panel.cancelSignInTo": "{name} へのサインインをキャンセル",
+  "mcp.panel.noSignInNeeded": "{name} はサインイン不要です。このまま使えます。",
   "mcp.panel.signInWaiting": {
     other: "ブラウザーでサインインを完了してください。OpenBot は {count} 分後に待機をやめます。",
   },
   "mcp.panel.signInWaitingOn": {
     other: "{host} でサインインページを開いています。OpenBot は {count} 分後に待機をやめます。",
   },
+  "mcp.panel.addSignInApp": "サインインアプリを追加",
   "mcp.panel.appTitle": "サインインアプリ",
   "mcp.panel.appDescription":
     "サーバーのプロバイダーに登録した OAuth アプリを使います。サーバーが OpenBot を自動で登録できない場合に OpenBot がこのアプリを使います。OpenBot に自動で登録させる場合は空のままにしてください。",
@@ -139,12 +142,13 @@ export const messages = {
   "mcp.panel.appSaved": "アプリを保存しました。使用するにはサインインしてください。",
   "mcp.panel.appRemoved": "アプリを削除しました。",
   "mcp.signIn.relayDescription":
-    "サインインページが {page} にあることを確認してから、ブラウザーで開いてください。完了すると、OpenBot がサインインを {host} に送信します。",
+    "ブラウザーで {page} にサインインしてください。完了すると、OpenBot がサインインを {host} に送信します。",
   "mcp.signIn.relayOpenDescription":
-    "お使いのブラウザーで {page} のサインインページを開いてください。完了したら、ブラウザーに表示されたアドレスをここに貼り付けてください。その後、OpenBot がサインインを {host} に送信します。",
+    "ブラウザーで {page} にサインインしてください。完了したら、ブラウザーに表示されたアドレスをここに貼り付けてください。その後、OpenBot がサインインを {host} に送信します。",
   "mcp.signIn.relayDeviceDescription":
-    "サインインページが {page} にあることを確認してから、ブラウザーで開いてサインインを完了してください。{host} はサインインを自動で検出します。",
+    "ブラウザーで {page} にサインインし、そこで完了してください。{host} はサインインを自動で検出します。",
   "mcp.signIn.relayOpen": "サインインページを開く",
+  "mcp.signIn.relayCopy": "リンクをコピー",
   "mcp.signIn.relayPasteHint":
     "ブラウザーが OpenBot に戻らない場合は、表示されているアドレスをコピーしてここに貼り付けてください。",
   "mcp.signIn.relayPasteRequired":
@@ -153,4 +157,23 @@ export const messages = {
   "mcp.signIn.relaySend": "送信",
   "mcp.panel.callbackUrlRelayed":
     "サインインページはお使いのブラウザーで開き、このコンピューターの OpenBot がサインインを {host} に送信します。この URL をそのまま、アプリで許可するリダイレクト URL に追加してください。",
+  "mcp.installLink.title": "リンクから MCP サーバーを追加",
+  "mcp.installLink.refusedTitle": "OpenBot はこの MCP リンクを使えません",
+  "mcp.installLink.description":
+    "OpenBot 以外のアプリがこのリンクを送りました。OpenBot がフォームに入力します。値を確認して「保存」を選ぶまで何も保存されません。",
+  "mcp.installLink.noServer":
+    "あなたの OpenBot サーバーでは MCP サーバーを追加できません。サーバーの管理者にアクセスを依頼してください。",
+  "mcp.installLink.server": "追加先のサーバー",
+  "mcp.installLink.noticeTitle": "これらの値はリンクから来ました",
+  "mcp.installLink.notice":
+    "OpenBot 以外のアプリがこの名前とアドレスを送りました。保存する前に確認してください。信頼できるサーバーだけを追加してください。",
+  "mcp.installLink.refused.config": "リンクが壊れているか、不完全です。",
+  "mcp.installLink.refused.name": "リンクの名前がないか、長すぎるか、OpenBot がすでに使っています。",
+  "mcp.installLink.refused.stdio":
+    "このリンクは OpenBot にコマンドの実行を求めています。OpenBot がリンクから追加できるのは HTTP MCP サーバーだけです。",
+  "mcp.installLink.refused.transport":
+    "このサーバーは SSE を使っています。OpenBot は Streamable HTTP の MCP サーバーにのみ接続します。",
+  "mcp.installLink.refused.credentials":
+    "リンクにヘッダーまたは環境変数が含まれています。OpenBot はリンクからキーを受け取りません。サーバーはサインインを使う必要があります。",
+  "mcp.installLink.refused.url": "リンク内のサーバーアドレスは有効な http または https アドレスではありません。",
 } as const satisfies PartialTranslation<typeof source>;

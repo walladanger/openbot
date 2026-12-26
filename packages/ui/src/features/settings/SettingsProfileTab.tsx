@@ -1,4 +1,5 @@
 import type { AccountSession, CentralAuthUser, ClientAgentSummary, HostAnalytics } from "@openbot/contracts/ipc";
+import { type ProfileStats, profileStats } from "@openbot/team-client/profile-stats";
 import {
   Badge,
   Button,
@@ -18,20 +19,20 @@ import {
 } from "@openbot/ui";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { useText } from "../../text";
+import { type AccountDeletionCalls, AccountDeletionRow } from "./AccountDeletionRow";
+import { type ExtensionSignInSnoozeCalls, ExtensionSignInSnoozeRow } from "./ExtensionSignInSnoozeRow";
 import { ProfileActivity, type ProfileActivityPhase } from "./ProfileActivity";
 import { ProfileEditDialog } from "./ProfileEditDialog";
 import { ProfileShareDialog } from "./ProfileShareDialog";
-import { type ProfileStats, profileStats } from "./profile-stats";
 import type { SettingsProfileStore } from "./stores/profile-store";
 
-/** The host's report of the past year, and the agents it names. */
 export interface ProfileActivityState {
   phase: ProfileActivityPhase;
   report: HostAnalytics | null;
   agents: readonly ClientAgentSummary[];
   errorReference: string | null;
+  serverName: string | null;
   onRetry: () => void;
-  /** Draws the image that the Share dialog shows. The Share button is hidden without it. */
   onCreateShareImage?: ((stats: ProfileStats) => Promise<Blob>) | undefined;
 }
 
@@ -40,13 +41,14 @@ interface SettingsProfileTabProps {
   account: CentralAuthUser;
   canListSessions: boolean;
   canRevokeSession: boolean;
-  /** Signs this computer out of the account. The button is hidden without it. */
   onSignOut?: (() => Promise<void>) | undefined;
-  /** The activity of this computer. Nothing shows without it. */
   activity?: ProfileActivityState | undefined;
+  extensionSignIn?: ExtensionSignInSnoozeCalls | undefined;
+  extensionSignInReloadKey?: unknown;
+  accountDeletion?: AccountDeletionCalls | undefined;
+  onOpenBilling?: (() => void) | undefined;
 }
 
-/** `Date.prototype.toLocaleString()` with no options: the date and the time, each field numeric. */
 const SESSION_TIME_FORMAT: Intl.DateTimeFormatOptions = {
   year: "numeric",
   month: "numeric",
@@ -61,7 +63,6 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
   const { t, format, errorMessage } = useText();
   const [signingOut, setSigningOut] = createSignal(false);
   const [signOutError, setSignOutError] = createSignal<string | null>(null);
-  /** The session that the Disconnect confirmation is open for. */
   const [disconnectTarget, setDisconnectTarget] = createSignal<string | null>(null);
   const [editing, setEditing] = createSignal(false);
   const [sharing, setSharing] = createSignal(false);
@@ -82,7 +83,6 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
       ? t("settings.profile.sessions.kind.desktop")
       : t("settings.profile.sessions.kind.mobile");
   };
-  // The reset runs in the click, not in the dialog's render: Solid refuses a store write there.
   function editProfile() {
     props.store.resetName();
     props.store.clearAvatarError();
@@ -109,12 +109,12 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
         <div class="profile-hero-actions">
           <Show when={shareImage()}>
             <Button variant="outline" size="sm" onClick={() => setSharing(true)}>
-              <Upload size={14} class="profile-icon-share" aria-hidden="true" />
+              <Upload size={14} aria-hidden="true" />
               {t("settings.profile.share.action")}
             </Button>
           </Show>
           <Button variant="outline" size="sm" onClick={editProfile}>
-            <Pencil size={14} class="profile-icon-edit" aria-hidden="true" />
+            <Pencil size={14} aria-hidden="true" />
             {t("settings.profile.edit.action")}
           </Button>
         </div>
@@ -129,6 +129,7 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
             phase={activity().phase}
             stats={stats()}
             errorReference={activity().errorReference}
+            serverName={activity().serverName}
             onRetry={activity().onRetry}
           />
         )}
@@ -150,14 +151,20 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
               </Text>
               <Show when={props.onSignOut}>
                 {(onSignOut) => (
-                  <Button variant="outline" disabled={signingOut()} onClick={() => void signOut(onSignOut())}>
+                  <Button variant="outline" size="sm" disabled={signingOut()} onClick={() => void signOut(onSignOut())}>
                     {signingOut() ? t("account.menu.signingOut") : t("account.menu.signOut")}
                   </Button>
                 )}
               </Show>
             </ItemActions>
           </Item>
+          <Show when={props.accountDeletion}>
+            {(calls) => <AccountDeletionRow calls={calls()} onOpenBilling={props.onOpenBilling} />}
+          </Show>
         </ItemGroup>
+        <Show when={props.extensionSignIn}>
+          {(calls) => <ExtensionSignInSnoozeRow calls={calls()} reloadKey={props.extensionSignInReloadKey} />}
+        </Show>
       </SettingsSection>
       <Show when={props.canListSessions}>
         <SettingsSection
@@ -167,6 +174,7 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
         >
           <Button
             variant="outline"
+            size="sm"
             disabled={props.store.state.sessions.loading || Boolean(props.store.state.sessions.revokingId)}
             onClick={() => void props.store.refreshSessions()}
           >
@@ -199,13 +207,25 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
                       })}
                     </ItemDescription>
                     <Show when={session.hostedServer && !session.current}>
-                      <ItemDescription>{t("settings.profile.sessions.hostedServerNote")}</ItemDescription>
+                      <ItemDescription>
+                        {session.revocable === false
+                          ? t("settings.profile.sessions.hostedServerPoolNote")
+                          : t("settings.profile.sessions.hostedServerNote")}
+                      </ItemDescription>
                     </Show>
                   </ItemContent>
                   <ItemActions>
-                    <Show when={!session.current} fallback={<Badge>{t("settings.profile.sessions.thisDevice")}</Badge>}>
+                    <Show
+                      when={!session.current && session.revocable !== false}
+                      fallback={
+                        <Show when={session.current}>
+                          <Badge>{t("settings.profile.sessions.thisDevice")}</Badge>
+                        </Show>
+                      }
+                    >
                       <Button
                         variant="outline"
+                        size="sm"
                         aria-label={t("settings.profile.sessions.disconnectLabel", {
                           name: session.name,
                           signedIn: sessionTime(session.connectedAt),
@@ -229,7 +249,6 @@ export function SettingsProfileTab(props: SettingsProfileTabProps) {
             onConfirm={async () => {
               const sessionId = disconnectTarget();
               if (sessionId === null) return;
-              // The store shows a failure under the section heading, so the dialog closes either way.
               await props.store.revokeSession(sessionId);
               setDisconnectTarget(null);
             }}

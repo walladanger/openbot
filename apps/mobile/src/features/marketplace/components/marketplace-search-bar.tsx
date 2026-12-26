@@ -1,10 +1,5 @@
 import { Typography } from "heroui-native";
 import { useThemeColor } from "heroui-native/hooks";
-import ChevronDown from "lucide-react-native/icons/chevron-down";
-import CircleX from "lucide-react-native/icons/circle-x";
-import Search from "lucide-react-native/icons/search";
-import SlidersHorizontal from "lucide-react-native/icons/sliders-horizontal";
-import X from "lucide-react-native/icons/x";
 import { useRef } from "react";
 import { Keyboard, Pressable, TextInput, type TextInputInstance, View } from "react-native";
 import { useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
@@ -19,8 +14,10 @@ import { useReducedMotion } from "@/shared/lib/motion";
 import { isAndroid } from "@/shared/lib/platform";
 import { selectionColorProps } from "@/shared/lib/selection-color";
 import { useText } from "@/shared/lib/text";
+import { fieldDirectionStyle } from "@/shared/lib/text-direction";
 import { typeScale } from "@/shared/lib/type-scale";
 import { useLiquidGlass } from "@/shared/lib/use-liquid-glass";
+import { ChevronDown, CircleX, Search, SlidersHorizontal, X } from "@/shared/ui/icons";
 import {
   CATEGORY_LABELS,
   isMarketplaceFiltered,
@@ -28,15 +25,11 @@ import {
   MARKETPLACE_CATEGORIES,
   MARKETPLACE_KINDS,
   type MarketplaceFilter,
+  marketplaceFilterTokens,
 } from "../model/marketplace-listings";
 
-/** The gap between the field and the keyboard, as home search. */
 const KEYBOARD_GAP = 8;
 
-/**
- * The field at the bottom of the Marketplace. It is the home search field, with a filter button that
- * opens a native menu; each filter that is set shows as a token in the field and narrows the page.
- */
 export function MarketplaceSearchBar({
   query,
   onQueryChange,
@@ -60,7 +53,6 @@ export function MarketplaceSearchBar({
   const reduced = useReducedMotion();
   const [foreground, muted, fieldBackground] = useThemeColor(["foreground", "muted", "default"]);
   const accent = String(useCSSVariable("--openbot-accent-text"));
-  // As home search: iOS sets the field into the home indicator area; Android stays above the handle.
   const { height: fieldHeight, bottomGap } = useBottomFieldMetrics();
   const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
   const barStyle = useAnimatedStyle(() => ({
@@ -106,8 +98,6 @@ export function MarketplaceSearchBar({
       id: "category",
       title: t("mobile.marketplace.filter.category"),
       image: "folder",
-      // Android draws a sub-menu as a layer under its row, which runs off the screen above a bottom
-      // field, and a menu with a sub-menu cannot scroll. The categories are one more group there.
       displayInline: isAndroid,
       subactions: [
         {
@@ -132,11 +122,7 @@ export function MarketplaceSearchBar({
     },
   ];
 
-  const tokens = [
-    filter.kind ? { id: "kind", label: t(KIND_LABELS[filter.kind]) } : null,
-    filter.category ? { id: "category", label: t(CATEGORY_LABELS[filter.category]) } : null,
-    filter.installed ? { id: "installed", label: t("mobile.marketplace.installed") } : null,
-  ].filter((token) => token !== null);
+  const tokens = marketplaceFilterTokens(filter, t);
 
   function removeToken(id: string) {
     void haptics.impact("soft");
@@ -154,7 +140,7 @@ export function MarketplaceSearchBar({
       <View className="min-w-0 flex-1">
         <GlassCapsule liquidGlass={liquidGlass} fallbackBackground={fieldBackground} height={fieldHeight}>
           <View className="flex-1 flex-row items-center gap-2 pr-3 pl-4">
-            <Search color={String(muted)} size={18} strokeWidth={2} />
+            <Search color={String(muted)} size={18} />
             {tokens.map((token) => (
               <Pressable
                 key={token.id}
@@ -167,7 +153,7 @@ export function MarketplaceSearchBar({
                 <Typography.Paragraph numberOfLines={1} style={{ ...typeScale.caption, color: accent }}>
                   {token.label}
                 </Typography.Paragraph>
-                <X color={accent} size={13} strokeWidth={2.6} />
+                <X color={accent} size={13} />
               </Pressable>
             ))}
             <TextInput
@@ -188,7 +174,14 @@ export function MarketplaceSearchBar({
               submitBehavior="blurAndSubmit"
               {...selectionColorProps(String(foreground))}
               className="h-10 min-w-0 flex-1 font-sans text-foreground"
-              style={{ fontSize: 16, lineHeight: 20, paddingBottom: 0, paddingTop: 0, textAlignVertical: "center" }}
+              style={{
+                fontSize: 16,
+                lineHeight: 20,
+                paddingBottom: 0,
+                paddingTop: 0,
+                textAlignVertical: "center",
+                ...fieldDirectionStyle(query),
+              }}
             />
             {query ? (
               <Pressable
@@ -201,14 +194,12 @@ export function MarketplaceSearchBar({
                   onQueryChange("");
                 }}
               >
-                <CircleX color={String(muted)} size={18} strokeWidth={2} />
+                <CircleX color={String(muted)} size={18} />
               </Pressable>
             ) : null}
           </View>
         </GlassCapsule>
       </View>
-      {/* Its own capsule, beside the field: the iOS menu grows out of the button it opens from, so a
-          button inside the field would take the whole field into the menu. */}
       <MenuView
         colorScheme={theme === "dark" ? "dark" : "light"}
         title={t("mobile.marketplace.filter.title")}
@@ -229,7 +220,7 @@ export function MarketplaceSearchBar({
             className="flex-1 items-center justify-center"
             style={filtered ? { backgroundColor: `${accent}24` } : undefined}
           >
-            <SlidersHorizontal color={filtered ? accent : String(foreground)} size={20} strokeWidth={2} />
+            <SlidersHorizontal color={filtered ? accent : String(foreground)} size={20} />
           </View>
         </GlassCapsule>
       </MenuView>
@@ -252,7 +243,7 @@ export function MarketplaceSearchBar({
               style={({ pressed }) => ({ opacity: pressed ? 0.55 : 1 })}
               onPress={close}
             >
-              <ChevronDown color={String(foreground)} size={22} strokeWidth={2.2} />
+              <ChevronDown color={String(foreground)} size={22} />
             </Pressable>
           </GlassCapsule>
         </Animated.View>

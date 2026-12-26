@@ -1,16 +1,16 @@
 import type { AgentEvent, TeamRealtimeEvent } from "@openbot/contracts/ipc";
 import { type PlanLimits, withUsageEvent } from "@openbot/team-client/plan-limits";
 import { reconcilePendingRequests } from "@openbot/team-client/runtime-attention";
-import { type QueryClient, replaceEqualDeep } from "@tanstack/react-query";
-import { decodeMobileBrowserTabs } from "@/features/browser/model/browser-tabs";
+import { type QueryClient, type QueryFilters, replaceEqualDeep } from "@tanstack/react-query";
+import { decodeMobileBrowserTabs, mobileHttpSignIns } from "@/features/browser/model/browser-tabs";
+import { forgetRoutineReads } from "@/features/workspace/model/routine-read-cache";
 import type { LiveWorkspaceStore } from "./live-workspace-store";
-import { AGENT_SETTINGS_PARTS, type QueryScope, queryKeys } from "./query-keys";
+import { AGENT_SETTINGS_PARTS, type QueryScope, queryKeys, syncedFollowUps } from "./query-keys";
 import { applyMobileQueueEvent } from "./queue-cache";
 import { applyTaskEvent } from "./task-cache";
 
 export type WorkspaceTeamEvent = AgentEvent | TeamRealtimeEvent;
 
-/** The browser takeover requests and the browser tabs of a server that one host event changes. */
 export function applyBrowserEvent(liveState: LiveWorkspaceStore, serverId: string, event: WorkspaceTeamEvent): void {
   if (event.type === "runtime-snapshot") {
     liveState.update("browserRequests", (current) => {
@@ -43,10 +43,36 @@ export function applyBrowserEvent(liveState: LiveWorkspaceStore, serverId: strin
       ...current,
       [serverId]: { tabs, activeTabId: event.activeTabId },
     }));
+  } else if (event.type === "browser-permissions-changed") {
+    liveState.update("browserPermissions", (current) => ({ ...current, [serverId]: event.requests }));
+  } else if (event.type === "browser-http-sign-in-changed") {
+    liveState.update("browserHttpSignIns", (current) => ({ ...current, [serverId]: mobileHttpSignIns(event.tabs) }));
   }
 }
 
-/** Updates or invalidates the cached reads that one host event makes old. */
+export function applyAgentError(liveState: LiveWorkspaceStore, serverId: string, event: WorkspaceTeamEvent): void {
+  if (event.type !== "error" || !event.agentId) return;
+  const { agentId, message, link, retry } = event;
+  liveState.update("agentErrors", (current) => {
+    const errors = current[serverId];
+    if (link || retry)
+      return {
+        ...current,
+        [serverId]: { ...errors, [agentId]: { message, ...(link ? { link } : {}), ...(retry ? { retry } : {}) } },
+      };
+    if (!errors?.[agentId]) return current;
+    const { [agentId]: _replaced, ...kept } = errors;
+    return { ...current, [serverId]: kept };
+  });
+}
+
+async function refreshAgentUsageLimits(queryClient: QueryClient, scope: QueryScope, serverId: string): Promise<void> {
+  const filters = { queryKey: queryKeys.agentUsageLimits(scope, serverId), exact: true };
+  const readInProgress = queryClient.isFetching(filters) > 0;
+  await queryClient.invalidateQueries(filters, { cancelRefetch: false });
+  if (readInProgress) await queryClient.invalidateQueries(filters, { cancelRefetch: false });
+}
+
 export function syncEventQueries(
   queryClient: QueryClient,
   scope: QueryScope,
@@ -56,7 +82,40 @@ export function syncEventQueries(
   if (event.type === "queue-changed" || event.type === "queue-invalidated") {
     void applyMobileQueueEvent(queryClient, serverId, event);
   }
+  if (event.type === "agent-access-changed") {
+    resetRoutineQueries(queryClient, scope, serverId);
+    void queryClient.resetQueries({ queryKey: queryKeys.assistance(scope, serverId), exact: true });
+    void queryClient.resetQueries({ queryKey: queryKeys.followUps(scope, serverId), exact: true });
+    void queryClient.resetQueries({ queryKey: queryKeys.followUpServer(scope, serverId), exact: true });
+    void queryClient.resetQueries({ queryKey: queryKeys.followUpsReady(scope, serverId) });
+  }
+  if (event.type === "agents-changed" || event.type === "follow-ups-changed") {
+    const assistance = { queryKey: queryKeys.assistance(scope, serverId), exact: true };
+    if (!queryClient.getQueryData(assistance.queryKey) && queryClient.isFetching(assistance))
+      void queryClient.resetQueries(assistance);
+    else void queryClient.invalidateQueries(assistance);
+  }
+  if (event.type === "follow-ups-changed") {
+    const server = { queryKey: queryKeys.followUpServer(scope, serverId), exact: true };
+    if (!queryClient.getQueryData(server.queryKey) && queryClient.isFetching(server))
+      void queryClient.resetQueries(server);
+    else void queryClient.invalidateQueries(server);
+    const list = { queryKey: queryKeys.followUps(scope, serverId), exact: true };
+    queryClient.setQueriesData(syncedFollowUps(scope, serverId), event.ready);
+    if (!queryClient.getQueryData(list.queryKey) && queryClient.isFetching(list)) void queryClient.resetQueries(list);
+    else void queryClient.invalidateQueries(list);
+    return;
+  }
   applyTaskEvent(queryClient, scope, serverId, event);
+  if (event.type === "email-changed" || event.type === "runtime-snapshot") {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.emailSettings(scope, serverId), exact: true });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.emailOverview(scope, serverId), exact: true });
+  }
+  if (event.type === "runtime-snapshot") void refreshAgentUsageLimits(queryClient, scope, serverId);
+  if (event.type === "agent-voices-changed") {
+    queryClient.setQueryData(queryKeys.agentVoices(scope, serverId), event.agents);
+    return;
+  }
   if (event.type === "usage-changed") {
     queryClient.setQueryData<PlanLimits>(queryKeys.planLimits(scope, serverId), (current) =>
       current ? { ...current, usage: withUsageEvent(current.usage, event.usage) } : current,
@@ -66,13 +125,9 @@ export function syncEventQueries(
   if (
     event.type === "routines-changed" ||
     event.type === "channel-routines-changed" ||
-    event.type === "agents-changed" ||
-    // A routine run ends as a turn: its slot changes from planned to its outcome.
     (event.type === "turn-completed" && event.origin === "routine")
   ) {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.serverRoutines(scope, serverId) });
-    // Webhook history: a host also sends a routine change when it ignores a request.
-    void queryClient.invalidateQueries({ queryKey: queryKeys.routineWebhooks(serverId) });
+    scheduleRoutineRefresh(queryClient, scope, serverId);
   }
   if (
     event.type === "channels-changed" ||
@@ -89,7 +144,6 @@ export function syncEventQueries(
       queryKey: part
         ? queryKeys.channelInfo(scope, serverId, event.channelId, part)
         : queryKeys.channelInfo(scope, serverId, event.channelId),
-      // Message streaming also sends channels-changed. Only settings events need an immediate settings read.
       refetchType: event.type === "channels-changed" ? "none" : "active",
     });
     return;
@@ -102,34 +156,193 @@ export function syncEventQueries(
   ) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.agentInfo(scope, serverId, event.agentId) });
   }
+  if (event.type === "skills-changed")
+    void queryClient.invalidateQueries({ queryKey: queryKeys.skillLibrary(scope, serverId) });
   if (event.type === "agent-session-settings-changed") {
     void queryClient.invalidateQueries({
       queryKey: queryKeys.agentInfo(scope, serverId, event.agentId),
       predicate: (query) => query.queryKey.at(-1) === "session-settings",
     });
   }
+  if (event.type === "library-folders-changed") {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.serverLibraryFolders(scope, serverId) });
+  }
+  if (event.type === "dashboard-changed" || event.type === "agent-access-changed") {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.serverDashboard(scope, serverId) });
+  }
+  if (
+    event.type === "dashboard-pages-changed" ||
+    event.type === "routines-changed" ||
+    event.type === "agent-access-changed"
+  ) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.serverDashboardPages(scope, serverId) });
+  }
+  if (event.type === "custom-widgets-changed") {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.customWidgets(scope, serverId) });
+  }
+  if (event.type === "host-turn-limits-changed") {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.serverTurnLimits(scope, serverId) });
+    return;
+  }
+  if (event.type === "usage-credits-changed") {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.planLimits(scope, serverId) });
+    return;
+  }
   if (event.type === "browser-profiles-changed") {
-    // A change on the desktop or another phone: the profile list and each agent's choice read again.
     void queryClient.invalidateQueries({ queryKey: queryKeys.serverBrowserProfiles(scope, serverId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.serverBrowserProxies(scope, serverId) });
     void queryClient.invalidateQueries({
       queryKey: queryKeys.agentInfo(scope, serverId),
       predicate: (query) => query.queryKey.at(-1) === "browser-profile",
     });
   }
+  if (event.type === "status") {
+    for (const queryKey of [
+      queryKeys.providerStatus(scope, serverId),
+      queryKeys.providerModels(scope, serverId),
+      queryKeys.providerPromptCache(scope, serverId),
+      queryKeys.providerCacheExpiryCompaction(scope, serverId),
+      queryKeys.providerBackgroundCompaction(scope, serverId),
+      queryKeys.providerPromptSuggestions(scope, serverId),
+      queryKeys.providerCompactWindow(scope, serverId),
+      queryKeys.agentModels(scope, serverId),
+    ])
+      void queryClient.invalidateQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.providerEnvironment(scope, serverId, "").slice(0, -1) });
+  }
+  if (event.type === "message-pins-changed") {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.messagePins(scope, serverId, event.agentId) });
+  }
   if (event.type === "workflows-changed") {
     void queryClient.invalidateQueries({ queryKey: queryKeys.workflowList(scope, serverId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.workflow(scope, serverId, event.workflowId) });
   }
-  if (event.type === "agents-changed") {
-    // The access of this member to the agents of a workflow can change, so it can see other workflows.
-    void queryClient.invalidateQueries({ queryKey: queryKeys.serverWorkflows(scope, serverId) });
-    // The host also sends this event when the roles change, and this client does not get `agent-access-changed`.
-    void queryClient.invalidateQueries({ queryKey: queryKeys.serverRoles(scope, serverId) });
-    // The admin, host and new-chat settings and the provider account of an agent are not in the agent summary.
-    // The host sends this event when one of them changes, so an open settings page reads them again.
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.agentInfo(scope, serverId),
-      predicate: (query) => AGENT_SETTINGS_PARTS.includes(String(query.queryKey.at(-1))),
-    });
+  if (event.type === "agents-changed") scheduleAgentsChangedQueries(queryClient, scope, serverId);
+}
+
+const AGENTS_CHANGED_QUERIES_MS = 250;
+const scheduledAgentsChanged = new WeakMap<QueryClient, Set<string>>();
+const scheduledRoutineChanges = new WeakMap<QueryClient, Map<string, { pending: boolean }>>();
+
+const WIDGET_ROUTINE_LOAD_GAP_MS = 60_000;
+
+interface WidgetRoutineLoads {
+  changed: boolean;
+  gap: ReturnType<typeof setTimeout> | undefined;
+  load(): void;
+}
+
+const widgetRoutineLoads = new WeakMap<QueryClient, Map<string, WidgetRoutineLoads>>();
+
+function widgetRoutinesChanged(client: QueryClient, scope: QueryScope, serverId: string): void {
+  const servers = widgetRoutineLoads.get(client) ?? new Map<string, WidgetRoutineLoads>();
+  widgetRoutineLoads.set(client, servers);
+  const id = JSON.stringify([...scope, serverId]);
+  const filters = { queryKey: queryKeys.widgetRoutines(scope, serverId) };
+  const waiting = servers.get(id);
+  if (waiting) {
+    waiting.changed = true;
+    void client.invalidateQueries({ ...filters, refetchType: "none" });
+    return;
   }
+  const loads: WidgetRoutineLoads = {
+    changed: false,
+    gap: undefined,
+    load() {
+      clearTimeout(loads.gap);
+      loads.changed = client.isFetching(filters) > 0 && client.getQueryData(filters.queryKey) === undefined;
+      void client.invalidateQueries(filters);
+      loads.gap = setTimeout(() => {
+        if (loads.changed) loads.load();
+        else servers.delete(id);
+      }, WIDGET_ROUTINE_LOAD_GAP_MS);
+    },
+  };
+  servers.set(id, loads);
+  loads.load();
+}
+
+function forgetWidgetRoutineLoads(client: QueryClient, scope: QueryScope, serverId: string): void {
+  const servers = widgetRoutineLoads.get(client);
+  const id = JSON.stringify([...scope, serverId]);
+  clearTimeout(servers?.get(id)?.gap);
+  servers?.delete(id);
+}
+
+export function resetRoutineQueries(
+  client: QueryClient,
+  scope: QueryScope,
+  serverId: string,
+  action: "reset" | "remove" = "reset",
+): void {
+  forgetRoutineReads(serverId);
+  scheduledRoutineChanges.get(client)?.delete(JSON.stringify([...scope, serverId]));
+  forgetWidgetRoutineLoads(client, scope, serverId);
+  const clear = (filters: QueryFilters) => {
+    if (action === "remove") client.removeQueries(filters);
+    else void client.resetQueries(filters);
+  };
+  clear({ queryKey: queryKeys.serverRoutines(scope, serverId) });
+  clear({ queryKey: queryKeys.widgetRoutines(scope, serverId) });
+  clear({
+    predicate: ({ queryKey }) =>
+      (queryKey[0] === "agent-info" || queryKey[0] === "channel-info") &&
+      scope.every((part, index) => queryKey[index + 1] === part) &&
+      queryKey[scope.length + 1] === serverId &&
+      queryKey[scope.length + 3] === "routines",
+  });
+}
+
+function scheduleRoutineRefresh(client: QueryClient, scope: QueryScope, serverId: string): void {
+  forgetRoutineReads(serverId);
+  const scheduled = scheduledRoutineChanges.get(client) ?? new Map<string, { pending: boolean }>();
+  scheduledRoutineChanges.set(client, scheduled);
+  const id = JSON.stringify([...scope, serverId]);
+  const current = scheduled.get(id);
+  if (current) {
+    current.pending = true;
+    return;
+  }
+  const refresh = { pending: true };
+  scheduled.set(id, refresh);
+  const flush = async () => {
+    if (scheduled.get(id) !== refresh) return;
+    if (refresh.pending) widgetRoutinesChanged(client, scope, serverId);
+    refresh.pending = false;
+    const calendars = { queryKey: queryKeys.serverRoutines(scope, serverId) };
+    const reading = client.isFetching(calendars) > 0;
+    await Promise.all(
+      [calendars, { queryKey: queryKeys.routineWebhooks(serverId) }].map((filters) =>
+        client.invalidateQueries(filters, { cancelRefetch: false }),
+      ),
+    );
+    if (scheduled.get(id) !== refresh) return;
+    if (reading || refresh.pending) setTimeout(flush, AGENTS_CHANGED_QUERIES_MS);
+    else scheduled.delete(id);
+  };
+  setTimeout(flush, AGENTS_CHANGED_QUERIES_MS);
+}
+
+function scheduleAgentsChangedQueries(queryClient: QueryClient, scope: QueryScope, serverId: string): void {
+  const scheduled = scheduledAgentsChanged.get(queryClient) ?? new Set<string>();
+  scheduledAgentsChanged.set(queryClient, scheduled);
+  const id = JSON.stringify([...scope, serverId]);
+  if (scheduled.has(id)) return;
+  scheduled.add(id);
+  setTimeout(() => {
+    scheduled.delete(id);
+    invalidateAgentsChangedQueries(queryClient, scope, serverId);
+  }, AGENTS_CHANGED_QUERIES_MS);
+}
+
+export function invalidateAgentsChangedQueries(queryClient: QueryClient, scope: QueryScope, serverId: string): void {
+  forgetRoutineReads(serverId);
+  void queryClient.invalidateQueries({ queryKey: queryKeys.serverRoutines(scope, serverId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.routineWebhooks(serverId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.serverWorkflows(scope, serverId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.serverRoles(scope, serverId) });
+  void queryClient.invalidateQueries({
+    queryKey: queryKeys.agentInfo(scope, serverId),
+    predicate: (query) => AGENT_SETTINGS_PARTS.includes(String(query.queryKey.at(-1))),
+  });
 }

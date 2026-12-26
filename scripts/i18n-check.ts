@@ -5,48 +5,64 @@ import type { Message, PluralMessage } from "@openbot/i18n";
 import { TRANSLATED_LOCALES } from "@openbot/i18n";
 import { matchingSourceKeys } from "@openbot/i18n/source";
 import { createOpenBotLogger } from "@openbot/logging";
-
-// Checks the catalogs in packages/i18n/src/messages. See docs/i18n.md.
-//
-// Fails on:
-// - a key that does not start with its module's prefix, or a key in two modules;
-// - a French or Japanese key that English does not have, a placeholder English does not have, or
-//   a string where English has plural forms (and the reverse);
-// - a source template that more than one source key can match, so the reverse lookup is ambiguous;
-// - an English key no code names. Write keys as literals, so this check and a search find them.
-//
-// Reports, and does not fail on, keys that are not translated yet and translated modules whose keys
-// are not in the English order. `--fix` puts those keys in the English order; it moves each
-// key with the comments and blank lines above it and does not change the text. `--json` writes the
-// report to .openbot-build/i18n-report.json.
+import { HANT_LOCALE, HANT_SOURCE_LOCALE, staleHantFiles, writeHantCatalog } from "./i18n-hant";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const MESSAGES = resolve(ROOT, "packages/i18n/src/messages");
-/** Files that spread area modules together. They hold no keys of their own. */
+const GAPS = resolve(ROOT, "packages/i18n/untranslated.json");
 const AGGREGATORS = new Set(["index", "mobile", "source", "shared"]);
-/** Where code that names a key lives. The catalogs themselves are left out. */
-const CODE_ROOTS = ["src", "packages", "apps/mobile/src", "apps/auth-api/src", "scripts"];
+const CODE_ROOTS = [
+  "src",
+  "packages",
+  "apps/mobile/src",
+  "apps/auth-api/src",
+  "apps/browser-extension/src",
+  "apps/obsidian-plugin/src",
+  "remote/api/src",
+  "scripts",
+];
 const CODE_EXTENSIONS = /\.(?:ts|tsx)$/;
 const SKIPPED_DIRECTORIES = new Set(["node_modules", "dist", "build", "out", ".expo"]);
-/** Keys that no current code sends, but older hosts still do. Keep them so their text is translated. */
 const RELEASED_SOURCE_KEYS = new Set([
-  "error.agent.noStartingModel",
-  "error.provider.cliBusyUpdate",
-  // Hosts before side threads send these for the agent-tasks-v1 routes.
-  "error.backend.taskNotFound",
-  "error.backend.taskStillRunning",
+  "status.agent.feedbackSending",
+  "status.agent.deleteAgents",
+  "error.update.downloadStalled",
+  "error.agent.queueEditRejected",
+  "error.agent.claudeSandboxUnavailable",
+  "error.provider.claudeSafetyBlocked",
+  "error.provider.claudeSafetyBlockedKept",
+  "error.backend.channelLeadBlocked",
+  "error.provider.startStopped",
   "error.backend.taskClosed",
   "error.backend.taskTitleRequired",
   "error.backend.taskOpenLimitReached",
   "error.backend.taskRemoteUnsupported",
   "error.backend.taskMoveRefused",
+  "error.backend.channelHistoryArriving",
+  "error.backend.channelHistoryLeadRequired",
+  "error.backend.channelRoutingUnreadable",
+  "error.backend.channelRequestMemberRequired",
+  "error.backend.recipientHidden",
+  "error.provider.customEndpointKeyRefused",
+  "error.provider.endpointSecretUnreadable",
+  "error.provider.noAnswerAfterSteps",
+  "error.connector.protonPassPlan",
+  "error.remote.fileSetTooLarge",
+  "error.connector.onePasswordRateLimited",
+  "error.voice.prepareRequired",
+  "error.skill.disableModified",
+  "error.skill.draftExpired",
+  "error.skill.publishLocalFirst",
+  "error.skill.publishGithub",
+  "error.provider.codeLoginRefused",
 ]);
 
 const logger = createOpenBotLogger("i18n-check");
 const failures: string[] = [];
 const OBJECT_START = "export const messages = {";
-/** The quoted key of a catalog entry, after the comments and blank lines above it. */
 const LEADING_KEY = /^(?:\s|\/\/[^\n]*)*"([^"\\]+)"\s*:/;
+const KEY_TEXT = /^[\w.-]+$/;
+const KEY_LITERAL = /(["'`])([\w.-]+)(?=\1)/g;
 
 function files(directory: string, match: RegExp): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -56,7 +72,6 @@ function files(directory: string, match: RegExp): string[] {
   });
 }
 
-/** `mobile/settings` for messages/en/mobile/settings.ts. */
 function moduleName(locale: string, path: string): string {
   return relative(resolve(MESSAGES, locale), path).replaceAll(sep, "/").replace(/\.ts$/, "");
 }
@@ -91,7 +106,6 @@ function placeholders(message: Message): Set<string> {
   return new Set(forms(message).flatMap((form) => [...form.matchAll(/\{(\w+)\}/g)].map((match) => match[1] ?? "")));
 }
 
-/** The index after the string literal that starts at `start`. */
 function stringEnd(text: string, start: number): number {
   const quote = text[start];
   for (let index = start + 1; index < text.length; index += 1) {
@@ -103,10 +117,6 @@ function stringEnd(text: string, start: number): number {
   throw new Error("a string literal does not end.");
 }
 
-/**
- * Splits the `messages` object at its top-level commas. Each entry keeps the comments and blank
- * lines above its key, so they move with it.
- */
 function catalogEntries(text: string): { head: string; entries: string[]; tail: string } {
   const open = text.indexOf(OBJECT_START);
   if (open < 0 || text.indexOf(OBJECT_START, open + 1) >= 0) throw new Error(`expected one \`${OBJECT_START}\`.`);
@@ -150,7 +160,6 @@ function entryKey(entry: string): string {
   return key;
 }
 
-/** Puts the keys of a translated module in `order`. Keys that English does not have go last. */
 function sortCatalog(text: string, order: readonly string[]): string {
   const { head, entries, tail } = catalogEntries(text);
   const rank = new Map(order.map((key, index) => [key, index]));
@@ -158,7 +167,6 @@ function sortCatalog(text: string, order: readonly string[]): string {
     .map((entry, index) => ({ entry, rank: rank.get(entryKey(entry)) ?? order.length + index }))
     .sort((left, right) => left.rank - right.rank)
     .map(({ entry }) => entry);
-  // A blank line separates groups; the first key in the object has none above it.
   const [first, ...rest] = sorted;
   if (first === undefined) return text;
   return `${head}${[first.replace(/^\n(?:[ \t]*\n)+/, "\n"), ...rest].join(",")},${tail}`;
@@ -200,6 +208,20 @@ const coverage: Record<string, Record<string, Coverage>> = {};
 const untranslated: Record<string, string[]> = {};
 const outOfOrder: string[] = [];
 const fix = process.argv.includes("--fix");
+
+if (fix) writeHantCatalog();
+const { NATIVE_NAMES_FILE, nativeNamesStale, writeNativeNames } = await import("./mobile-native-names");
+
+if (fix) {
+  writeNativeNames();
+} else {
+  if (nativeNamesStale()) {
+    failures.push(`${NATIVE_NAMES_FILE} is not made from the catalog. Run \`bun run i18n:check --fix\`.`);
+  }
+  for (const path of staleHantFiles()) {
+    failures.push(`${path} is not made from ${HANT_SOURCE_LOCALE}. Run \`bun run i18n:check --fix\`.`);
+  }
+}
 
 for (const locale of TRANSLATED_LOCALES.filter((locale) => locale !== "en")) {
   const paths = modulePaths(locale);
@@ -255,8 +277,45 @@ for (const locale of TRANSLATED_LOCALES.filter((locale) => locale !== "en")) {
   }
 }
 
-// Each source template, with a number for {count} and its own placeholder text for the rest, must
-// map back to its own key only.
+const gapsFile = relative(ROOT, GAPS);
+const known = JSON.parse(readFileSync(GAPS, "utf8"));
+const listed = new Map<string, readonly unknown[]>();
+if (isDynamicRecord(known)) {
+  for (const [key, locales] of Object.entries(known)) {
+    if (Array.isArray(locales)) listed.set(key, locales);
+    else failures.push(`${gapsFile}: ${key} must have a list of locale tags.`);
+  }
+} else {
+  failures.push(`${gapsFile} must be an object of keys and locale tags.`);
+}
+const accept = process.argv.find((arg) => arg.startsWith("--accept="))?.slice("--accept=".length);
+if (accept !== undefined && !(accept in untranslated)) failures.push(`--accept=${accept} is not a translated locale.`);
+const gaps = new Map<string, string[]>();
+const missing = Object.entries(untranslated).map(([locale, keys]) => [locale, new Set(keys)] as const);
+for (const key of [...owner.keys()].sort()) {
+  const locales: string[] = [];
+  for (const [locale, keys] of missing) {
+    if (!keys.has(key)) continue;
+    if (locale === HANT_LOCALE && listed.get(key)?.includes(HANT_SOURCE_LOCALE)) continue;
+    if (listed.get(key)?.includes(locale) || locale === accept) locales.push(locale);
+    else failures.push(`${locale}/${owner.get(key)}.ts: ${key} is not translated. Translate it; see docs/i18n.md.`);
+  }
+  if (locales.length > 0) gaps.set(key, locales);
+}
+if (fix || accept) {
+  const entries = [...gaps];
+  const lines = entries.map(([key, locales], index) => {
+    const line = `  ${JSON.stringify(key)}: [${locales.map((locale) => JSON.stringify(locale)).join(", ")}]`;
+    if (line.length + (index < entries.length - 1 ? 1 : 0) <= 120) return line;
+    return `  ${JSON.stringify(key)}: [\n${locales.map((locale) => `    ${JSON.stringify(locale)}`).join(",\n")}\n  ]`;
+  });
+  writeFileSync(GAPS, `{\n${lines.join(",\n")}\n}\n`);
+} else if (
+  [...listed].some(([key, locales]) => locales.some((locale) => !gaps.get(key)?.some((tag) => tag === locale)))
+) {
+  failures.push(`${gapsFile} lists keys that are translated or removed. Run \`bun run i18n:check --fix\`.`);
+}
+
 for (const [name, messages] of english) {
   if (!name.startsWith("error/") && !name.startsWith("status/")) continue;
   for (const [key, message] of Object.entries(messages)) {
@@ -272,13 +331,19 @@ for (const [name, messages] of english) {
   }
 }
 
-const code = CODE_ROOTS.flatMap((root) => files(resolve(ROOT, root), CODE_EXTENSIONS))
+const codeTexts = CODE_ROOTS.flatMap((root) => files(resolve(ROOT, root), CODE_EXTENSIONS))
   .filter((path) => !path.startsWith(MESSAGES))
-  .map((path) => readFileSync(path, "utf8"))
-  .join("\n");
+  .map((path) => readFileSync(path, "utf8"));
+const literals = new Set(codeTexts.flatMap((text) => Array.from(text.matchAll(KEY_LITERAL), (match) => match[2])));
+let joinedCode: string | undefined;
+function usedInCode(key: string): boolean {
+  if (KEY_TEXT.test(key)) return literals.has(key);
+  joinedCode ??= codeTexts.join("\n");
+  return joinedCode.includes(`"${key}"`) || joinedCode.includes(`'${key}'`) || joinedCode.includes(`\`${key}\``);
+}
 for (const [key, name] of owner) {
   if (RELEASED_SOURCE_KEYS.has(key)) continue;
-  if (!code.includes(`"${key}"`) && !code.includes(`'${key}'`) && !code.includes(`\`${key}\``)) {
+  if (!usedInCode(key)) {
     failures.push(`en/${name}.ts: ${key} is not used. Remove it, or name it as a literal where it renders.`);
   }
 }

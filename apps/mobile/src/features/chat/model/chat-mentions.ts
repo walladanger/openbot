@@ -1,29 +1,29 @@
-import { chatTagReferences, serializeChatTagReference } from "@openbot/contracts/chat-tag-references";
+import {
+  type ChatTagReference,
+  chatTagReferences,
+  EVERYONE_MENTION,
+  serializeChatTagReference,
+} from "@openbot/contracts/chat-tag-references";
 
 export function mentionDraft(source: string) {
   let cursor = 0;
   let text = "";
   const mentions = [];
   for (const reference of chatTagReferences(source)) {
-    if (
-      reference.kind !== "agent" &&
-      reference.kind !== "quote" &&
-      reference.kind !== "skill" &&
-      reference.kind !== "mcp"
-    )
-      continue;
     text += source.slice(cursor, reference.start);
     const start = text.length;
-    // A quote keeps its marker through an edit, as a mention does. The phone cannot jump to its source.
-    // A skill or an app reads as its name after @, as the desktop chip does; its marker goes to the host.
-    text += reference.kind === "quote" ? `“${reference.name}”` : `@${reference.name}`;
+    text += mentionText(reference);
     mentions.push({ start, end: text.length, reference, wire: source.slice(reference.start, reference.end) });
     cursor = reference.end;
   }
   return { text: text + source.slice(cursor), mentions };
 }
 
-// Preserve identities outside the edit. Editing a mention itself turns it into plain text.
+function mentionText(reference: ChatTagReference): string {
+  if (reference.kind === "quote") return `“${reference.name}”`;
+  return reference.kind === "tab" || reference.kind === "thread" ? reference.name : `@${reference.name}`;
+}
+
 export function editMentionDraft(source: string, next: string): string {
   const previous = mentionDraft(source);
   let start = 0;
@@ -47,21 +47,38 @@ export function editMentionDraft(source: string, next: string): string {
 export function mentionQuery(source: string, cursor: number) {
   if (cursor < 0) return null;
   const draft = mentionDraft(source);
-  const match = /(?:^|\s)@([^@\n]*)$/u.exec(draft.text.slice(0, cursor));
-  const query = match?.[1];
+  const match = /(?:^|\s)([@$])([^@$\n]*)$/u.exec(draft.text.slice(0, cursor));
+  const query = match?.[2];
   if (query === undefined) return null;
   const start = cursor - query.length - 1;
   if (draft.mentions.some((mention) => start >= mention.start && start < mention.end)) return null;
-  return { start, end: cursor, query: query.toLocaleLowerCase() };
+  const trigger: "@" | "$" = match?.[1] === "$" ? "$" : "@";
+  return { start, end: cursor, query: query.toLocaleLowerCase(), trigger };
 }
 
-/** Writes an agent mention, or a skill or app reference as the desktop chip sends it, over the typed `@query`. */
+export function matchesEveryone(query: string, label: string): boolean {
+  const typed = query.trimStart();
+  return EVERYONE_MENTION.slice(1).startsWith(typed) || label.toLocaleLowerCase().startsWith(typed);
+}
+
+export function everyoneAddressed(query: string): boolean {
+  return query.startsWith(`${EVERYONE_MENTION.slice(1)} `);
+}
+
 export function insertMention(
   source: string,
   range: { start: number; end: number },
   agent: { id: string; name: string },
-  kind: "agent" | "skill" | "mcp" = "agent",
+  kind: "agent" | "skill" | "mcp" | "tab" | "thread" = "agent",
 ) {
+  return replaceQuery(source, range, serializeChatTagReference(kind, agent.name, agent.id));
+}
+
+export function insertEveryone(source: string, range: { start: number; end: number }) {
+  return replaceQuery(source, range, EVERYONE_MENTION);
+}
+
+function replaceQuery(source: string, range: { start: number; end: number }, wire: string) {
   const wireOffset = (position: number) => {
     let offset = position;
     for (const mention of mentionDraft(source).mentions) {
@@ -71,22 +88,19 @@ export function insertMention(
   };
   const before = source.slice(0, wireOffset(range.start));
   const after = source.slice(wireOffset(range.end));
-  return `${before}${serializeChatTagReference(kind, agent.name, agent.id)} ${after}`;
+  return `${before}${wire} ${after}`;
 }
 
 interface MentionMatcher {
   expression: RegExp;
-  /** The place in the agent list of each lower-case name. */
   indexByName: ReadonlyMap<string, number>;
 }
 
-/** One matcher for each agent list: the text of every message token reads the same list. */
 const mentionMatchers = new WeakMap<readonly { name: string }[], MentionMatcher | null>();
 
 function mentionMatcher(agents: readonly { name: string }[]): MentionMatcher | null {
   const cached = mentionMatchers.get(agents);
   if (cached !== undefined) return cached;
-  // The longest name first, so a name that starts another name does not take its match.
   const ordered = agents
     .map((agent, index) => ({ name: agent.name, index }))
     .filter((agent) => agent.name.length > 0)
@@ -101,13 +115,11 @@ function mentionMatcher(agents: readonly { name: string }[]): MentionMatcher | n
   return matcher;
 }
 
-/** Display-only matching for prose from providers and older messages. Never changes stored text. */
 export function plainMentionParts<T extends { id: string; name: string }>(body: string, agents: readonly T[]) {
   const matcher = mentionMatcher(agents);
   const parts: Array<{ text: string; agent: T | undefined }> = [];
   if (!matcher) return [{ text: body, agent: undefined }];
   let cursor = 0;
-  // `matchAll` reads a copy of the expression, so the shared expression keeps no state.
   for (const match of body.matchAll(matcher.expression)) {
     if (match.index > 0 && /[\p{L}\p{N}_@]/u.test(body.charAt(match.index - 1))) continue;
     if (match.index > cursor) parts.push({ text: body.slice(cursor, match.index), agent: undefined });

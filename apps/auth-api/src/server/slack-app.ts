@@ -1,22 +1,17 @@
-import type { RemoteFailure } from "./remote-control-plane";
-// The OpenBot Slack app's OAuth install. One app serves every workspace: a workspace member installs
-// it once, and the workspace is linked to one OpenBot host, which answers all of its messages. The
-// Worker exchanges the code because the client secret lives here, records only which host answers
-// the workspace, and seals the bot token to the host's key. It keeps no token. The sealed grant goes
-// back to the desktop in the URL fragment of `/slack/connect`.
-
 import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
 import { SLACK_BOT_SCOPES } from "@openbot/contracts/slack-app";
 import { isRawP256PublicKey, sealSlackWorkspaceGrant } from "@openbot/contracts/slack-workspace-grant";
 import { Effect, Schema } from "effect";
+import type { AuthEventOutbox } from "./auth-event-push";
 import { decodeBase64Url, encodeBase64Url, hmacSha256, importHmacSha256Key } from "./crypto";
+import type { RemoteFailure } from "./remote-control-plane";
 import { authEventStatement } from "./remote-control-plane";
+import { purgeSignalRoutes, routeCacheKey, type SignalRouteCache, signalRouteCache } from "./signal-route-cache";
 import type { AuthUser, WorkerBindings } from "./types";
 
 const STATE_TTL_MS = 10 * 60_000;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/u;
 const SLACK_ID_PATTERN = /^[A-Z0-9]{1,32}$/u;
-/** Development only: the dev app's listener on the same computer as the browser. */
 const DEVELOPMENT_RETURN_PATTERN = /^http:\/\/127\.0\.0\.1:[0-9]{2,5}\/slack-workspace$/u;
 
 export class SlackAppError extends Schema.TaggedError<SlackAppError>()("SlackAppError", {
@@ -58,7 +53,6 @@ const SlackGrant = Schema.Struct({
 });
 
 export class SlackAppService {
-  readonly #database: D1Database;
   readonly #clientId: string;
   readonly #clientSecret: string;
   readonly #stateSecret: string;
@@ -66,14 +60,26 @@ export class SlackAppService {
   readonly #now: () => number;
   readonly #developmentOrigin: string | null;
   readonly #flushAuthEvents: () => Effect.Effect<void, RemoteFailure>;
+  readonly #routeWrites: { readonly database: D1Database; readonly outbox: AuthEventOutbox };
+  readonly #routeCache: SignalRouteCache | null;
 
   constructor(
     bindings: Pick<
       WorkerBindings,
-      "DB" | "SLACK_CLIENT_ID" | "SLACK_CLIENT_SECRET" | "SLACK_STATE_SECRET" | "SLACK_DEV_PUBLIC_ORIGIN"
+      | "DB"
+      | "SLACK_CLIENT_ID"
+      | "SLACK_CLIENT_SECRET"
+      | "SLACK_STATE_SECRET"
+      | "SLACK_DEV_PUBLIC_ORIGIN"
+      | "SIGNAL_ROUTE_CACHE"
+      | "SIGNAL_ROUTE_CACHE_TTL_S"
     >,
-    // Sends the queued Signal events. The Worker passes its delivery; the cron sends them otherwise.
-    options: { fetch?: Fetch; now?: () => number; flushAuthEvents?: () => Effect.Effect<void, RemoteFailure> } = {},
+    options: {
+      fetch?: Fetch;
+      now?: () => number;
+      flushAuthEvents?: () => Effect.Effect<void, RemoteFailure>;
+      hostTruth?: D1Database | null;
+    } = {},
   ) {
     const clientId = bindings.SLACK_CLIENT_ID?.trim();
     const clientSecret = bindings.SLACK_CLIENT_SECRET?.trim();
@@ -81,7 +87,6 @@ export class SlackAppService {
     if (!clientId || !clientSecret || !stateSecret || new TextEncoder().encode(stateSecret).byteLength < 32) {
       throw new SlackAppError(503, "slack_not_configured", "The OpenBot Slack app is not configured.");
     }
-    this.#database = bindings.DB;
     this.#clientId = clientId;
     this.#clientSecret = clientSecret;
     this.#stateSecret = stateSecret;
@@ -89,17 +94,15 @@ export class SlackAppService {
     this.#now = options.now ?? Date.now;
     this.#developmentOrigin = bindings.SLACK_DEV_PUBLIC_ORIGIN?.trim() || null;
     this.#flushAuthEvents = options.flushAuthEvents ?? (() => Effect.void);
+    this.#routeWrites = options.hostTruth
+      ? { database: options.hostTruth, outbox: "host" }
+      : { database: bindings.DB, outbox: "main" };
+    this.#routeCache = signalRouteCache(bindings);
   }
 
-  /**
-   * Where Slack sends the browser back. A local development API is plain HTTP, which Slack refuses,
-   * so `bun run dev:slack` gives it a public HTTPS tunnel origin.
-   */
   redirectUri(requestUrl: string): string {
     return new URL("/v2/slack/callback", this.#developmentOrigin ?? requestUrl).toString();
   }
-
-  /** The Slack install URL for one connect of one host that the account owns. */
 
   readonly authorizeUrl = Effect.fn("SlackAppService.authorizeUrl")(function* (
     this: SlackAppService,
@@ -109,7 +112,6 @@ export class SlackAppService {
     if (!NONCE_PATTERN.test(input.hostNonce) || !isRawP256PublicKey(input.hostPublicKey)) {
       return yield* new SlackAppError(400, "invalid_slack_request", "The Slack sign-in request is invalid.");
     }
-    // Only a development API takes a return address, and only one on this computer's loopback.
     if (
       input.returnUrl !== undefined &&
       (!this.#developmentOrigin || !DEVELOPMENT_RETURN_PATTERN.test(input.returnUrl))
@@ -117,7 +119,7 @@ export class SlackAppService {
       return yield* new SlackAppError(400, "invalid_slack_request", "The Slack sign-in request is invalid.");
     }
     const host = yield* slackCall(() =>
-      this.#database
+      this.#routeWrites.database
         .prepare("SELECT owner_user_id FROM remote_hosts WHERE host_id = ? LIMIT 1")
         .bind(input.hostId)
         .first<{ owner_user_id: string }>(),
@@ -140,14 +142,6 @@ export class SlackAppService {
     url.searchParams.set("state", state);
     return url.toString();
   }).bind(this);
-
-  /**
-   * Exchanges the code, links the workspace to the host in `state`, and seals the bot token to the
-   * host key. Returns what the desktop needs: the nonce, to find its connect, and the sealed grant.
-   *
-   * A workspace answers to one host. The account that connected it can move it to another of its
-   * hosts; another account gets `slack_workspace_taken` until the first host disconnects.
-   */
 
   readonly complete = Effect.fn("SlackAppService.complete")(function* (
     this: SlackAppService,
@@ -187,13 +181,10 @@ export class SlackAppService {
     const team = grant.team;
     if (!SLACK_ID_PATTERN.test(team.id))
       return yield* new SlackAppError(502, "slack_exchange_failed", "Slack did not accept the install.");
-    // One statement, so two connects at once cannot both win. Another account's row stays as it is.
-    // When the link is made, Signal drops any older route of the workspace: a host that the workspace
-    // moved away from cannot keep it with the ticket it holds.
     const now = this.#now();
     const [linked] = yield* slackCall(() =>
-      this.#database.batch([
-        this.#database
+      this.#routeWrites.database.batch([
+        this.#routeWrites.database
           .prepare(
             `INSERT INTO slack_workspace_routes (team_id, host_id, account_id, app_id, bot_user_id, connected_at)
            VALUES (?, ?, ?, ?, ?, ?)
@@ -203,16 +194,24 @@ export class SlackAppService {
           )
           .bind(team.id, state.h, state.u, grant.app_id, grant.bot_user_id, now),
         authEventStatement(
-          this.#database,
+          this.#routeWrites.database,
           { type: "slack-route-revoked", appId: grant.app_id, teamId: team.id, through: now - 1 },
           now,
           {
             sql: "EXISTS (SELECT 1 FROM slack_workspace_routes WHERE team_id = ? AND account_id = ? AND connected_at = ?)",
             binds: [team.id, state.u, now],
           },
+          undefined,
+          this.#routeWrites.outbox,
         ),
       ]),
     );
+    if (linked?.meta.changes)
+      yield* purgeSignalRoutes(
+        this.#routeCache,
+        [routeCacheKey({ platform: "slack", appId: grant.app_id, teamId: team.id })],
+        this.#now(),
+      );
     yield* this.#flushAuthEvents().pipe(
       Effect.mapError((error) => (error instanceof SlackAppError ? error : new SlackOperationError({}))),
     );

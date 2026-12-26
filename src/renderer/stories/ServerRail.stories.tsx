@@ -14,8 +14,7 @@ const args: Parameters<typeof ServerRail>[0] = {
   onOpenSettings: fn(),
   onLeave: fn(),
   onDelete: fn(),
-  // The stopped hosted server in `mock-hosted-servers.ts`.
-  canDelete: (serverId) => serverId === "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+  canDelete: (serverId) => serverId === "local" || serverId === "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
 };
 
 const MANY_SERVERS = createManyServers();
@@ -95,6 +94,15 @@ export const OfflineRemote: Story = {
   },
 };
 
+export const RemoteOnly: Story = {
+  args: {
+    servers: STORY_SERVERS.filter((server) => server.kind === "remote").map((server, index) => ({
+      ...server,
+      active: index === 0,
+    })),
+  },
+};
+
 export const ManyServers: Story = {
   args: { servers: MANY_SERVERS },
 };
@@ -109,7 +117,6 @@ export const RemoteSelected: Story = {
   },
 };
 
-/** A server that the user joined and does not own, so its menu can leave it. */
 export const JoinedServer: Story = {
   args: {
     servers: STORY_SERVERS.map((server) => (server.id === "team" ? { ...server, role: "member" as const } : server)),
@@ -120,7 +127,6 @@ export const Muted: Story = {
   args: { servers: STORY_SERVERS.map((server) => ({ ...server, notificationsMuted: server.kind === "remote" })) },
 };
 
-/** A remote server muted for one hour, with notifications set to only when it needs me. */
 export const MutedUntil: Story = {
   args: {
     servers: STORY_SERVERS.map((server) =>

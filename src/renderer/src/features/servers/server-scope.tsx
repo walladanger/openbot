@@ -1,8 +1,11 @@
 import type { ChannelSummary } from "@openbot/contracts/ipc";
+import { AGENT_NOTIFICATION_LEVELS_CAPABILITY } from "@openbot/contracts/team-protocol/agent-notification-levels-v1";
 import { AGENT_HIDDEN_CAPABILITY } from "@openbot/contracts/team-protocol/current";
 import { SIDEBAR_PINS_CAPABILITY } from "@openbot/contracts/team-protocol/sidebar-pins-v1";
+import { SYNC_CAPABILITY } from "@openbot/contracts/team-protocol/sync-v1";
 import { createRemoteConnectionRecovery, type RemoteRecoveryStatus } from "@openbot/team-client/remote-recovery";
 import { markRemoteSync } from "@openbot/team-client/sync-profile";
+import { MAIN_THREAD_ID } from "@openbot/ui/features/conversation/threads/thread-types";
 import { currentText } from "@openbot/ui/text";
 import type { UserErrorDetails } from "@openbot/user-errors";
 import {
@@ -16,7 +19,7 @@ import {
   onSettled,
   untrack,
 } from "solid-js";
-import { isGlobalSearchShortcut } from "../../global-search-shortcut";
+import { createShortcut } from "../../keyboard-shortcut-preference";
 import { useNavigation } from "../../navigation";
 import { createSimpleContext } from "../../simple-context";
 import { useAuth } from "../account/account-context";
@@ -26,9 +29,13 @@ import { useBrowserTabs } from "../browser/browser-context";
 import { useChannels } from "../channels/channels-context";
 import { useConversation } from "../conversation/conversation-context";
 import { useDirectMessages } from "../conversation/direct-messages-context";
+import { clearStorageUsageCache } from "../files/storage-usage";
 import { useSetup } from "../onboarding/onboarding-context";
+import { forgetLoadedSchedules, keepLoadedSchedules } from "../schedule/schedule-cache";
 import { useSidebar } from "../sidebar/sidebar-context";
 import { usePresence } from "../team/team-context";
+import { forgetUsageReports, keepUsageReports } from "../usage/usage-report-cache";
+import { deleteCachedWorkflows, keepCachedWorkflows } from "../workflows/workflow-cache";
 import {
   deleteRemoteWorkspaceFrame,
   deleteRemoteWorkspaceFrames,
@@ -40,27 +47,6 @@ import { useServerSwitch } from "./server-switch";
 import { useServers } from "./servers-context";
 import { serversPort } from "./servers-port";
 
-/**
- * One mount per server. Everything below this provider is disposed and rebuilt
- * when the active server changes, which is what removed the twenty-setter
- * teardown `selectServer` used to run and the `resetForServer` slice every
- * per-server domain exported for it.
- *
- * First mount and server switches use the same required reads. Status, models
- * and agents must all succeed before the workspace is ready. Optional reads
- * do not block the workspace. Same-server recovery keeps loaded data.
- *
- * `loaded` replaces `dynamicIslandLoadedServerId`. The old flag had to name a
- * server because one global signal described whichever server was current; here
- * the scope *is* the server, so it is a boolean that starts false on every mount
- * and cannot describe the wrong one. `DynamicIslandBridge` reads it to avoid
- * publishing a half-loaded workspace to main.
- *
- * The two window listeners live here rather than in the global bootstrap because
- * both read scoped state: ⌘K needs the navigation domain, and focus needs the
- * open agent chat, its read state and the open direct conversation. They are
- * registered per mount, which is what the returned cleanup is for.
- */
 const ServerScope = createSimpleContext({
   name: "Server scope",
   init: () => {
@@ -74,6 +60,9 @@ const ServerScope = createSimpleContext({
       setPendingChannelSelection,
       pendingThreadSelection,
       setPendingThreadSelection,
+      pendingMessageSelection,
+      setPendingMessageSelection,
+      serverOpenTiming,
     } = useServerSwitch();
     const agentThreads = useAgentThreads();
     const channels = useChannels();
@@ -93,6 +82,8 @@ const ServerScope = createSimpleContext({
       applyStoredAgents,
       applyFrameAgents,
       applyUserHiddenAgents,
+      applyOwnAgentLevels,
+      ownAgentLevelsApplied,
       userHiddenAgents,
     } = useAgents();
     const {
@@ -109,25 +100,25 @@ const ServerScope = createSimpleContext({
       reconcileActiveServerPins,
       syncActiveServerPins,
     } = useSidebar();
-    const { globalSearchOpen, setGlobalSearchVisibility, selectAgent } = useNavigation();
+    const { setGlobalSearchVisibility, selectAgent, openAgentMessage } = useNavigation();
     const { conversations, clearRecentReplies, requestConversationRead, applyConversationReads, isAgentChatOpen } =
       useConversation();
 
     const [bootstrapReady, setBootstrapReady] = createSignal(false);
-    /** The channel rows of the saved frame, with no text. The sidebar shows them until the host lists channels. */
     const [frameChannels, setFrameChannels] = createSignal<ChannelSummary[]>([]);
     const [connection, setConnection] = createStore<{
       hasContent: boolean;
+      synced: boolean;
       loading: boolean;
       sequence: number | undefined;
       failed: boolean;
-      /** Why the last load failed, for the connection notice. Null when `failed` is false. */
       failure: UserErrorDetails | null;
       panelsFailed: boolean;
       panelsLoading: boolean;
       recovery: RemoteRecoveryStatus;
     }>({
       hasContent: false,
+      synced: false,
       loading: true,
       sequence: undefined,
       failed: false,
@@ -137,15 +128,30 @@ const ServerScope = createSimpleContext({
       recovery: { phase: "connecting", attempt: 0, remainingSeconds: 0 },
     });
     const selectedServer = () => servers().find((candidate) => candidate.id === activeServerId());
-    const transportReady = () => selectedServer()?.kind !== "remote" || selectedServer()?.state === "online";
+    const transportReady = () => {
+      const server = selectedServer();
+      if (!server) return false;
+      if (server.kind !== "remote") return true;
+      return server.state === "online" && centralAuth().status !== "loading" && !server.capabilitiesPending;
+    };
     const loaded = () =>
       connection.hasContent &&
       !connection.loading &&
       connection.sequence === selectedServer()?.connectionSequence &&
       connection.recovery.phase === "online" &&
       transportReady();
+    createEffect(
+      () => (loaded() ? activeServerId() : undefined),
+      (serverId) => {
+        if (!serverId) return;
+        setConnection((draft) => {
+          draft.synced = true;
+        });
+        serverOpenTiming.shown(serverId, "live");
+      },
+    );
     const recovery = createRemoteConnectionRecovery(
-      loadWorkspace,
+      () => Promise.resolve().then(loadWorkspace),
       (error) => {
         if (!scopeIsCurrent()) return;
         const text = currentText();
@@ -164,18 +170,30 @@ const ServerScope = createSimpleContext({
       },
     );
     const owner = getOwner();
-    /** This scope still owns the screen - the successor to `activeServerId() !== serverId`. */
     const scopeIsCurrent = (): boolean => !(owner && isDisposed(owner));
 
     const signedInAccount = () => {
       const auth = centralAuth();
       return auth.status === "signed_in" ? auth.user.id : null;
     };
-    /** The account signed in when the last load started. Undefined until a load starts. */
     let loadedAccount: string | null | undefined;
 
     let loadGeneration = 0;
+    let loadingSequence: number | undefined;
+    let fullLoad: { serverId: string; account: string | null; sequence: number | undefined } | undefined;
     async function loadWorkspace(): Promise<void> {
+      if (!scopeIsCurrent() || !bootstrapReady() || !serversLoaded()) return;
+      loadingSequence = undefined;
+      try {
+        await readWorkspace((sequence) => {
+          loadingSequence = sequence;
+        });
+      } finally {
+        loadingSequence = undefined;
+      }
+    }
+
+    async function readWorkspace(started: (sequence: number | undefined) => void): Promise<void> {
       const generation = ++loadGeneration;
       const serverId = activeServerId();
       const server = selectedServer();
@@ -183,38 +201,44 @@ const ServerScope = createSimpleContext({
       const isCurrent = () =>
         scopeIsCurrent() && generation === loadGeneration && sequence === selectedServer()?.connectionSequence;
       if (!isCurrent() || !transportReady()) return;
+      if (server?.kind === "remote" && server.compatibility?.hostAppVersion) started(sequence);
       if (server?.kind === "remote") markRemoteSync("workspace-load");
-      loadedAccount = untrack(signedInAccount);
+      const account = untrack(signedInAccount);
+      const syncResumes =
+        server?.kind === "remote" &&
+        serverSupportsCapability(server, SYNC_CAPABILITY) &&
+        connection.hasContent &&
+        fullLoad?.serverId === serverId &&
+        fullLoad.account === account &&
+        fullLoad.sequence !== sequence;
+      loadedAccount = account;
       setConnection((draft) => {
         draft.failed = false;
         draft.failure = null;
         draft.loading = true;
       });
-      // The panels do not wait for the agents: a starting host answers its layout at once but holds the
-      // agent list until its agents load, and agents shown before their sections show ungrouped.
-      void loadPanels();
-      const [status, models, agents, reads] = await Promise.all([
+      void loadPanels(syncResumes);
+      const [status, models, synced] = await Promise.all([
         serversPort().agent.getStatus(serverId),
         serversPort().agent.listModels(serverId),
-        serversPort().agent.listAgents(serverId),
-        serversPort()
-          .agent.listConversationReads(serverId)
-          .catch(() => null),
+        syncResumes ? null : readSyncedWorkspace(serverId),
       ]);
       if (!isCurrent()) return;
       setAgentStatus(status);
       setModelOptions(models);
-      if (reads) applyConversationReads(reads);
-      applyStoredAgents(agents);
-      reconcileActiveServerPins(agents.map((agent) => agent.id));
+      if (synced?.reads) applyConversationReads(synced.reads);
+      if (synced) {
+        applyStoredAgents(synced.agents);
+        reconcileActiveServerPins(synced.agents.map((agent) => agent.id));
+      }
       setConnection((draft) => {
         draft.hasContent = true;
         draft.loading = false;
         draft.sequence = sequence;
       });
-      if (server?.kind === "remote" && loadedAccount)
-        saveRemoteWorkspaceFrame(loadedAccount, serverId, { agents, models });
-      // By id: a chat window can show a server that the main window does not.
+      fullLoad = { serverId, account, sequence };
+      if (server?.kind === "remote" && account)
+        saveRemoteWorkspaceFrame(account, serverId, synced ? { agents: synced.agents, models } : { models });
       void serversPort()
         .servers.getPresenceFor(serverId)
         .then((value) => {
@@ -225,7 +249,17 @@ const ServerScope = createSimpleContext({
       void refreshDirectConversation();
     }
 
-    async function loadPanels() {
+    async function readSyncedWorkspace(serverId: string) {
+      const [agents, reads] = await Promise.all([
+        serversPort().agent.listAgents(serverId),
+        serversPort()
+          .agent.listConversationReads(serverId)
+          .catch(() => null),
+      ]);
+      return { agents, reads };
+    }
+
+    async function loadPanels(syncResumes: boolean) {
       const generation = loadGeneration;
       const server = selectedServer();
       const sequence = server?.connectionSequence;
@@ -242,23 +276,21 @@ const ServerScope = createSimpleContext({
           });
       };
       const account = server?.kind === "remote" ? untrack(signedInAccount) : null;
-      const reads = [
-        loadSidebarLayout(server)
-          .then((value) => {
-            // A layout event can land while this read is in flight. The newer revision stays.
-            if (value && isCurrent()) {
-              setSidebarLayout((current) => (value.revision >= current.revision ? value : current));
-              if (account && server) saveRemoteWorkspaceFrame(account, server.id, { sidebarLayout: value });
-            }
-          })
-          .catch(failed),
-      ];
-      // A server with `sidebar-pins-v1` keeps the pins of the user for all of their devices. Until it
-      // answers, and when it cannot, the pins of this computer stay.
-      if (server && serverSupportsCapability(server, SIDEBAR_PINS_CAPABILITY))
+      const reads: Promise<void>[] = [];
+      if (!syncResumes)
+        reads.push(
+          loadSidebarLayout(server)
+            .then((value) => {
+              if (value && isCurrent()) {
+                setSidebarLayout((current) => (value.revision >= current.revision ? value : current));
+                if (account && server) saveRemoteWorkspaceFrame(account, server.id, { sidebarLayout: value });
+              }
+            })
+            .catch(failed),
+        );
+      if (!syncResumes && server && serverSupportsCapability(server, SIDEBAR_PINS_CAPABILITY))
         void syncActiveServerPins().catch(() => undefined);
-      // A joined server without `agent-hidden-v1` has no hidden agents.
-      if (server && serverSupportsCapability(server, AGENT_HIDDEN_CAPABILITY)) {
+      if (!syncResumes && server && serverSupportsCapability(server, AGENT_HIDDEN_CAPABILITY)) {
         reads.push(
           serversPort()
             .agent.listHiddenAgents(server.id)
@@ -269,6 +301,15 @@ const ServerScope = createSimpleContext({
             })
             .catch(failed),
         );
+      }
+      if (!syncResumes && server && serverSupportsCapability(server, AGENT_NOTIFICATION_LEVELS_CAPABILITY)) {
+        const appliedBefore = ownAgentLevelsApplied();
+        void serversPort()
+          .agent.listAgentNotificationLevels(server.id)
+          .then((value) => {
+            if (isCurrent() && ownAgentLevelsApplied() === appliedBefore) applyOwnAgentLevels(value);
+          })
+          .catch(() => undefined);
       }
       if (supportsBrowser(server)) {
         const applyDisplayState = beginBrowserLoad();
@@ -294,22 +335,12 @@ const ServerScope = createSimpleContext({
         });
     }
 
+    createShortcut("globalSearch", () => setGlobalSearchVisibility(true), {
+      enabled: () =>
+        Boolean(selectedServer()) && centralAuth().status === "signed_in" && setupState()?.completed === true,
+    });
+
     onSettled(() => {
-      const handleGlobalSearchShortcut = (event: KeyboardEvent) => {
-        if (
-          !isGlobalSearchShortcut(event) ||
-          centralAuth().status !== "signed_in" ||
-          setupState()?.completed !== true
-        ) {
-          return;
-        }
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        setGlobalSearchVisibility(!globalSearchOpen());
-      };
-      window.addEventListener("keydown", handleGlobalSearchShortcut);
-      // `Platform` owns the flag and registers its own listener first, so
-      // `appFocused()` already reads true by the time this one runs.
       const handleWindowFocus = () => {
         flush(() => {
           clearRecentReplies();
@@ -317,9 +348,6 @@ const ServerScope = createSimpleContext({
           if (agentId && isAgentChatOpen(agentId) && (conversations[agentId]?.read?.unreadCount ?? 0) > 0) {
             requestConversationRead(agentId);
           }
-          // `conversationVisible` rather than the bare focus this listener runs on: the
-          // agent branch above asks the same question through `isAgentChatOpen`, and a
-          // direct message the Usage report covers was no more seen than an agent reply.
           const memberId = activeDirectMemberId();
           if (memberId && conversationVisible() && (directConversations()[memberId]?.readState?.unreadCount ?? 0) > 0) {
             void markDirectMessagesRead(memberId).catch(() => undefined);
@@ -327,6 +355,8 @@ const ServerScope = createSimpleContext({
         });
       };
       window.addEventListener("focus", handleWindowFocus);
+      const handleNetworkRestored = () => recovery.networkRestored();
+      window.addEventListener("online", handleNetworkRestored);
 
       void initialServersReady.then(() => {
         if (scopeIsCurrent()) setBootstrapReady(true);
@@ -335,14 +365,11 @@ const ServerScope = createSimpleContext({
       return () => {
         loadGeneration += 1;
         recovery.dispose();
-        window.removeEventListener("keydown", handleGlobalSearchShortcut);
         window.removeEventListener("focus", handleWindowFocus);
+        window.removeEventListener("online", handleNetworkRestored);
       };
     });
 
-    // A joined server shows the frame of its last load while it connects: the sidebar and the agents,
-    // read-only under the connection notice. The first read replaces it. A setup that is not done
-    // shows its own flow, and an empty roster waits for the host, which opens the setup sheet.
     createEffect(
       createMemo(() => {
         const server = selectedServer();
@@ -367,10 +394,10 @@ const ServerScope = createSimpleContext({
             draft.hasContent = true;
           });
           markRemoteSync("workspace-frame");
+          serverOpenTiming.shown(serverId, "saved");
         }),
     );
 
-    // A hide, a restore or a move updates the frame at once, so the next start does not show the old sidebar.
     createEffect(
       () => {
         const server = selectedServer();
@@ -388,11 +415,15 @@ const ServerScope = createSimpleContext({
       },
     );
 
-    // The frames go with the account, with a server that leaves the list, and with ended access.
     createEffect(
       () => centralAuth().status === "signed_out",
       (signedOut) => {
-        if (signedOut) deleteRemoteWorkspaceFrames(null);
+        if (!signedOut) return;
+        deleteRemoteWorkspaceFrames(null);
+        keepCachedWorkflows(null);
+        keepLoadedSchedules(null);
+        keepUsageReports(null);
+        clearStorageUsageCache();
       },
     );
     createEffect(
@@ -405,6 +436,9 @@ const ServerScope = createSimpleContext({
         if (!key) return;
         const [account = "", ...serverIds] = key.split("\0");
         deleteRemoteWorkspaceFrames(account, serverIds);
+        keepCachedWorkflows(account, serverIds);
+        keepLoadedSchedules(account, serverIds);
+        keepUsageReports(account, serverIds);
       },
     );
     createEffect(
@@ -419,6 +453,9 @@ const ServerScope = createSimpleContext({
         if (!key) return;
         const [account = "", serverId = ""] = key.split("\0");
         deleteRemoteWorkspaceFrame(account, serverId);
+        deleteCachedWorkflows(serverId);
+        forgetLoadedSchedules(serverId);
+        forgetUsageReports(serverId);
       },
     );
 
@@ -426,37 +463,60 @@ const ServerScope = createSimpleContext({
       () => serverLoadRequest(),
       (request) =>
         untrack(() => {
-          if (request?.serverId === activeServerId()) recovery.refresh();
+          if (request?.serverId !== activeServerId()) return;
+          if (request.connectionSequence !== undefined && request.connectionSequence === loadingSequence) return;
+          recovery.refresh();
         }),
     );
 
-    // Read states and direct threads belong to the signed-in reader. At a cold start the saved account
-    // can restore after the first load, which then had no reader, so a sign-in, or another account,
-    // loads the workspace again.
     createEffect(signedInAccount, (account) =>
       untrack(() => {
         if (account && loadedAccount !== undefined && account !== loadedAccount) recovery.refresh();
       }),
     );
 
+    let wasReady = false;
+    let readyServerId: ReturnType<typeof activeServerId> | undefined;
     createEffect(
       () => ({ ready: bootstrapReady() && serversLoaded() && transportReady(), id: activeServerId() }),
-      ({ ready }) => {
+      ({ ready, id }) => {
         if (!ready) loadGeneration += 1;
         recovery.setActive(ready);
+        if (ready && (!wasReady || id !== readyServerId)) recovery.resetBackoff();
+        wasReady = ready;
+        readyServerId = id;
       },
     );
 
-    // "Select this agent once you are on its server" - written before the switch
-    // by the marketplace and the Dynamic Island, consumed by whichever scope the
-    // switch lands in. It is taken rather than read so a later mount cannot
-    // replay it.
     createEffect(
       () => pendingAgentSelection(),
       (agentId) => {
         if (!agentId) return;
         setPendingAgentSelection(null);
         selectAgent(agentId);
+      },
+    );
+    createEffect(
+      () => {
+        const target = pendingMessageSelection();
+        if (!target) return null;
+        const server = selectedServer();
+        const valid =
+          target.accountId === signedInAccount() &&
+          target.serverId === server?.id &&
+          (server.kind === "local" || server.state === "online" || server.state === "connecting") &&
+          !connection.failed;
+        if (valid && !loaded()) return null;
+        return { target, valid };
+      },
+      (selection) => {
+        if (!selection) return;
+        setPendingMessageSelection(null);
+        if (!selection.valid) return;
+        const { agentId, messageId } = selection.target;
+        untrack(() => {
+          if (selectAgent(agentId, MAIN_THREAD_ID)) void openAgentMessage(agentId, messageId);
+        });
       },
     );
     createEffect(
@@ -476,7 +536,7 @@ const ServerScope = createSimpleContext({
       },
     );
 
-    return { loaded, connection, frameChannels, retryPanels: loadPanels, retry: () => recovery.refresh() };
+    return { loaded, connection, frameChannels, retryPanels: () => loadPanels(false), retry: () => recovery.refresh() };
   },
 });
 

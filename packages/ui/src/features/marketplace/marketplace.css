@@ -1,13 +1,6 @@
-/* The Marketplace window: agents, apps and skills, and a page for each. Tokens only. */
-
-/* ---------------------------------------------------------------- window */
-
-/* A page of the window: the window card draws the surface, the line and the corner. */
 .skills-marketplace {
-  /* One inset for the whole window: the top bar title and the body start on it. */
   --marketplace-inset: var(--openbot-space-6);
   display: grid;
-  /* The side panel has the width of the settings page nav. The top row is above both columns. */
   grid-template-columns: max(var(--left-panel-width, 280px), 220px) minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   width: 100%;
@@ -16,12 +9,11 @@
   color: var(--openbot-text-primary);
 }
 
-/* Menus and the connect and confirm dialogs open over the window. */
 .marketplace-menu {
   z-index: calc(var(--openbot-layer-dialog-host) + 1);
 }
 
-body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wizard-dialog):not([data-nested]) {
+body[data-skills-marketplace] :is(.integration-dialog-backdrop, .integration-wizard-dialog):not([data-nested]) {
   z-index: calc(var(--openbot-layer-dialog-host) + 1);
 }
 
@@ -32,13 +24,11 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   gap: var(--openbot-space-3);
   grid-column: 1 / -1;
   min-height: 48px;
-  padding: var(--openbot-space-2) var(--openbot-space-2) var(--openbot-space-2) var(--marketplace-inset);
+  padding-block: var(--openbot-space-2);
+  padding-inline: var(--marketplace-inset) var(--openbot-space-2);
   border-bottom: 1px solid var(--openbot-border);
 }
 
-/* ---------------------------------------------------------------- side panel */
-
-/* As the settings page nav: the title and the kinds, then the apps that the user connected. */
 .marketplace-nav {
   display: flex;
   grid-row: 2;
@@ -49,7 +39,7 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   gap: var(--openbot-space-1);
   overflow-y: auto;
   padding: var(--openbot-space-4) var(--openbot-space-3) var(--openbot-space-3);
-  border-right: 1px solid var(--openbot-border);
+  border-inline-end: 1px solid var(--openbot-border);
 }
 
 .marketplace-nav-title {
@@ -61,7 +51,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   line-height: var(--openbot-leading-lg);
 }
 
-/* The title takes the focus when the page opens, only so a screen reader reads it. */
 .marketplace-nav-title:focus {
   outline: none;
 }
@@ -72,13 +61,10 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   list-style: none;
 }
 
-/* The icon column holds an app logo, which has its own margin, so it is one step bigger than a line icon. The kind
-   icons stay at their size in its center, so all names start at the same place. */
 .marketplace-nav-item {
   grid-template-columns: var(--openbot-icon-lg) minmax(0, 1fr) auto;
 }
 
-/* A row is a shared Button: it keeps the text of a settings row, not the larger text of a button. */
 .ui-button.marketplace-nav-item {
   font: inherit;
   font-size: var(--openbot-text-md);
@@ -89,7 +75,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   font-weight: var(--openbot-weight-medium);
 }
 
-/* The kind that holds the open page is selected, as the page itself is. */
 .marketplace-nav-item[aria-current="location"] {
   background: var(--openbot-bg-control-hover);
   color: var(--openbot-text-primary);
@@ -136,6 +121,21 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   white-space: nowrap;
 }
 
+.marketplace-nav-app[data-off] :is(.marketplace-nav-mark, .marketplace-nav-name) {
+  color: var(--openbot-text-muted);
+}
+
+.marketplace-nav-off {
+  flex: none;
+  margin-inline-start: auto;
+  padding-inline: var(--openbot-space-1-5);
+  border: 1px solid var(--openbot-border);
+  border-radius: var(--openbot-radius-pill);
+  color: var(--openbot-text-muted);
+  font-size: var(--openbot-text-sm);
+  line-height: var(--openbot-leading-sm);
+}
+
 .marketplace-nav-item > .marketplace-nav-warning {
   color: var(--openbot-warning-text);
 }
@@ -148,8 +148,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   scrollbar-gutter: stable;
 }
 
-/* Each list and page has one width, so the content does not move when a page opens. The large list title needs more
-   space below the top bar than the inset gives. */
 .marketplace-frame {
   padding: calc(var(--openbot-space-8) + var(--openbot-space-2)) var(--marketplace-inset) var(--openbot-space-8);
 }
@@ -168,7 +166,8 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   width: fit-content;
   max-width: calc(100% - 32px);
   margin: 0 auto var(--openbot-space-4);
-  padding: var(--openbot-space-1) var(--openbot-space-1) var(--openbot-space-1) var(--openbot-space-3);
+  padding-block: var(--openbot-space-1);
+  padding-inline: var(--openbot-space-3) var(--openbot-space-1);
   border: 1px solid var(--openbot-danger);
   border-radius: var(--openbot-radius-md);
   background: var(--openbot-bg-control);
@@ -185,75 +184,13 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   white-space: nowrap;
 }
 
-/* ---------------------------------------------------------------- heading */
-
-.marketplace-heading {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: var(--openbot-space-1-5);
-  min-width: 0;
+.marketplace-skill-group-head .ui-button > svg[class~="openbot-icon-chevron-right"]:dir(rtl) {
+  transform: scaleX(-1);
 }
 
-.marketplace-title {
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  color: var(--openbot-text-primary);
-  font-size: var(--openbot-text-lg);
-  font-weight: var(--openbot-weight-semibold);
-  line-height: var(--openbot-leading-lg);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/*
- * A parent in the path is plain text until the pointer is on it: then it shows the outline button chip, as the parent
- * in the path did before. The start margin cancels the chip's padding and border, so the text stays on the inset. The
- * end margin cancels less, so the chip does not touch the separator.
- */
-.skills-marketplace .marketplace-crumb-parent {
-  flex: 0 1 auto;
-  min-width: 0;
-  margin-inline: calc(-1 * var(--openbot-space-2) - 1px) calc(-1 * var(--openbot-space-1));
-  overflow: hidden;
-  border-color: transparent;
-  background: transparent;
-  color: var(--openbot-text-muted);
-  font-size: var(--openbot-text-md);
-  font-weight: var(--openbot-weight-medium);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.skills-marketplace .marketplace-crumb-parent:focus-visible {
-  border-color: var(--openbot-border);
-  background: var(--openbot-bg-control);
-  color: var(--openbot-text-primary);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .skills-marketplace .marketplace-crumb-parent:hover:not(:disabled) {
-    border-color: var(--openbot-border);
-    background: var(--openbot-bg-control);
-    color: var(--openbot-text-primary);
-  }
-}
-
-.marketplace-crumb-separator {
-  flex: 0 0 auto;
-  width: var(--openbot-icon-sm);
-  height: var(--openbot-icon-sm);
-  color: var(--openbot-text-muted);
-}
-
-/* A title takes focus when its view opens. The focus is for screen readers, not a control. */
-.marketplace-title:focus,
 .skills-marketplace-body h3[tabindex="-1"]:focus {
   outline: none;
 }
-
-/* ---------------------------------------------------------------- views */
 
 .marketplace-view,
 .marketplace-stack {
@@ -269,6 +206,10 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   gap: var(--openbot-space-4);
 }
 
+.marketplace-app-reason {
+  white-space: normal;
+}
+
 .marketplace-command {
   overflow-wrap: anywhere;
   color: var(--openbot-text-primary);
@@ -276,7 +217,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   font-size: var(--openbot-text-sm);
 }
 
-/* The head of a list: its title and one line, then the search and the filter on one row. */
 .marketplace-browse {
   gap: var(--openbot-space-8);
 }
@@ -316,8 +256,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   justify-self: center;
 }
 
-/* ---------------------------------------------------------------- avatars and marks */
-
 .marketplace-avatar {
   --marketplace-avatar-size: 20px;
   display: inline-grid;
@@ -338,14 +276,12 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   --marketplace-avatar-size: 48px;
 }
 
-/* An agent avatar stands low in its box. Lift it to the middle, as the channel avatar does. */
 .marketplace-avatar > .agent-avatar {
   --agent-avatar-optical-offset: calc(var(--marketplace-avatar-size) * -0.14);
   width: 100%;
   height: 100%;
 }
 
-/* A skill's icon, or a spark, on a quiet tile. */
 .marketplace-skill-mark {
   display: inline-grid;
   flex: none;
@@ -370,7 +306,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   border-radius: var(--openbot-radius-md);
 }
 
-/* A plugin icon in a row. `PluginIcon` also draws the icon of the MCP connect dialog. */
 .skills-marketplace-icon {
   display: grid;
   flex: 0 0 auto;
@@ -410,8 +345,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   height: 60%;
 }
 
-/* ---------------------------------------------------------------- cards */
-
 .marketplace-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
@@ -449,7 +382,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   overflow-wrap: anywhere;
 }
 
-/* The action sits above the hit area, so "Add" adds and the rest of the card opens the page. */
 .marketplace-card-action {
   position: relative;
   z-index: 2;
@@ -489,7 +421,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   background: transparent;
 }
 
-/* The card draws the hover. The shared ghost hover would cover the text above the hit area. */
 .marketplace-hitarea:hover:not(:disabled) {
   background: transparent;
 }
@@ -528,8 +459,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   color: var(--marketplace-done-mark, currentColor);
 }
 
-/* ---------------------------------------------------------------- app list */
-
 .marketplace-app-group {
   display: grid;
   gap: var(--openbot-space-3);
@@ -564,7 +493,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   list-style: none;
 }
 
-/* The row opens the app page; the status control sits above the hit area. */
 .marketplace-app-row {
   position: relative;
   display: flex;
@@ -580,7 +508,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
     background: var(--openbot-bg-control-hover);
   }
 
-  /* The row hover has the color of the Connect button, so on a hovered row the button is one step lighter. */
   .marketplace-app-row:hover .marketplace-app-action[data-variant="secondary"]:not([data-disabled]) {
     background: var(--openbot-bg-control-active);
   }
@@ -596,12 +523,10 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   background: transparent;
 }
 
-/* The row draws the hover. The shared ghost hover would cover the text above the hit area. */
 .skills-marketplace .marketplace-app-row-hit:hover:not(:disabled) {
   background: transparent;
 }
 
-/* A little bigger than the settings tile, so that a logo with its own margin still reads. */
 .marketplace-app-row > .integration-logo-tile {
   --integration-tile: 40px;
   pointer-events: none;
@@ -638,7 +563,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   flex: none;
 }
 
-/* As tall as a button, so the rows keep one height. The check has the success color; the word stays quiet. */
 .marketplace-app-row-status > .marketplace-done {
   height: var(--openbot-control-md);
   gap: var(--openbot-space-1-5);
@@ -649,9 +573,10 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   --marketplace-done-mark: var(--openbot-success);
 }
 
-/* ---------------------------------------------------------------- pages */
+.marketplace-app-row-status > .marketplace-done[data-off] {
+  --marketplace-done-mark: var(--openbot-text-muted);
+}
 
-/* `dt` and `dd` are direct children of the list, so each fact is one pair of grid rows. */
 .marketplace-props {
   display: grid;
   gap: var(--openbot-space-0-5);
@@ -666,7 +591,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   margin-bottom: 0;
 }
 
-/* The Information list of an app page: the label and the value side by side. */
 .marketplace-info {
   grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
   column-gap: var(--openbot-space-6);
@@ -680,11 +604,9 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
 .skills-marketplace .marketplace-link {
   height: auto;
   padding: 0;
-  /* The size of the other values in the list. */
   font-size: var(--openbot-text-md);
 }
 
-/* The skill-preview card, with room for more than one request. */
 .marketplace-try {
   display: grid;
   gap: var(--openbot-space-2);
@@ -694,7 +616,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   gap: var(--openbot-space-2);
 }
 
-/* Every text line is as tall as the chip, so the chip and the text share one line. */
 .marketplace-try-card .skill-preview-request {
   width: min(100%, 560px);
   line-height: var(--openbot-space-6);
@@ -710,7 +631,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   height: 100%;
 }
 
-/* The skill's SKILL.md, as the agent reads it. */
 .marketplace-doc {
   min-width: 0;
   padding: var(--openbot-space-4) var(--openbot-space-6);
@@ -728,8 +648,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   margin-bottom: 0;
 }
 
-/* ---------------------------------------------------------------- no results */
-
 .marketplace-empty {
   display: grid;
   justify-items: center;
@@ -738,6 +656,22 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   border: 1px dashed var(--openbot-border-strong);
   border-radius: var(--openbot-radius-card);
   text-align: center;
+}
+
+.marketplace-empty-plush {
+  display: block;
+  width: 160px;
+  aspect-ratio: 1;
+  pointer-events: none;
+  user-select: none;
+}
+
+.marketplace-empty-plush > img,
+.marketplace-empty-plush > video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
 .marketplace-empty > p {
@@ -756,17 +690,10 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   gap: var(--openbot-space-2);
 }
 
-/* ---------------------------------------------------------------- narrow */
-
-/* A narrow window puts the kinds in a row above the list. The connected apps are in the list. */
-/* ---------------------------------------------------------------- skills */
-
-/* A state that needs the user: "Off", "Update available", "Changed by you", "Needs repair". */
 .marketplace-skill-attention {
   color: var(--openbot-text-secondary);
 }
 
-/* The skill mark sits under the row's hit area, as an app logo does. */
 .marketplace-skill-row > .marketplace-skill-mark {
   pointer-events: none;
 }
@@ -779,8 +706,31 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
 
 .marketplace-skill-group-head {
   display: flex;
+  min-height: var(--openbot-control-md);
   align-items: center;
   justify-content: space-between;
+  gap: var(--openbot-space-2);
+}
+
+.marketplace-github-trust {
+  display: flex;
+  align-items: center;
+  gap: var(--openbot-space-2);
+  margin: 0;
+  color: var(--openbot-text-secondary);
+  font-size: var(--openbot-text-sm);
+}
+
+.marketplace-github-trust > svg {
+  width: var(--openbot-space-4);
+  height: var(--openbot-space-4);
+  flex: none;
+  color: var(--openbot-warning-text);
+}
+
+.marketplace-github {
+  display: flex;
+  flex-direction: column;
   gap: var(--openbot-space-2);
 }
 
@@ -793,7 +743,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   padding: var(--openbot-space-4);
 }
 
-/* The search icon, as in the Marketplace search. */
 :is(.marketplace-skill-picker-search, .marketplace-skill-page-search) > svg {
   width: var(--openbot-space-4);
   height: var(--openbot-space-4);
@@ -812,7 +761,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   margin-inline-start: calc(var(--openbot-space-1) * -1);
 }
 
-/* The agent picker in the agents dialog. */
 .marketplace-skill-picker {
   display: flex;
   flex-direction: column;
@@ -824,7 +772,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   margin-block-end: var(--openbot-space-1);
 }
 
-/* Many agents do not fit: the list scrolls under the search field. */
 .marketplace-skill-picker-list {
   --marketplace-skill-fade-top: 0px;
   --marketplace-skill-fade-bottom: 0px;
@@ -845,7 +792,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   );
 }
 
-/* No scroll bar: the fades show that more rows are above or below. */
 .marketplace-skill-picker-list::-webkit-scrollbar {
   display: none;
 }
@@ -858,7 +804,6 @@ body:has(.skills-marketplace) :is(.integration-dialog-backdrop, .integration-wiz
   --marketplace-skill-fade-bottom: calc(var(--openbot-space-1) * 6);
 }
 
-/* A drag over the rows sets them all, so it must not select their text. */
 .marketplace-skill-picker-list:has(label.marketplace-skill-picker-row) {
   user-select: none;
 }
@@ -881,7 +826,6 @@ label.marketplace-skill-picker-row:hover {
   background: var(--openbot-hover);
 }
 
-/* While a drag runs, the row under the pointer does not light up: the check boxes show the range. */
 .marketplace-skill-picker-list[data-dragging] label.marketplace-skill-picker-row:hover {
   background: none;
 }
@@ -904,11 +848,27 @@ label.marketplace-skill-picker-row:hover {
   white-space: nowrap;
 }
 
+.marketplace-skill-picker-agent {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: var(--openbot-space-1);
+}
+
+.marketplace-skill-picker-agent:has(.agent-role-badge) {
+  --agent-role-badge-collapsed-width: calc(2ch + 9px);
+
+  display: grid;
+  grid-template-columns:
+    fit-content(calc(100% - var(--agent-role-badge-collapsed-width) - var(--openbot-space-1)))
+    minmax(var(--agent-role-badge-collapsed-width), 1fr);
+}
+
 .marketplace-skill-picker-none {
   padding: var(--openbot-space-2);
 }
 
-/* The agents dialog names the skill, as a row does: its mark and its name. */
 .marketplace-skill-dialog-head {
   display: flex;
   min-width: 0;
@@ -925,7 +885,6 @@ label.marketplace-skill-picker-row:hover {
   white-space: nowrap;
 }
 
-/* The dialog stays inside the window: the list takes the height that is left, and it scrolls. */
 .integration-wizard-dialog.marketplace-skill-agents-dialog {
   overflow: hidden;
   grid-template-columns: minmax(0, 1fr);
@@ -953,7 +912,6 @@ label.marketplace-skill-picker-row:hover {
   flex: 1 1 auto;
 }
 
-/* A long list of agent names stops at the button edge; the title gives the full text. */
 .marketplace-skill-agents-dialog .integration-wizard-foot > .ui-button {
   flex-shrink: 0;
 }
@@ -970,12 +928,10 @@ label.marketplace-skill-picker-row:hover {
   white-space: nowrap;
 }
 
-/* The skill page: a search over the agents that have the skill. */
 .marketplace-skill-page-search {
   width: calc(var(--openbot-space-1) * 56);
 }
 
-/* The skill name and, for a skill that OpenBot checked, the verified mark after it. */
 .marketplace-skill-name {
   display: flex;
   align-items: center;
@@ -990,7 +946,6 @@ label.marketplace-skill-picker-row:hover {
   color: var(--openbot-text-secondary);
 }
 
-/* The title on the left and the source switch (All, Verified, Public) on the right. */
 .marketplace-skill-head-row {
   display: flex;
   align-items: flex-start;
@@ -1005,7 +960,6 @@ label.marketplace-skill-picker-row:hover {
   white-space: nowrap;
 }
 
-/* A group page: the title, then the search and the sort, which stay at the top while the list scrolls. */
 .marketplace-skill-group-page {
   display: grid;
   align-content: start;
@@ -1026,7 +980,6 @@ label.marketplace-skill-picker-row:hover {
   gap: var(--openbot-space-3);
 }
 
-/* The highlights of a group: three cards over their artwork, so the page does not start as a flat list. */
 .marketplace-skill-featured {
   display: grid;
   gap: var(--openbot-space-3);
@@ -1038,7 +991,6 @@ label.marketplace-skill-picker-row:hover {
   gap: var(--openbot-space-3);
 }
 
-/* Its own stack, so "Add" above the hit area stays under the sticky search bar. */
 .marketplace-skill-feature {
   isolation: isolate;
   grid-template-rows: auto auto 1fr auto;
@@ -1063,17 +1015,12 @@ label.marketplace-skill-picker-row:hover {
   position: relative;
 }
 
-/* The mark stays beside the last word when a long name wraps. */
 .marketplace-skill-feature .marketplace-skill-verified {
   display: inline-block;
   margin-inline-start: var(--openbot-space-1);
   vertical-align: text-bottom;
 }
 
-/* ---------------------------------------------------------------- agents */
-
-/* A featured agent: avatar and action, name and creator, two lines of text, then what it brings. The
-   avatar carries the color, so the card has no artwork. Its own stack keeps "Add" under the sticky bar. */
 .marketplace-agent-feature {
   isolation: isolate;
   grid-template-rows: auto auto 1fr auto;
@@ -1089,7 +1036,6 @@ label.marketplace-skill-picker-row:hover {
   min-width: 0;
 }
 
-/* The two lines of text keep their room, so the last line lines up across a row of cards. */
 .marketplace-agent-feature .marketplace-card-body {
   align-self: start;
   min-height: 2lh;
@@ -1101,7 +1047,6 @@ label.marketplace-skill-picker-row:hover {
   vertical-align: text-bottom;
 }
 
-/* The creator after the name and the shield. It shrinks first, so the name stays. */
 .marketplace-agent-by {
   flex: 0 100 auto;
   min-width: 0;
@@ -1112,7 +1057,6 @@ label.marketplace-skill-picker-row:hover {
   white-space: nowrap;
 }
 
-/* The name and the creator share a baseline; the shield stays centred on the name. */
 .marketplace-agent-row .marketplace-skill-name {
   align-items: baseline;
 }
@@ -1125,7 +1069,6 @@ label.marketplace-skill-picker-row:hover {
   align-self: center;
 }
 
-/* Who made the agent and whether OpenBot reviewed it, under the page header. */
 .marketplace-agent-trust {
   display: flex;
   gap: var(--openbot-space-1-5);
@@ -1138,12 +1081,6 @@ label.marketplace-skill-picker-row:hover {
   height: var(--openbot-icon-sm);
 }
 
-/* ---------------------------------------------------------------- view transitions */
-
-/* View changes run in a view transition (`moveView`). The page slides a little in the way the
-   user goes: a deeper view comes in from the end, back comes in from the start. Blur and fade
-   carry the change, not travel. The old page leaves faster than the new one arrives. The names
-   apply only during a Marketplace transition, so other transitions of the app do not capture them. */
 html:active-view-transition-type(marketplace-forward, marketplace-back, marketplace-tab, marketplace-swap) {
   --marketplace-skill-blur: calc(var(--openbot-space-0-5) * 1.5);
   --marketplace-skill-blur-small: var(--openbot-space-0-5);
@@ -1160,7 +1097,6 @@ html:active-view-transition-type(marketplace-forward, marketplace-back, marketpl
   view-transition-name: marketplace-crumbs;
 }
 
-/* Another source keeps the switch live, so its pill slides and does not fade over a copy. */
 html:active-view-transition-type(marketplace-swap) .marketplace-skill-source {
   view-transition-name: marketplace-skill-source;
 }
@@ -1197,7 +1133,22 @@ html:active-view-transition-type(marketplace-back)::view-transition-new(marketpl
   animation: marketplace-skill-page-in var(--openbot-duration-overlay) var(--openbot-ease-out) both;
 }
 
-/* Another kind in the side panel is a new list, not a step: it rises a little into place. */
+html:dir(rtl):active-view-transition-type(marketplace-forward)::view-transition-old(marketplace-page) {
+  --marketplace-skill-to: var(--openbot-space-2);
+}
+
+html:dir(rtl):active-view-transition-type(marketplace-forward)::view-transition-new(marketplace-page) {
+  --marketplace-skill-from: calc(var(--openbot-space-2) * -1);
+}
+
+html:dir(rtl):active-view-transition-type(marketplace-back)::view-transition-old(marketplace-page) {
+  --marketplace-skill-to: calc(var(--openbot-space-2) * -1);
+}
+
+html:dir(rtl):active-view-transition-type(marketplace-back)::view-transition-new(marketplace-page) {
+  --marketplace-skill-from: var(--openbot-space-2);
+}
+
 html:active-view-transition-type(marketplace-tab)::view-transition-old(marketplace-page) {
   animation: marketplace-skill-blur-out var(--openbot-duration-normal) var(--openbot-ease-out) both;
 }
@@ -1206,7 +1157,6 @@ html:active-view-transition-type(marketplace-tab)::view-transition-new(marketpla
   animation: marketplace-skill-rise-in var(--openbot-duration-overlay) var(--openbot-ease-out) both;
 }
 
-/* Another source or sort is the same list with other rows: the rows change through a blur in place. */
 html:active-view-transition-type(marketplace-swap)::view-transition-old(marketplace-page) {
   animation: marketplace-skill-blur-out var(--openbot-duration-fast) var(--openbot-ease-out) both;
 }
@@ -1224,7 +1174,79 @@ html:active-view-transition-type(marketplace-swap)::view-transition-new(marketpl
   animation: none;
 }
 
-/* The crumbs change their last name in place. */
+html:active-view-transition-type(marketplace-group)
+  [data-marketplace-shared]
+  :is(.marketplace-app-group-title, .marketplace-browse-title) {
+  view-transition-name: marketplace-group-title;
+}
+
+html:active-view-transition-type(marketplace-group) [data-marketplace-shared] .marketplace-app-row:nth-child(1) {
+  view-transition-name: marketplace-group-row-1;
+}
+
+html:active-view-transition-type(marketplace-group) [data-marketplace-shared] .marketplace-app-row:nth-child(2) {
+  view-transition-name: marketplace-group-row-2;
+}
+
+html:active-view-transition-type(marketplace-group) [data-marketplace-shared] .marketplace-app-row:nth-child(3) {
+  view-transition-name: marketplace-group-row-3;
+}
+
+html:active-view-transition-type(marketplace-group) [data-marketplace-shared] .marketplace-app-row:nth-child(4) {
+  view-transition-name: marketplace-group-row-4;
+}
+
+html:active-view-transition-type(marketplace-group) [data-marketplace-shared] .marketplace-app-row:nth-child(5) {
+  view-transition-name: marketplace-group-row-5;
+}
+
+html:active-view-transition-type(marketplace-group) [data-marketplace-shared] .marketplace-app-row:nth-child(6) {
+  view-transition-name: marketplace-group-row-6;
+}
+
+::view-transition-group(marketplace-group-title),
+::view-transition-group(marketplace-group-row-1),
+::view-transition-group(marketplace-group-row-2),
+::view-transition-group(marketplace-group-row-3),
+::view-transition-group(marketplace-group-row-4),
+::view-transition-group(marketplace-group-row-5),
+::view-transition-group(marketplace-group-row-6) {
+  animation-duration: var(--openbot-duration-overlay);
+  animation-timing-function: var(--openbot-ease-out);
+}
+
+::view-transition-old(marketplace-group-title),
+::view-transition-new(marketplace-group-title) {
+  width: auto;
+  height: 100%;
+}
+
+::view-transition-old(marketplace-group-title) {
+  animation: marketplace-skill-blur-out var(--openbot-duration-fast) var(--openbot-ease-out) both;
+}
+
+::view-transition-new(marketplace-group-title) {
+  animation: marketplace-skill-blur-in var(--openbot-duration-normal) var(--openbot-ease-out) both;
+}
+
+::view-transition-old(marketplace-group-row-1),
+::view-transition-old(marketplace-group-row-2),
+::view-transition-old(marketplace-group-row-3),
+::view-transition-old(marketplace-group-row-4),
+::view-transition-old(marketplace-group-row-5),
+::view-transition-old(marketplace-group-row-6) {
+  animation: none;
+}
+
+::view-transition-new(marketplace-group-row-1),
+::view-transition-new(marketplace-group-row-2),
+::view-transition-new(marketplace-group-row-3),
+::view-transition-new(marketplace-group-row-4),
+::view-transition-new(marketplace-group-row-5),
+::view-transition-new(marketplace-group-row-6) {
+  animation: marketplace-skill-blur-in var(--openbot-duration-overlay) var(--openbot-ease-out) both;
+}
+
 ::view-transition-old(marketplace-crumbs) {
   animation: marketplace-skill-blur-out var(--openbot-duration-fast) var(--openbot-ease-out) both;
 }
@@ -1271,14 +1293,28 @@ html:active-view-transition-type(marketplace-swap)::view-transition-new(marketpl
   }
 }
 
-/* `moveView` skips the transition with reduced motion. This guard also stops one that starts. */
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(marketplace-page),
   ::view-transition-group(marketplace-crumbs),
   ::view-transition-old(marketplace-page),
   ::view-transition-new(marketplace-page),
   ::view-transition-old(marketplace-crumbs),
-  ::view-transition-new(marketplace-crumbs) {
+  ::view-transition-new(marketplace-crumbs),
+  ::view-transition-group(marketplace-group-title),
+  ::view-transition-old(marketplace-group-title),
+  ::view-transition-new(marketplace-group-title),
+  ::view-transition-group(marketplace-group-row-1),
+  ::view-transition-group(marketplace-group-row-2),
+  ::view-transition-group(marketplace-group-row-3),
+  ::view-transition-group(marketplace-group-row-4),
+  ::view-transition-group(marketplace-group-row-5),
+  ::view-transition-group(marketplace-group-row-6),
+  ::view-transition-new(marketplace-group-row-1),
+  ::view-transition-new(marketplace-group-row-2),
+  ::view-transition-new(marketplace-group-row-3),
+  ::view-transition-new(marketplace-group-row-4),
+  ::view-transition-new(marketplace-group-row-5),
+  ::view-transition-new(marketplace-group-row-6) {
     animation: none;
   }
 }
@@ -1293,7 +1329,7 @@ html:active-view-transition-type(marketplace-swap)::view-transition-new(marketpl
     grid-row: 2;
     overflow-x: auto;
     padding: var(--openbot-space-2) var(--openbot-space-3);
-    border-right: 0;
+    border-inline-end: 0;
     border-bottom: 1px solid var(--openbot-border);
   }
 
@@ -1323,27 +1359,234 @@ html:active-view-transition-type(marketplace-swap)::view-transition-new(marketpl
   }
 }
 
-/* Last, because it is the most specific icon rule: every button icon in the window is 16px. */
 .skills-marketplace .ui-button > svg,
 .marketplace-search > svg {
   width: 16px;
   height: 16px;
 }
 
-/* After the icon size rule, so that the warning color wins. */
 .marketplace-app-action[data-status="attention"] > svg {
   color: var(--openbot-warning-text);
 }
 
-/* After the icon size rule: an agent avatar draws past its box, so a button must not shrink it. */
 :is(.marketplace-skill-agents-trigger, .marketplace-skill-picker-row) .agent-avatar > svg {
   width: 128%;
   height: 128%;
 }
 
-/* After the icon size rule: the source switch icons are small. */
 .marketplace-skill-source .ui-sliding-tabs-trigger svg {
   width: var(--openbot-icon-sm);
   height: var(--openbot-icon-sm);
   flex: none;
+}
+
+.marketplace-agent-update-frame {
+  border: 1px solid var(--openbot-border);
+  border-radius: var(--openbot-radius-lg);
+  background: var(--openbot-bg-control);
+  overflow: hidden;
+}
+
+.ui-confirm-dialog-body .marketplace-agent-update-list {
+  --marketplace-agent-update-fade-top: 0px;
+  --marketplace-agent-update-fade-bottom: 0px;
+  display: flex;
+  max-height: calc(var(--openbot-space-8) * 7);
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  flex-direction: column;
+  list-style: none;
+  scrollbar-width: none;
+  mask-image: linear-gradient(
+    to bottom,
+    var(--openbot-transparent),
+    var(--openbot-text-primary) var(--marketplace-agent-update-fade-top),
+    var(--openbot-text-primary) calc(100% - var(--marketplace-agent-update-fade-bottom)),
+    var(--openbot-transparent)
+  );
+}
+
+.marketplace-agent-update-list::-webkit-scrollbar {
+  display: none;
+}
+
+.marketplace-agent-update-list.scroll-fade-top {
+  --marketplace-agent-update-fade-top: calc(var(--openbot-space-1) * 6);
+}
+
+.marketplace-agent-update-list.scroll-fade-bottom {
+  --marketplace-agent-update-fade-bottom: calc(var(--openbot-space-1) * 6);
+}
+
+.marketplace-agent-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--openbot-space-3);
+  padding: var(--openbot-space-2) var(--openbot-space-3);
+}
+
+.marketplace-agent-update-row + .marketplace-agent-update-row {
+  border-top: 1px solid var(--openbot-border);
+}
+
+.marketplace-agent-update-text {
+  display: grid;
+  min-width: 0;
+}
+
+.marketplace-agent-update-name {
+  overflow: hidden;
+  color: var(--openbot-text-secondary);
+  font-weight: var(--openbot-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.marketplace-agent-update-state {
+  color: var(--openbot-text-dim);
+  font-size: var(--openbot-text-sm);
+}
+
+.marketplace-agent-update-row[data-replace] .marketplace-agent-update-state {
+  color: var(--openbot-warning-text);
+}
+
+.marketplace-agent-update-choice {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  border-radius: var(--openbot-radius-md);
+  background: var(--openbot-tabs-bar-bg);
+  box-shadow: inset 0 0 0 1px var(--openbot-border);
+  padding: 3px;
+}
+
+.marketplace-agent-update-option {
+  display: grid;
+}
+
+.marketplace-agent-update-option-label {
+  display: inline-flex;
+  height: var(--openbot-control-sm);
+  align-items: center;
+  border-radius: var(--openbot-radius-sm);
+  padding: 0 var(--openbot-space-3);
+  color: var(--openbot-text-muted);
+  font-size: var(--openbot-text-md);
+  font-weight: var(--openbot-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--openbot-duration-fast) ease,
+    color var(--openbot-duration-fast) ease;
+}
+
+.marketplace-agent-update-option-label:hover,
+.marketplace-agent-update-option[data-checked] .marketplace-agent-update-option-label {
+  color: var(--openbot-text-primary);
+}
+
+.marketplace-agent-update-option[data-checked] .marketplace-agent-update-option-label {
+  background: var(--openbot-tabs-pill-bg);
+}
+
+.marketplace-agent-update-option:has(input:focus-visible) .marketplace-agent-update-option-label {
+  box-shadow: var(--openbot-focus-ring);
+}
+
+.marketplace-agent-update-option[data-choice="replace"][data-checked] .marketplace-agent-update-option-label {
+  color: var(--openbot-warning-text);
+}
+
+.marketplace-agent-update-others {
+  margin: var(--openbot-space-2) 0 0;
+  color: var(--openbot-text-dim);
+  font-size: var(--openbot-text-sm);
+}
+
+.marketplace-x-how {
+  display: grid;
+  gap: var(--openbot-space-3);
+  margin: 0;
+  padding: var(--openbot-space-4);
+  list-style: none;
+}
+
+.marketplace-x-how > li {
+  display: flex;
+  gap: var(--openbot-space-3);
+  align-items: flex-start;
+}
+
+.marketplace-x-how-index {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--openbot-border-strong);
+  border-radius: var(--openbot-radius-pill);
+  color: var(--openbot-text-secondary);
+  font-size: var(--openbot-text-sm);
+}
+
+.marketplace-library-list {
+  display: grid;
+  gap: var(--openbot-space-2);
+}
+
+.marketplace-library-list > p {
+  margin: 0;
+}
+
+.marketplace-library-list ul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  max-height: 216px;
+  overflow-y: auto;
+  padding: var(--openbot-space-1);
+  list-style: none;
+}
+
+.marketplace-library-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--openbot-space-2);
+  min-width: 0;
+  min-height: 36px;
+  padding-inline: var(--openbot-space-2);
+  color: var(--openbot-text-primary);
+}
+
+.marketplace-library-list .marketplace-avatar {
+  --marketplace-avatar-size: 24px;
+}
+
+.marketplace-library-list-name {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.marketplace-library-head {
+  gap: var(--openbot-space-3);
+}
+
+.marketplace-library-head > :first-child {
+  margin-right: auto;
+}
+
+.marketplace-library-all {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--openbot-space-2);
 }

@@ -51,6 +51,11 @@ export const messages = {
   "import.guide.reading": "Export wird gelesen…",
   "import.guide.choose": "Exportdatei auswählen",
   "import.guide.chooseNote": "Du siehst die enthaltenen Agenten, bevor etwas geändert wird.",
+  "import.guide.hermesLedeServer":
+    "Jedes Hermes-Profil wird zu einem Agenten. Lies die Profile auf dem Server, oder lass die Exportfähigkeit in Hermes sie in eine .zip-Datei packen.",
+  "import.guide.hermesLedeExport":
+    "Jedes Hermes-Profil wird zu einem Agenten. Die Exportfähigkeit in Hermes packt sie in eine .zip-Datei.",
+  "import.guide.setupServer": "Server lesen",
   "import.review.title": "Export aus {source}",
   "import.review.exported": "Exportiert am {date}",
   "import.review.fileSize": "{size} Dateien",
@@ -66,6 +71,8 @@ export const messages = {
   "import.review.selected": "{selected} von {total} ausgewählt",
   "import.review.importItem": "{name} importieren",
   "import.review.importing": "Wird importiert…",
+  "import.review.waitForResult":
+    "Agenten können erscheinen, bevor OpenBot Dateien, Fähigkeiten, Erinnerungen und Kanäle vollständig importiert hat. Warte auf das Ergebnis. Starte den Import nicht erneut.",
   "import.review.channelNeedsMember": "Wähle mindestens einen seiner Agenten aus, um ihn zu importieren.",
   "import.review.channelWithout": "Wird ohne {names} importiert.",
   "import.review.nameExists": "Ein Agent namens {name} existiert bereits. Der Import fügt einen weiteren hinzu.",
@@ -83,4 +90,13 @@ export const messages = {
   "import.result.channel": "Kanal",
   "import.result.notImportedTitle": "Nicht importiert",
   "import.result.warnings": "Einige Elemente wurden nicht übertragen",
+  "import.source.ledeServer": "OpenBot kopiert sie auf den Server. Du siehst jedes Element, bevor sich etwas ändert.",
+  "import.source.hermesNoteServer":
+    "Lies den Hermes-Ordner auf dem Server, oder exportiere eine .zip-Datei aus Hermes.",
+  "import.source.hermesNoteExport": "Exportiere eine .zip-Datei aus Hermes.",
+  "import.hermes.waitForResult":
+    "Agenten können erscheinen, bevor OpenBot Fähigkeiten und Erinnerungen vollständig importiert hat. Warte auf das Ergebnis. Starte den Import nicht erneut.",
+  "import.hermes.notFoundServer": "Keine Hermes-Profile auf diesem Server",
+  "import.hermes.notFoundServerNote":
+    "OpenBot liest den Hermes-Ordner des Servers. Um Hermes von diesem Computer zu importieren, exportiere eine .zip-Datei aus Hermes.",
 } as const satisfies PartialTranslation<typeof source>;

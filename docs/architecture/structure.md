@@ -4,9 +4,14 @@
 
 ```text
 apps/
-  auth-api/          Public web and /app browser entry, accounts, memberships, connection tickets, and billing
+  auth-api/          Accounts, memberships, connection tickets, billing and shared TanStack route sources
+  landing/           Public site Worker, static article generation and the account service binding
+  web/               Static browser app at /app and its own assets
+  browser-extension/ Chrome side panel (Manifest V3) that chats with the agents of a joined server, as the phone app does, and sends X posts to the X agent
+  obsidian-plugin/   Obsidian sidebar for a joined server. The Community directory reads the manifest from openbot-hub/openbot-obsidian.
   discord-app/       Developer Portal settings of the OpenBot Discord app (no code)
   mobile/            Expo React Native client for remote team hosts
+  mobile-updates/    Cloudflare Worker that gives the mobile app its over-the-air updates from private R2 storage
   site-router/       Cloudflare Worker that serves published sites from private R2 storage
   slack-app/         Slack CLI projects with the OpenBot Slack app manifests (production, development)
   status/            Public status page on GitHub Pages, and the check and webhook scripts of its workflow
@@ -14,12 +19,14 @@ apps/
 packages/
   ui/                Shared SolidJS controls and primitive styles for desktop, web, and Storybook
   brand/             Shared logos, avatars, and design tokens
+  charts/            SolidJS charts (adapted from bklit-ui) for Storybook, chat replies and the mobile Dashboard WebView
   contracts/         Process and network boundary types, limits, and pure validation
   i18n/              Message catalogs, translate and format functions for desktop, shared UI and mobile
   logging/           ts-log Logger interface plus the redacting console/file implementation
   telemetry/         Safe error reports, bounded retry queue, and local storage/HTTP adapters
   team-client/       Shared team connection, recovery, WebRTC framing, Dynamic Island state, and routine schedules
   user-errors/       Shared user-facing error messages for desktop and mobile
+  whatsapp/          WhatsApp client: vendored Baileys without its copyleft parts, clean-room Signal code, device store
 remote/
   api/               Bun Signal service for SDP, ICE, ticket checks, TURN credentials, and the Slack, Discord, Telegram and webhook relays
   scripts/           Bun checks and update commands for Signal and coturn
@@ -85,8 +92,8 @@ SolidJS, provider, Cloudflare, and application code; and the account server to d
   recovery. They do not create a second copy of messages already saved by the live turn.
 - `ConversationRuntime` keeps active work and a bounded recent cache. Released full-history APIs
   build their responses from SQLite for each request. They do not set the working cache.
-- `~/.codex`, `~/.claude`, `~/.grok`, `~/.gemini`, `~/.cursor`, `~/.cline`, `~/.kimi`, `~/.pi`, and the OpenCode
-  and Muse XDG folders are provider-owned login and resume state. They are not OpenBot
+- `~/.codex`, `~/.claude`, `~/.grok`, `~/.gemini`, `~/.cursor`, `~/.cline`, `~/.kimi`, `~/.pi`, `~/.devin`, `~/.copilot`, `~/.vibe`, and the OpenCode,
+  Muse and Devin XDG folders are provider-owned login and resume state. They are not OpenBot
   conversation storage.
 - D1 is the source of truth for central accounts, remote membership, invitations, and logical sessions.
 - Stripe is the source of truth for paid plans. D1 `billing_subscriptions` is a copy that the Stripe
@@ -106,7 +113,9 @@ SolidJS, provider, Cloudflare, and application code; and the account server to d
   an MCP tool (`_meta.codex_approval_kind` `mcp_tool_call`, a tool set to ask every time included), and
   saves nothing: "Always allow" stays the user's choice, which Codex keeps per server and tool. A
   Workspace only agent keeps its card; a Computer Use tool does not. OpenBot keeps Codex's `approvalPolicy`
-  at `on-request`, because `never` denies MCP tool calls and rejects elicitations. Other questions, MCP
+  at `on-request`, because `never` denies MCP tool calls and rejects elicitations. At Ask first
+  (`codexApprovalPolicy`) it sends `untrusted`: with no sandbox, `on-request` asks before almost no
+  command, and `untrusted` asks before each command and file change. Other questions, MCP
   forms and sign-in requests, and browser takeovers remain interactive.
 - A Workspace only agent can change files in its workspace, the shared folder, and the folders that the
   user added (`AgentSummary.additionalFolders`, in `agent_json`, real paths, at most 32). One function,
@@ -117,7 +126,11 @@ SolidJS, provider, Cloudflare, and application code; and the account server to d
   `access`: the Team API does not carry it.
 - `browser-tabs.json` is the embedded browser's own durable state, outside `openbot.db` and outside the
   migration runner. It is versioned in the file (`v1` predates the per-tab `BrowserEnvironment`, `v2`
-  carries it) and always rewritten as the current version, so a downgrade reads a file it does not know.
+  carries it) and always rewritten as the current version. A downgrade that finds a newer version keeps
+  that file unchanged and saves its tabs in `<file>.v2` (`openbot-browser-state-v1.json.v2`)
+  (`src/backend/versioned-json-store.ts`). The sidebar layout, the library folders, the browsing steps
+  and the memory review cursors use the same rule. A file that no released version can read goes to
+  `.corrupt-<time>`.
   Nothing copies it first, so `src/backend/browser-state.ts` re-validates every bound it reads rather
   than trusting it: a tab whose environment fails validation is still returned, without that
   environment, because losing the user's open tab is worse than losing an emulated viewport.
@@ -125,12 +138,28 @@ SolidJS, provider, Cloudflare, and application code; and the account server to d
   for themselves, outside `openbot.db` and outside the migration runner. One file gives the agents
   one namespace and lets them join across each other's tables. Every agent can read and write every
   table; the `openbot_metadata` table records the agent that created each one, and that owner is the
-  only agent allowed to drop or alter it. SQLite's own authorizer refuses the other cases, so the
-  rule does not depend on reading the model's SQL. The agents own these schemas, so nothing copies
-  or migrates them before a release, and a table stays when the agent that made it is deleted. The
-  user deletes one from agent settings, which is the only way to remove a table whose owner is gone.
+  only agent allowed to drop or alter it while that agent exists. SQLite's own authorizer refuses the
+  other cases, so the rule does not depend on reading the model's SQL. The agents own these schemas, so nothing copies
+  or migrates them before a release, and a table stays when the agent that made it is deleted. Then
+  `list_tables` shows `ownerDeleted`, and any agent can drop or alter the table when the user asks. The
+  user can delete any table from agent settings. Two profiles on one computer share this file, but each
+  has its own `openbot.db`. So an owner counts as deleted only when it is not in the agent store and has
+  no folder in `~/OpenBot/Agents` or `~/OpenBot/Bots`, because deleting an agent removes its folder.
+  OpenBot's own schema of the file (the `openbot_metadata` table) has a version in `PRAGMA
+  user_version`. A file without one is version 1. The host refuses a file with a newer version, and
+  changes nothing in it.
   The guidance the agents read ships as the managed skill `resources/managed-skills/openbot-data`,
-  beside site hosting and the skill creator, so the always-on prompt only names the tools.
+  beside site hosting, chart creation and the skill creator. The prompt names the data tools.
+  The database host counts the UTF-8 bytes of the JSON before it adds a row. The tool masks secrets
+  and checks the size again. This does not change the stored values. `query_data` returns
+  complete rows, up to 500 rows and 32,000 bytes per page, including its paging instructions.
+  If `truncated` is true, keep the same unique `ORDER BY` and increase the SQL `OFFSET` by
+  `returnedRows`. Each page is a new query. If the rows can change between calls, use a stable
+  key and a condition such as `WHERE id > ? ORDER BY id`. Select fewer columns or use `substr()`
+  if a single row is too large.
+  The host holds the schema lock while it reads all catalog pages and their owners. A table cannot
+  be added or removed between those reads. If the table definitions are too long, `list_tables`
+  gives names, owners and row counts with a query to read the definition of one table.
 - Renderer signals and stores are projections for the current screen only. They are not durable
   state, and one concern is one record - a row of parallel signals over its fields lets a screen
   hold states the product does not have.

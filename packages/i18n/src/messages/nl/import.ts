@@ -35,8 +35,13 @@ export const messages = {
   "import.guide.hermesTitle": "Verhuis je agents vanuit Hermes Agent",
   "import.guide.hermesLede":
     "Elk Hermes-profiel wordt een agent. Lees de profielen op deze computer, of laat de exportvaardigheid in Hermes ze in één .zip-bestand verpakken.",
+  "import.guide.hermesLedeServer":
+    "Elk Hermes-profiel wordt een agent. Lees de profielen op de server, of laat de exportvaardigheid in Hermes ze in één .zip-bestand verpakken.",
+  "import.guide.hermesLedeExport":
+    "Elk Hermes-profiel wordt een agent. De exportvaardigheid in Hermes verpakt ze in één .zip-bestand.",
   "import.guide.hermesSetupLabel": "Zo haal je de profielen op",
   "import.guide.setupFolder": "Deze computer lezen",
+  "import.guide.setupServer": "Server lezen",
   "import.guide.setupCommand": "Installeren met opdracht",
   "import.guide.hermesStepFolder": "Lees de Hermes-map",
   "import.guide.hermesStep1": "Voeg de exportvaardigheid toe aan Hermes",
@@ -67,6 +72,8 @@ export const messages = {
   "import.review.selected": "{selected} van {total} gekozen",
   "import.review.importItem": "{name} importeren",
   "import.review.importing": "Importeren…",
+  "import.review.waitForResult":
+    "Agenten kunnen al verschijnen voordat OpenBot klaar is met het importeren van bestanden, vaardigheden, herinneringen en kanalen. Wacht op het resultaat. Start de import niet opnieuw.",
   "import.review.channelNeedsMember": "Kies minstens één van de agents om het te importeren.",
   "import.review.channelWithout": "Wordt geïmporteerd zonder {names}.",
   "import.review.nameExists": "Er bestaat al een agent met de naam {name}. De import voegt er nog een toe.",
@@ -88,15 +95,23 @@ export const messages = {
   "import.result.warnings": "Sommige onderdelen zijn niet meegegaan",
   "import.source.title": "Waar staan je agents nu?",
   "import.source.lede": "OpenBot kopieert ze naar deze computer. Je ziet elk onderdeel voordat er iets verandert.",
+  "import.source.ledeServer": "OpenBot kopieert ze naar de server. Je ziet elk onderdeel voordat er iets verandert.",
   "import.source.hermesNote": "Lees de Hermes-map op deze computer, of exporteer een .zip-bestand uit Hermes.",
+  "import.source.hermesNoteServer": "Lees de Hermes-map op de server, of exporteer een .zip-bestand uit Hermes.",
+  "import.source.hermesNoteExport": "Exporteer een .zip-bestand uit Hermes.",
   "import.source.grokNote": "In de cloud. Een exportagent daar maakt een .zip-bestand.",
   "import.source.transfer": "Andere OpenBot-computer",
   "import.source.transferNote": "Gebruik Overdracht om agents en instellingen samen te verplaatsen.",
+  "import.hermes.waitForResult":
+    "Agenten kunnen al verschijnen voordat OpenBot klaar is met het importeren van vaardigheden en herinneringen. Wacht op het resultaat. Start de import niet opnieuw.",
   "import.hermes.reading": "Hermes-profielen lezen…",
   "import.hermes.readFailed": "De Hermes-map kan niet worden gelezen",
   "import.hermes.notFound": "Geen Hermes-profielen op deze computer",
   "import.hermes.notFoundNote":
     "Als Hermes een andere map gebruikt, bijvoorbeeld een die HERMES_HOME instelt, kies dan die map.",
+  "import.hermes.notFoundServer": "Geen Hermes-profielen op deze server",
+  "import.hermes.notFoundServerNote":
+    "OpenBot leest de Hermes-map van de server. Exporteer een .zip-bestand uit Hermes om Hermes van deze computer te importeren.",
   "import.hermes.chooseFolder": "Hermes-map kiezen",
   "import.hermes.chooseAnother": "Andere map kiezen",
   "import.hermes.title": "Agents uit Hermes Agent",
@@ -142,7 +157,7 @@ export const messages = {
   "import.hermes.reason.duplicateSkill": "Een andere vaardigheid in dit profiel heeft dezelfde naam.",
   "import.hermes.reason.builtIn": "Deze horen bij Hermes. OpenBot heeft eigen vaardigheden.",
   "import.hermes.reason.mcpOff":
-    "Wordt uitgeschakeld toegevoegd. Controleer het en zet het daarna aan in de MCP-instellingen.",
+    "Wordt uitgeschakeld toegevoegd. Controleer het en zet het daarna aan in Marktplaats, Apps.",
   "import.hermes.reason.mcpNameTaken": "Hier staat al een server met deze naam.",
   "import.hermes.reason.routineSchedule": "OpenBot kan het schema niet uitvoeren, of het tijdstip is voorbij.",
   "import.hermes.reason.routineScript": "Het voert een script uit, niet de agent.",

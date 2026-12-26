@@ -1,25 +1,13 @@
 import {
-  type AgentNotificationLevelsSnapshot,
-  type AgentSessionSettings,
-  type HiddenAgentsSnapshot,
-  isAgentNotificationLevelsSnapshot,
-  isAgentSessionSettings,
-  isHiddenAgentsSnapshot,
-  isSidebarPinsSnapshot,
-  type SidebarPinsSnapshot,
-} from "@openbot/contracts/ipc";
-// What main answers for agents: provider status, models, the agents themselves, memories, routines,
-// shared tables and the sidebar layout.
-//
-// Each decoder checks every field the contract type requires and keeps each optional field it
-// carries, so a value the renderer reads always has the shape its type says.
-
-import {
   type AccountUsage,
   type AgentMemory,
   type AgentMemorySelectionState,
+  type AgentNotificationLevelsSnapshot,
+  type AgentProviderId,
   type AgentRuntimeSnapshot,
+  type AgentSessionSettings,
   type AgentStatus,
+  type ArchivedAgentMemory,
   type ClientAgentModelOption,
   type ClientAgentSummary,
   type DuplicateAgentResult,
@@ -27,46 +15,80 @@ import {
   decodeOptionalHostAnalytics,
   decodeProviderUsageResetOutcome,
   decodeProviderUsageResets,
+  type HiddenAgentsSnapshot,
+  type HostDefaultProvider,
   type HostProviderAccounts,
   isAccountUsage,
   isAgentHostSettings,
   isAgentMemory,
   isAgentMemorySelectionState,
+  isAgentModel,
+  isAgentNotificationLevelsSnapshot,
   isAgentProvider,
   isAgentRuntimeSnapshot,
+  isAgentSessionSettings,
   isAgentStatus,
+  isArchivedAgentMemory,
   isClientAgentModelOption,
   isClientAgentSummary,
+  isHiddenAgentsSnapshot,
+  isMeetModelId,
+  isNotificationRules,
   isProviderAccountId,
+  isProviderAccountPool,
   isProviderAccountStatus,
   isRoutine,
   isRoutineCalendar,
+  isRoutineCalendarWorkflow,
   isRoutineFeed,
   isRoutineRun,
+  isRuntimePrompt,
   isSharedTable,
   isSidebarLayoutSnapshot,
+  isSidebarPinsSnapshot,
+  isVoiceModelId,
   MAX_PROVIDER_ACCOUNTS,
+  type MeetModelSettings,
+  type NotificationRules,
   type ProviderApiKeyState,
   type ProviderCodeLoginStart,
   type ProviderUsageResetOutcome,
   type ProviderUsageResets,
   type SharedTable,
   type SidebarLayoutSnapshot,
+  type SidebarPinsSnapshot,
+  VOICE_MODEL_IDS,
 } from "@openbot/contracts/ipc";
 import { decodeRecord, guardedDecoder, guardedListDecoder } from "@openbot/contracts/ipc-decoding";
 import { isDynamicRecord, isHttpsUrl, isNumber, isOneOf, isString } from "@openbot/contracts/runtime-values";
+import {
+  type FollowUpServerStatus,
+  type FollowUpSnapshot,
+  type FollowUpStatus,
+  isFollowUpServerStatus,
+  isFollowUpSnapshot,
+  isFollowUpStatus,
+} from "@openbot/contracts/team-protocol/follow-ups-v1";
+import {
+  type AssistanceSnapshot,
+  isAssistanceSnapshot,
+} from "@openbot/contracts/team-protocol/proactive-assistance-v1";
 
 export const decodeRoutine = guardedDecoder(isRoutine, "routine response");
 export const decodeAgentHostSettingsFromMain = guardedDecoder(isAgentHostSettings, "agent host settings response");
 export const decodeRoutines = guardedListDecoder(isRoutine, "routine list response");
 export const decodeRoutineRun = guardedDecoder(isRoutineRun, "routine run response");
 export const decodeRoutineRuns = guardedListDecoder(isRoutineRun, "routine history response");
+export const decodePendingPrompts = guardedListDecoder(isRuntimePrompt, "pending prompts response");
 export const decodeAutomationRunCommand = guardedDecoder(isString, "run command response");
 export const decodeSideQuestionAnswer = guardedDecoder(isString, "side question answer");
 export const decodeRoutineCalendar = guardedDecoder(isRoutineCalendar, "routine calendar response");
+export const decodeRoutineCalendarWorkflows = guardedListDecoder(
+  isRoutineCalendarWorkflow,
+  "routine calendar workflows response",
+);
 export const decodeRoutineFeed = guardedDecoder(isRoutineFeed, "routine feed response");
 
-/** A reply carrying nothing but the provider and a status, so an unexpected field cannot slip in. */
 export function decodeProviderApiKeyState(value: unknown): ProviderApiKeyState {
   if (
     !isDynamicRecord(value) ||
@@ -78,12 +100,6 @@ export function decodeProviderApiKeyState(value: unknown): ProviderApiKeyState {
   return { provider: value.provider, status: value.status };
 }
 
-/**
- * A started code sign-in, checked field by field before the renderer shows it.
- *
- * The verification URL ends up in a link the user is invited to open, so it is held to https here
- * as well as in the backend: this is the last point before it reaches the screen.
- */
 export function decodeProviderCodeLoginStart(value: unknown): ProviderCodeLoginStart {
   if (!isDynamicRecord(value)) throw new Error("Invalid code login response.");
   if (value.kind === "connected") return { kind: "connected" };
@@ -124,10 +140,8 @@ export function decodeAccountUsageFromMain(value: unknown): AccountUsage {
   return value;
 }
 
-/** Main has already left out the providers that this build does not know, so each one must be known. */
 export function decodeProviderUsageResetsFromMain(value: unknown): ProviderUsageResets[] {
   const resets = decodeProviderUsageResets(value);
-  // The shared decoder leaves an unknown provider out; here that row is invalid.
   if (!Array.isArray(value) || resets.length !== value.length)
     throw new Error("Invalid provider usage resets response.");
   return resets;
@@ -137,7 +151,18 @@ export function decodeProviderUsageResetOutcomeFromMain(value: unknown): Provide
   return decodeProviderUsageResetOutcome(value);
 }
 
-/** Main has already left out the providers that this build does not know, so each one must be known. */
+export function decodeHostDefaultProviderFromMain(value: unknown): HostDefaultProvider {
+  const { preferredProvider, preferredModel } = decodeRecord(value, "default provider");
+  if (preferredProvider !== null && !isAgentProvider(preferredProvider)) throw new Error("Invalid default provider.");
+  if (preferredModel !== null && !isAgentModel(preferredModel)) throw new Error("Invalid default model.");
+  return { preferredProvider, preferredModel };
+}
+
+export function decodeProviderUseFromMain(value: unknown): AgentProviderId[] {
+  if (!Array.isArray(value) || !value.every(isAgentProvider)) throw new Error("Invalid provider use.");
+  return value;
+}
+
 export function decodeHostProviderAccountsFromMain(value: unknown): HostProviderAccounts {
   const invalid = () => new Error("Invalid provider accounts response.");
   if (!isDynamicRecord(value) || !Array.isArray(value.providers) || !Array.isArray(value.agents)) throw invalid();
@@ -157,13 +182,16 @@ export function decodeHostProviderAccountsFromMain(value: unknown): HostProvider
       throw invalid();
     return { agentId: row.agentId, accountId: row.accountId };
   });
-  return { providers, agents };
+  if (value.pools === undefined) return { providers, agents };
+  if (!Array.isArray(value.pools)) throw invalid();
+  const pools = value.pools.map((row: unknown) => {
+    if (!isDynamicRecord(row) || !isAgentProvider(row.provider) || !isProviderAccountPool(row.pool)) throw invalid();
+    const { leftOut, inUse, strategy } = row.pool;
+    return { provider: row.provider, pool: { leftOut, inUse, ...(strategy ? { strategy } : {}) } };
+  });
+  return { providers, pools, agents };
 }
 
-// Fails closed on a member for the same reason as `decodeAgentModelOptions` in the main process, and
-// it is the local half of the same payload: `isAgentModel` gaining square brackets is what stopped a
-// provider CLI's `claude-fable-5-1[1m]` from emptying this app's own model picker, not a decoder
-// willing to hand the renderer a list shorter than the one the main process sent.
 export function decodeAgentModels(value: unknown): ClientAgentModelOption[] {
   if (!Array.isArray(value) || !value.every(isClientAgentModelOption)) {
     throw new Error("Invalid agent model response.");
@@ -183,6 +211,10 @@ export function decodeAgents(value: unknown): ClientAgentSummary[] {
   return value;
 }
 
+export function decodeQuitShortcutHint(value: unknown): ClientAgentSummary[] | null {
+  return value === null ? null : decodeAgents(value);
+}
+
 export function decodeMemory(value: unknown): AgentMemory {
   if (!isAgentMemory(value)) throw new Error("Invalid agent memory response.");
   return value;
@@ -195,6 +227,12 @@ export function decodeTables(value: unknown): SharedTable[] {
 
 export function decodeMemories(value: unknown): AgentMemory[] {
   if (!Array.isArray(value) || !value.every(isAgentMemory)) throw new Error("Invalid agent memories response.");
+  return value;
+}
+
+export function decodeArchivedMemories(value: unknown): ArchivedAgentMemory[] {
+  if (!Array.isArray(value) || !value.every(isArchivedAgentMemory))
+    throw new Error("Invalid archived agent memories response.");
   return value;
 }
 
@@ -224,6 +262,27 @@ export function decodeMemorySelection(value: unknown): AgentMemorySelectionState
 export function decodeOptionalMemorySelection(value: unknown): AgentMemorySelectionState | null {
   return value === null ? null : decodeMemorySelection(value);
 }
+
+export function decodeMeetModelSettingsFromMain(value: unknown): MeetModelSettings {
+  const { modelId, defaultModelId, available, serverModelName } = decodeRecord(value, "meeting speech models");
+  if (
+    !isMeetModelId(modelId) ||
+    !isMeetModelId(defaultModelId) ||
+    !Array.isArray(available) ||
+    available.length > VOICE_MODEL_IDS.length + 1 ||
+    !available.every(isMeetModelId) ||
+    new Set(available).size !== available.length ||
+    (serverModelName !== null &&
+      (typeof serverModelName !== "string" ||
+        serverModelName.length > 128 ||
+        !serverModelName.trim() ||
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(serverModelName))) ||
+    available.filter((id) => !isVoiceModelId(id)).length !== (serverModelName === null ? 0 : 1)
+  )
+    throw new Error("Invalid meeting speech model response.");
+  return { modelId, defaultModelId, available, serverModelName };
+}
+
 export function decodeAgentSessionSettingsFromMain(value: unknown): AgentSessionSettings {
   if (!isAgentSessionSettings(value)) throw new Error("Invalid session settings response.");
   return value;
@@ -236,6 +295,31 @@ export function decodeHiddenAgentsFromMain(value: unknown): HiddenAgentsSnapshot
 
 export function decodeSidebarPinsFromMain(value: unknown): SidebarPinsSnapshot {
   if (!isSidebarPinsSnapshot(value)) throw new Error("Invalid pinned chats response.");
+  return value;
+}
+
+export function decodeNotificationRulesFromMain(value: unknown): NotificationRules {
+  if (!isNotificationRules(value)) throw new Error("Invalid notification rules response.");
+  return value;
+}
+
+export function decodeFollowUpServerStatusFromMain(value: unknown): FollowUpServerStatus {
+  if (!isFollowUpServerStatus(value)) throw new Error("Invalid follow-up server status.");
+  return value;
+}
+
+export function decodeFollowUpStatusFromMain(value: unknown): FollowUpStatus {
+  if (!isFollowUpStatus(value)) throw new Error("Invalid follow-up status.");
+  return value;
+}
+
+export function decodeAssistanceFromMain(value: unknown): AssistanceSnapshot {
+  if (!isAssistanceSnapshot(value)) throw new Error("Invalid proactive assistance response.");
+  return value;
+}
+
+export function decodeFollowUpsFromMain(value: unknown): FollowUpSnapshot {
+  if (!isFollowUpSnapshot(value)) throw new Error("Invalid follow-ups response.");
   return value;
 }
 

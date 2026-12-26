@@ -1,6 +1,7 @@
 import type { ComponentProps, JSX } from "@solidjs/web";
-import { createContext, omit, useContext } from "solid-js";
+import { createContext, createUniqueId, omit, Show, useContext } from "solid-js";
 import { Button, type ButtonProps } from "./button";
+import { Checkbox } from "./checkbox";
 import { Input, type InputProps } from "./form";
 import { useText } from "./text";
 import { cx } from "./utils";
@@ -142,17 +143,30 @@ function QuestionnaireChoices(props: ComponentProps<"div">): JSX.Element {
 export interface QuestionnaireChoiceProps extends Omit<ComponentProps<"label">, "onChange"> {
   checked: boolean;
   disabled?: boolean;
-  /** A checkbox that toggles, not a radio. */
   multiple?: boolean;
+  showCheckbox?: boolean;
   name: string;
   value: string;
   onChange: (value: string) => void;
 }
 
 function QuestionnaireChoice(props: QuestionnaireChoiceProps): JSX.Element {
-  const others = omit(props, "checked", "children", "class", "disabled", "multiple", "name", "onChange", "value");
+  const id = createUniqueId();
+  const others = omit(
+    props,
+    "checked",
+    "children",
+    "class",
+    "disabled",
+    "multiple",
+    "name",
+    "onChange",
+    "showCheckbox",
+    "value",
+  );
   return (
     <label
+      for={id}
       data-slot="questionnaire-choice"
       data-checked={props.checked ? "" : undefined}
       data-disabled={props.disabled ? "" : undefined}
@@ -160,19 +174,33 @@ function QuestionnaireChoice(props: QuestionnaireChoiceProps): JSX.Element {
       class={cx("ui-questionnaire-choice", props.class)}
       {...others}
     >
-      <input
-        class="ui-questionnaire-choice-input"
-        type={props.multiple ? "checkbox" : "radio"}
-        name={props.name}
-        value={props.value}
-        checked={props.checked}
-        disabled={props.disabled}
-        onClick={() => {
-          // A checked radio sends no change event, so a second click picks it again.
-          if (!props.multiple && props.checked) props.onChange(props.value);
-        }}
-        onChange={() => props.onChange(props.value)}
-      />
+      <Show
+        when={props.multiple && props.showCheckbox}
+        fallback={
+          <input
+            id={id}
+            class="ui-questionnaire-choice-input"
+            type={props.multiple ? "checkbox" : "radio"}
+            name={props.name}
+            value={props.value}
+            checked={props.checked}
+            disabled={props.disabled}
+            onClick={() => {
+              if (!props.multiple && props.checked) props.onChange(props.value);
+            }}
+            onChange={() => props.onChange(props.value)}
+          />
+        }
+      >
+        <Checkbox
+          id={id}
+          name={props.name}
+          value={props.value}
+          checked={props.checked}
+          disabled={props.disabled}
+          onChange={() => props.onChange(props.value)}
+        />
+      </Show>
       {props.children}
     </label>
   );

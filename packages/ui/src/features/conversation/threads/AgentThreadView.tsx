@@ -1,3 +1,5 @@
+import type { PlacedChatPages } from "@openbot/contracts/chat-page-links";
+import { limitedQuoteText } from "@openbot/contracts/chat-tag-references";
 import type {
   AgentApproval,
   AgentTask,
@@ -5,41 +7,121 @@ import type {
   AttachmentSummary,
   DraftAttachment,
   InstalledSkill,
+  QueueDelivery,
+  ResponseStyle,
 } from "@openbot/contracts/ipc";
-import type { AppTextKey } from "@openbot/i18n";
+import { latestTurnFailureNotice } from "@openbot/contracts/ipc";
+import { type AppTextKey, sourceTextValues } from "@openbot/i18n";
 import { isAgentTaskActive } from "@openbot/team-client/agent-tasks";
+import { Button, CopyButton, toast } from "@openbot/ui";
 import { createScrollFades } from "@openbot/ui/components/createScrollFades";
-import type { AgentMessage, AgentProfile, ComposerMcpServer } from "@openbot/ui/data";
-import { AgentActivityIndicator, nextAgentActivityLabel } from "@openbot/ui/features/conversation/AgentActivity";
+import type {
+  AgentMessage,
+  AgentProfile,
+  ChatActionMarkerModel,
+  ComposerBrowserTab,
+  ComposerMcpServer,
+  ComposerThread,
+} from "@openbot/ui/data";
+import {
+  AgentActivityIndicator,
+  type AgentActivityLabel,
+  nextAgentActivityLabel,
+} from "@openbot/ui/features/conversation/AgentActivity";
 import {
   type AgentStep,
   AgentStepsDisclosure,
   type AgentStepsFacts,
+  type AgentStepsTrace,
 } from "@openbot/ui/features/conversation/AgentSteps";
-import type { AttachmentMediaSource } from "@openbot/ui/features/conversation/AttachmentCards";
+import {
+  AttachmentCards,
+  type AttachmentDownloads,
+  type AttachmentMediaSource,
+} from "@openbot/ui/features/conversation/AttachmentCards";
+import { AwaitingReplies, type AwaitingReplyItem } from "@openbot/ui/features/conversation/AwaitingReplies";
+import { agentActivityExitDuration } from "@openbot/ui/features/conversation/activity-timing";
 import { branchPointIds } from "@openbot/ui/features/conversation/branch-points";
+import { type ChangeMarkerActions, ChatActionMarker } from "@openbot/ui/features/conversation/ChatActionMarker";
 import { type ChatMessageAuthor, ChatMessageRow } from "@openbot/ui/features/conversation/ChatMessageRow";
 import { ComposerAddMenu } from "@openbot/ui/features/conversation/ComposerAddMenu";
 import {
   ComposerAttachmentRow,
   type ComposerPendingImage,
+  type ComposerUploadFile,
 } from "@openbot/ui/features/conversation/ComposerAttachmentRow";
 import {
   ComposerEditor,
   type ComposerPasteResult,
   type ComposerSelection,
+  type QuoteRequest,
 } from "@openbot/ui/features/conversation/ComposerEditor";
 import { ComposerNotice } from "@openbot/ui/features/conversation/ComposerNotice";
+import { ComposerReplyPreview } from "@openbot/ui/features/conversation/ComposerReplyPreview";
 import { ComposerSendControl } from "@openbot/ui/features/conversation/ComposerSendControl";
+import { ComposerStackCard } from "@openbot/ui/features/conversation/ComposerStackCard";
 import { ContextUsageMeter, type ContextUsageView } from "@openbot/ui/features/conversation/ContextUsage";
 import { ApprovalCard } from "@openbot/ui/features/conversation/ConversationPrompts";
-import { MessageActions, MessageMenu } from "@openbot/ui/features/conversation/MessageRendering";
+import { dayMarkerLabel } from "@openbot/ui/features/conversation/chat-day-markers";
+import {
+  CHAT_TIME_GAP_MS,
+  continuesSenderRun,
+  groupedMessageIds,
+  groupRoutineCards,
+} from "@openbot/ui/features/conversation/chat-grouping";
+import {
+  CHAT_ROOM_RELEASE_DELAY_MS,
+  type ChatLengthHold,
+  createChatLengthHold,
+} from "@openbot/ui/features/conversation/chat-length-hold";
+import type { ImageCopies } from "@openbot/ui/features/conversation/ImageLightbox";
+import type { MediaApprovalControls } from "@openbot/ui/features/conversation/MediaApprovalCard";
+import {
+  preferredMessageScrollBehavior,
+  ScrollToLatestButton,
+} from "@openbot/ui/features/conversation/MessageNavigation";
+import {
+  DeleteMessageDialog,
+  MessageActions,
+  MessageMenu,
+  MessageMenuItems,
+  type MessageMenuItemsProps,
+} from "@openbot/ui/features/conversation/MessageRendering";
+import { emptyEndedAnswerLabel } from "@openbot/ui/features/conversation/new-message-tally";
+import { type ChatBubbleStyle, ownMessageAuthor } from "@openbot/ui/features/conversation/own-bubble";
+import { QueuePanel } from "@openbot/ui/features/conversation/QueuePanel";
+import {
+  MessageSelectionActions,
+  type QuoteShortcutModifier,
+} from "@openbot/ui/features/conversation/SelectionActions";
+import { SubagentGroup } from "@openbot/ui/features/conversation/Subagents";
 import type { SendShortcut } from "@openbot/ui/features/conversation/send-shortcut";
+import {
+  localizeTeammateAnswer,
+  localizeTeammateReply,
+  teammateTurnIds,
+} from "@openbot/ui/features/conversation/teammate-reply-labels";
 import { ComposerVoiceControls, type VoicePhase } from "@openbot/ui/features/conversation/VoiceRecordingMorph";
 import { type TextValue, useText } from "@openbot/ui/text";
+import { userErrorKeepsDetails } from "@openbot/user-errors";
 import type { JSX } from "@solidjs/web";
-import { children, createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from "solid-js";
+import {
+  children,
+  createEffect,
+  createMemo,
+  createSignal,
+  createStore,
+  For,
+  onCleanup,
+  onSettled,
+  Show,
+  untrack,
+} from "solid-js";
+import { ChatRunDock, createChatRunDock } from "../ChatRunDock";
+import { createComposerRowsResize } from "../createComposerRowsResize";
+import type { MessagePages } from "../MarkdownMessageText";
 import { type AgentThreadBranchSource, BranchDivider } from "./BranchDivider";
+import { MAIN_THREAD_ID, type ThreadReadingPlace, type ThreadReadingPlaces } from "./thread-types";
 
 const HOLD_TEXT = {
   "agent-restarting": "conversation.threads.hold.agentRestarting",
@@ -47,251 +129,603 @@ const HOLD_TEXT = {
   "server-busy": "conversation.threads.hold.serverBusy",
   "agent-busy": "conversation.threads.hold.agentBusy",
   "one-turn": "conversation.threads.hold.oneTurn",
+  "sign-in": "conversation.threads.hold.signIn",
 } as const satisfies Record<Exclude<AgentTaskHold, "task-limit">, AppTextKey>;
 
-/** The list stays at its end while new text comes in, when the user has not scrolled up. */
 const STICK_DISTANCE = 48;
 
-/**
- * Whether the thread shows this message as a row. A stopped turn can leave an agent message with no
- * text and nothing else in it. The thinking and the memory changes of a turn show in its steps.
- */
+const READER_INPUT_WINDOW_MS = 250;
+const PLACE_WAIT_FRAMES = 30;
+
+const UP_SCROLL_KEYS: ReadonlySet<string> = new Set(["ArrowUp", "PageUp", "Home"]);
+
+const DOWN_SCROLL_KEYS: ReadonlySet<string> = new Set(["ArrowDown", "PageDown", "End"]);
+
+const MARKER_ROW_KINDS: ReadonlySet<ChatActionMarkerModel["kind"]> = new Set([
+  "skill-lifecycle",
+  "instructions-change",
+  "plan-continuation",
+  "no-answer",
+  "model-switch",
+  "channel-change",
+  "vault-change",
+  "context-reset",
+  "sign-in-failure",
+  "routine-run",
+  "routine-run-cards",
+]);
+const NEAR_SCROLL_VIEWS = 2;
+const OLDER_PRELOAD_VIEWS = 1;
+
+function editableTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLElement && target.isContentEditable)
+  );
+}
+
+const DIALOG_SELECTOR = "[role=dialog], [role=alertdialog]";
+
+function innerScrollTakesWheel(target: EventTarget | null, scroller: HTMLElement, deltaY: number): boolean {
+  for (let node = target instanceof Element ? target : null; node && node !== scroller; node = node.parentElement) {
+    if (node.scrollHeight <= node.clientHeight) continue;
+    const overflow = getComputedStyle(node).overflowY;
+    if (overflow !== "auto" && overflow !== "scroll") continue;
+    if (deltaY < 0 ? node.scrollTop > 0 : node.scrollTop + node.clientHeight < node.scrollHeight) return true;
+  }
+  return false;
+}
+
 function shownInThread(message: AgentMessage): boolean {
   if (message.kind === "thinking" || message.kind === "memory-changes") return false;
   return (
     message.author === "you" ||
     message.streaming === true ||
     message.body.trim().length > 0 ||
+    emptyEndedAnswerLabel(message) !== undefined ||
     (message.attachments?.length ?? 0) > 0 ||
     message.imageGeneration !== undefined ||
+    message.videoGeneration !== undefined ||
     message.questionPrompt !== undefined ||
     message.plan !== undefined ||
     message.actionMarker !== undefined
   );
 }
 
-/** Why the next message of a queued thread waits. */
 export function agentThreadHoldText(task: AgentTask, limit: number, t: TextValue["t"]): string | null {
-  if (task.state !== "queued") return null;
-  if (task.hold === "task-limit" || task.hold === null)
-    return t("conversation.threads.hold.threadLimit", { count: limit });
+  if (task.state !== "queued" || task.hold === null) return null;
+  if (task.hold === "task-limit") return t("conversation.threads.hold.threadLimit", { count: limit });
   return t(HOLD_TEXT[task.hold]);
 }
 
-/** Dictation into the thread's message box, as in the agent's own chat. */
 export interface AgentThreadVoice {
-  /** The phase of this thread's recording; "idle" when it has none. */
   phase: VoicePhase;
-  /** Another message box records, so this one cannot start. */
   blocked: boolean;
-  /** What was said so far. */
   liveText: string;
   levels: readonly number[];
   elapsedSeconds: number;
-  /** The download progress of the speech model, in percent, while it is prepared. */
   modelProgress: number | null;
   onStart: () => void;
   onCancel: () => void;
   onFinish: () => void;
-  /** Stops the recording and sends the message with its text. */
   onSend: () => void;
 }
 
+export interface AgentThreadOlderMessages {
+  loading: boolean;
+  onLoad: () => void;
+}
+
+export interface AgentThreadQueue {
+  deliveries: QueueDelivery[];
+  editingDeliveryId: string | null;
+  editBusy: boolean;
+  onSteer?: ((deliveryId: string) => void) | undefined;
+  onCancel: (deliveryId: string) => void;
+  onEdit: (delivery: QueueDelivery) => void;
+  onCancelEdit: () => void;
+  onReorder: (deliveryIds: string[]) => void;
+}
+
 export interface AgentThreadViewProps {
-  /** Null for a new thread: its first message starts it. */
+  readOnly?: boolean | undefined;
+  routineTasks?: readonly AgentTask[] | undefined;
+  loadThreadMessage?: ((taskId: string, messageId: string) => Promise<boolean>) | undefined;
   task: AgentTask | null;
-  /** How many threads of the agent can run at the same time. */
   limit: number;
   agent: AgentProfile;
   agents: AgentProfile[];
   messages: readonly AgentMessage[];
-  /** The agent's skills, for the `$` picker and the skill tags in messages. */
   skills?: InstalledSkill[] | undefined;
-  /** The last skill list request failed, so an empty picker says so instead of "no skills". */
   skillsLoadFailed?: boolean | undefined;
-  /** The host's MCP servers, offered by the same `$` the skills answer. */
   mcpServers?: ComposerMcpServer[] | undefined;
-  /** The unsent text of this thread's message box. The host keeps it for each thread. */
+  browserTabs?: ComposerBrowserTab[] | undefined;
+  threads?: ComposerThread[] | undefined;
+  onOpenTag?: ((kind: "tab" | "thread" | "dashboard", id: string) => void) | undefined;
   draft: string;
-  /** The files that the draft names. */
   draftAttachments?: DraftAttachment[] | undefined;
-  /** The images of the draft that show in the thumbnail row. A send takes them with the text. */
   rowAttachments?: readonly DraftAttachment[] | undefined;
-  /** The pasted images that still import, with their local previews. */
   pendingImages?: readonly ComposerPendingImage[] | undefined;
+  uploads?: readonly ComposerUploadFile[] | undefined;
+  uploadFailed?: boolean | undefined;
+  onRemoveUpload?: ((uploadId: string) => void) | undefined;
+  onRetryUpload?: ((uploadId: string) => void) | undefined;
   onRemoveAttachment?: ((attachment: DraftAttachment) => void) | undefined;
-  /** Loads the images of a client that gets no `previewUrl`. */
   mediaSource?: AttachmentMediaSource | undefined;
+  imageCopies?: ImageCopies | undefined;
+  downloads?: AttachmentDownloads | undefined;
   onDraftChange: (text: string) => void;
-  /** Receives pasted files. Without it, a file paste does nothing here. */
   onPasteFiles?:
-    | ((files: File[], selection: ComposerSelection) => undefined | Promise<ComposerPasteResult | undefined>)
+    | ((
+        files: File[],
+        selection: ComposerSelection,
+        text?: string,
+      ) => undefined | Promise<ComposerPasteResult | undefined>)
     | undefined;
   onOpenDraftAttachment?: ((attachment: DraftAttachment) => void) | undefined;
-  /** Opens the file picker. Without it, the "+" menu has no image or context item. */
   onAttachFiles?: (() => void) | undefined;
-  /** Opens the agent's side question with the draft. Without it, the "+" menu has no side question. */
+  onTeach?: (() => void) | undefined;
   onSideQuestion?: (() => void) | undefined;
-  /** Without it, the message box has no microphone. */
   voice?: AgentThreadVoice | undefined;
-  /** Each increase moves the caret to the end of the text, as after a dictation. */
   focusRequest?: number | undefined;
-  /** Sends a message. The host clears the text when the message went; when it did not, the text stays. */
   onSend: (text: string) => Promise<boolean>;
   onStop: () => void;
   onOpenLink: (url: string) => void;
+  onOpenFile?:
+    | ((
+        kind: "shared" | "workspace",
+        agentId: string | undefined,
+        path: string,
+        asWritten?: string,
+        cutPath?: string,
+      ) => void)
+    | undefined;
+  onSelectAgent?: ((agentId: string, tabId?: string) => void) | undefined;
+  changeMarkerActions?: ChangeMarkerActions | undefined;
   onPreview: (attachment: AttachmentSummary) => void;
   onAttachmentAction: (attachment: AttachmentSummary, action: "open" | "reveal" | "download") => void;
-  /** The window draws the macOS window controls over the top start corner. The image viewer leaves room. */
   macWindowControls?: boolean | undefined;
-  /** The approval that the thread's running turn waits for. */
+  remoteContent?: boolean | undefined;
   approval?: AgentApproval | undefined;
   onRespondApproval: (decision: "accept" | "decline") => Promise<boolean>;
-  /** How full the thread's context is, when its provider reported it. */
+  media?: MediaApprovalControls | undefined;
+  approvalCard?: ((approval: AgentApproval) => JSX.Element | undefined) | undefined;
   context?: ContextUsageView | undefined;
-  /** Compacts the thread's context now. Missing when the host cannot. */
   onCompactContext?: (() => Promise<void>) | undefined;
-  /** Whether the thread's running turn waits for the person: a question or a browser takeover. */
   waitsForAnswer?: boolean | undefined;
-  /** Another card that the thread shows, such as a question or a browser takeover. The app builds it. */
   attention?: JSX.Element | undefined;
-  /** The steps of the finished turn above an answer, or undefined for a message that has none. */
+  olderMessages?: AgentThreadOlderMessages | undefined;
+  newerMessages?: AgentThreadOlderMessages | undefined;
+  messageCard?:
+    | ((message: AgentMessage, quote: (messageId: string, text: string) => void) => JSX.Element | undefined)
+    | undefined;
+  placedPages?: PlacedChatPages | undefined;
   stepsAbove?: ((messageId: string) => AgentStep[] | undefined) | undefined;
-  /** The time that the turn of an answer took, and how many of its steps failed. */
   factsAbove?: ((messageId: string) => AgentStepsFacts | undefined) | undefined;
-  /** The steps of the running turn, for its activity row. */
+  traceAbove?: ((messageId: string) => AgentStepsTrace) | undefined;
   activeSteps?: readonly AgentStep[] | undefined;
-  /** The "Show agent steps" setting: the steps are open at first. */
+  backgroundWorkSince?: number | undefined;
   stepsOpenByDefault?: boolean | undefined;
-  /** Receives the message list, where the app searches the thread. */
   scrollRef?: ((element: HTMLElement) => void) | undefined;
-  /** The user's send shortcut. Enter when absent. */
+  readingPlaces?: ThreadReadingPlaces | undefined;
+  leaveLatestRequest?: number | undefined;
+  showFullMessage?: ((message: AgentMessage) => boolean) | undefined;
   sendShortcut?: SendShortcut | undefined;
-  /** Copies a message. Without it, the messages have no action row and no right-click menu. */
   onCopyMessage?: ((message: AgentMessage) => void) | undefined;
-  /** The message that the copy action copied a moment ago. */
   copiedMessageId?: string | null | undefined;
-  /**
-   * Copies the thread through an answer into a new thread. Only the last answer of each finished turn
-   * offers it. Missing where the host cannot branch.
-   */
+  compactMessageActions?: boolean | undefined;
+  bubbleStyle?: ChatBubbleStyle | undefined;
+  responseStyle?: ResponseStyle | undefined;
   onBranch?: ((messageId: string) => void) | undefined;
-  /** Where the thread came from, when it is a branch. A line shows after the copied messages. */
+  onDeleteMessage?: ((messageId: string) => Promise<void>) | undefined;
+  canDeleteMessage?: ((message: AgentMessage) => boolean) | undefined;
+  backdropAction?: ((message: AgentMessage) => (() => void) | undefined) | undefined;
   branchSource?: AgentThreadBranchSource | undefined;
-  /** A message to scroll to and mark once, when it shows. Each new request has a new nonce. */
+  onReply?: ((message: AgentMessage) => void) | undefined;
+  replyTo?: AgentMessage | undefined;
+  onCancelReply?: (() => void) | undefined;
   focusMessage?: { messageId: string; nonce: number } | undefined;
+  messagePins?:
+    | { isPinned: (messageId: string) => boolean; onToggle: (messageId: string, pinned: boolean) => void }
+    | undefined;
+  queue?: AgentThreadQueue | undefined;
+  awaiting?: readonly AwaitingReplyItem[] | undefined;
+  onOpenWaitingAgent?: ((agentId: string) => void) | undefined;
+  selectionActions?: AgentThreadSelectionActions | undefined;
+  failureText?: ((error: string) => string) | undefined;
+  subagents?: AgentThreadSubagents | undefined;
 }
 
-/**
- * A side thread of an agent, in the place of its chat: the messages, why the thread waits, and a
- * message box. While a turn runs, a message waits in the thread, or steers the turn as the
- * busy-message mode says.
- */
+export interface AgentThreadSubagents {
+  selectedId: string | null;
+  onOpen: (subagentId: string) => void;
+}
+
+export interface AgentThreadSelectionActions {
+  onSend: (messageId: string, body: string) => Promise<boolean>;
+  quoteShortcut: QuoteShortcutModifier;
+}
+
 export function AgentThreadView(props: AgentThreadViewProps) {
-  const { t } = useText();
-  // Resolved once, so the card is built one time for the check and the row.
-  const attention = children(() => props.attention);
+  const { t, format, errorMessage, sourceText } = useText();
+  const canSend = () => !props.readOnly;
+  const attention = children(() => !props.readOnly && props.attention);
   const [sending, setSending] = createSignal(false);
   const [addMenuOpen, setAddMenuOpen] = createSignal(false);
   const [skillPickerRequest, setSkillPickerRequest] = createSignal(0);
+  const [selectionScope, setSelectionScope] = createSignal<HTMLElement>();
+  const [quoteRequest, setQuoteRequest] = createSignal<QuoteRequest>();
+  const quoteSelection = (messageId: string, text: string) =>
+    setQuoteRequest((current) => ({ id: (current?.id ?? 0) + 1, messageId, text: limitedQuoteText(text) }));
+  const otherThreads = createMemo(() => props.threads?.filter((thread) => thread.id !== props.task?.id));
   let scroller: HTMLElement | undefined;
-  let atEnd = true;
-  let shownTaskId = untrack(() => props.task?.id);
-  const activityLabel = nextAgentActivityLabel();
-  const fades = createScrollFades();
-  // The view stays when another thread opens in its place, so each thread opens at its latest message.
-  // The effect can run again with the same thread, which must not move the reader.
+  let messageList: HTMLDivElement | undefined;
+  let lengthHold: ChatLengthHold | undefined;
+  let turnRuns = false;
+  const savedPlace = (taskId: string | undefined) => (taskId ? props.readingPlaces?.read(taskId) : undefined);
+  let placeToRestore: ThreadReadingPlace | undefined = untrack(() => savedPlace(props.task?.id));
+  let atEnd = placeToRestore === undefined;
+  let olderAnchor: { firstId: string | undefined; content: HTMLElement; top: number } | undefined;
+  let autoLoadedFirstId: string | undefined | null = null;
+  function firstVisibleRow(element: HTMLElement): HTMLElement | undefined {
+    const viewTop = element.getBoundingClientRect().top;
+    const rows = element.querySelectorAll<HTMLElement>(".virtual-chat-row");
+    for (const row of rows) if (row.getBoundingClientRect().bottom > viewTop) return row;
+    return rows[0];
+  }
+  function contentTop(content: HTMLElement, element: HTMLElement): number {
+    return content.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop;
+  }
+  function messageTop(element: HTMLElement, message: HTMLElement): number {
+    return message.getBoundingClientRect().top - element.getBoundingClientRect().top;
+  }
+  function firstMessageInView(element: HTMLElement): HTMLElement | undefined {
+    const messages = element.querySelectorAll<HTMLElement>("[data-chat-search-message]:not(.message-markdown-page *)");
+    const viewTop = element.getBoundingClientRect().top;
+    let low = 0;
+    let high = messages.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      const message = messages[middle];
+      if (message && message.getBoundingClientRect().bottom <= viewTop) low = middle + 1;
+      else high = middle;
+    }
+    return messages[low];
+  }
+  function rememberPlace(element: HTMLElement): void {
+    const taskId = shownTaskId;
+    const places = props.readingPlaces;
+    if (!taskId || !places || placeToRestore) return;
+    if (atEnd) {
+      places.write(taskId, undefined);
+      return;
+    }
+    const message = firstMessageInView(element);
+    const messageId = message?.dataset.chatSearchMessage;
+    if (message && messageId) places.write(taskId, { messageId, offset: messageTop(element, message) });
+  }
+  let placeFrame: number | undefined;
+  function stopPlaceWait(): void {
+    if (placeFrame !== undefined) cancelAnimationFrame(placeFrame);
+    placeFrame = undefined;
+  }
+  onCleanup(stopPlaceWait);
+  function restorePlace(element: HTMLElement, frame = 0): void {
+    stopPlaceWait();
+    const place = placeToRestore;
+    if (!place) return;
+    const message = element.querySelector<HTMLElement>(`[data-chat-search-message="${CSS.escape(place.messageId)}"]`);
+    if (message) {
+      placeToRestore = undefined;
+      element.scrollTop += messageTop(element, message) - place.offset;
+      return;
+    }
+    const messages = untrack(() => props.messages);
+    if (messages.length === 0) return;
+    if (frame < PLACE_WAIT_FRAMES && messages.some((shown) => shown.id === place.messageId)) {
+      placeFrame = requestAnimationFrame(() => restorePlace(element, frame + 1));
+      return;
+    }
+    placeToRestore = undefined;
+    atEnd = true;
+    element.scrollTop = element.scrollHeight;
+  }
+  function loadOlder(older: AgentThreadOlderMessages): void {
+    const row = scroller && firstVisibleRow(scroller);
+    const content = row?.lastElementChild instanceof HTMLElement ? row.lastElementChild : row;
+    if (scroller && content)
+      olderAnchor = { firstId: props.messages[0]?.id, content, top: contentTop(content, scroller) };
+    older.onLoad();
+  }
+  function loadOlderNearTop(element: HTMLElement): void {
+    const older = untrack(() => props.olderMessages);
+    if (!older || older.loading) return;
+    if (element.scrollTop > element.clientHeight * OLDER_PRELOAD_VIEWS) {
+      autoLoadedFirstId = null;
+      return;
+    }
+    const firstId = untrack(() => props.messages[0]?.id);
+    if (firstId === autoLoadedFirstId) return;
+    autoLoadedFirstId = firstId;
+    loadOlder(older);
+  }
   createEffect(
-    () => props.task?.id,
-    (taskId) => {
+    () => props.olderMessages?.loading === true,
+    (loading) => {
+      if (!loading && olderAnchor && untrack(() => props.messages[0]?.id) === olderAnchor.firstId)
+        olderAnchor = undefined;
+    },
+  );
+  createEffect(
+    () => props.newerMessages?.loading === true,
+    (loading) => {
+      if (loading) atEnd = true;
+    },
+  );
+  function loadLatest(newer: AgentThreadOlderMessages): void {
+    atEnd = true;
+    newer.onLoad();
+  }
+  let leaveRequestAt = Number.NEGATIVE_INFINITY;
+  const shownLeaveRequest = untrack(() => props.leaveLatestRequest);
+  createEffect(
+    () => props.leaveLatestRequest,
+    (request) => {
+      if (request !== undefined && request !== shownLeaveRequest) leaveRequestAt = performance.now();
+    },
+  );
+  let shownTaskId: string | undefined = untrack(() => props.task?.id);
+  const rotatingActivityLabel = nextAgentActivityLabel();
+  const plainActivity = () => props.responseStyle === "natural";
+  const activityLabel = (): AgentActivityLabel => (plainActivity() ? "Thinking it through…" : rotatingActivityLabel);
+  const fades = createScrollFades();
+  createEffect(
+    () => {
+      const taskId = props.task?.id;
+      return { taskId, place: untrack(() => savedPlace(taskId)) };
+    },
+    ({ taskId, place }) => {
       if (taskId === shownTaskId) return;
       shownTaskId = taskId;
-      atEnd = true;
-      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      lengthHold?.reset();
+      placeToRestore = place;
+      atEnd = place === undefined;
+      olderAnchor = undefined;
+      autoLoadedFirstId = null;
+      if (!scroller) return;
+      if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+      else restorePlace(scroller);
     },
   );
   onSettled(() => {
     const element = scroller;
-    const list = element?.firstElementChild;
+    const list = messageList;
     if (!element || !list) return fades.stop;
+    let lastTop = element.scrollTop;
+    let readerUpAt = Number.NEGATIVE_INFINITY;
+    let userActionAt = Number.NEGATIVE_INFINITY;
+    let readerDragging = false;
+    let lastTouchY: number | undefined;
+    const noteReader = (up: boolean) => {
+      readerUpAt = up ? performance.now() : Number.NEGATIVE_INFINITY;
+    };
+    const readerMovesUp = () =>
+      readerDragging ||
+      performance.now() - readerUpAt < READER_INPUT_WINDOW_MS ||
+      performance.now() - userActionAt < READER_INPUT_WINDOW_MS ||
+      performance.now() - leaveRequestAt < READER_INPUT_WINDOW_MS ||
+      element.querySelector("iframe:hover") !== null;
+    const onWheel = (event: WheelEvent) => {
+      if (
+        event.ctrlKey ||
+        event.deltaY === 0 ||
+        Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
+        innerScrollTakesWheel(event.target, element, event.deltaY)
+      )
+        return;
+      noteReader(event.deltaY < 0);
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const y = event.touches.length === 1 ? event.touches[0]?.clientY : undefined;
+      if (y !== undefined && lastTouchY !== undefined && y !== lastTouchY) noteReader(y > lastTouchY);
+      lastTouchY = y;
+    };
+    const onTouchEnd = () => {
+      lastTouchY = undefined;
+    };
+    const onUserPointerDown = (event: PointerEvent) => {
+      const inThread = event.target instanceof Node && element.contains(event.target);
+      readerDragging = inThread;
+      if (inThread || (event.target instanceof Element && event.target.closest(DIALOG_SELECTOR)))
+        userActionAt = performance.now();
+    };
+    const onUserKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Tab") userActionAt = performance.now();
+      else if (editableTarget(event.target)) return;
+      else if (UP_SCROLL_KEYS.has(event.key) || (event.key === " " && event.shiftKey)) noteReader(true);
+      else if (DOWN_SCROLL_KEYS.has(event.key) || event.key === " ") noteReader(false);
+    };
+    const onFocusIn = () => {
+      userActionAt = performance.now();
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.buttons === 0) readerDragging = false;
+    };
+    const endDrag = () => {
+      readerDragging = false;
+    };
+    const threadHold = createChatLengthHold(element, list);
+    lengthHold = threadHold;
+    const onClick = () => {
+      threadHold.noteReaderAction();
+    };
     const onScroll = () => {
-      atEnd = element.scrollHeight - element.scrollTop - element.clientHeight < STICK_DISTANCE;
+      const { scrollTop } = element;
+      if (element.scrollHeight - scrollTop - element.clientHeight < STICK_DISTANCE) atEnd = true;
+      else if (scrollTop < lastTop && readerMovesUp()) atEnd = false;
+      else if (scrollTop < lastTop && atEnd) element.scrollTop = element.scrollHeight;
+      threadHold.noteScroll(atEnd);
+      lastTop = scrollTop;
+      rememberPlace(element);
+      loadOlderNearTop(element);
     };
     const follow = new ResizeObserver(() => {
-      if (atEnd) element.scrollTop = element.scrollHeight;
+      threadHold.keep(turnRuns && atEnd && !placeToRestore);
+      const anchor = olderAnchor;
+      if (anchor && untrack(() => props.messages[0]?.id) !== anchor.firstId) {
+        olderAnchor = undefined;
+        if (anchor.content.isConnected) element.scrollTop += contentTop(anchor.content, element) - anchor.top;
+      } else if (placeToRestore) restorePlace(element);
+      else if (atEnd) element.scrollTop = element.scrollHeight;
+      loadOlderNearTop(element);
+      runDock.update();
     });
     follow.observe(list);
-    element.scrollTop = element.scrollHeight;
+    if (atEnd) element.scrollTop = element.scrollHeight;
+    else restorePlace(element);
+    loadOlderNearTop(element);
     element.addEventListener("scroll", onScroll, { passive: true });
+    element.addEventListener("wheel", onWheel, { passive: true });
+    element.addEventListener("touchmove", onTouchMove, { passive: true });
+    element.addEventListener("touchend", onTouchEnd);
+    element.addEventListener("touchcancel", onTouchEnd);
+    element.addEventListener("focusin", onFocusIn);
+    element.addEventListener("click", onClick, true);
+    window.addEventListener("pointerdown", onUserPointerDown, true);
+    window.addEventListener("keydown", onUserKeyDown, true);
+    window.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerup", endDrag, true);
+    window.addEventListener("pointercancel", endDrag, true);
+    window.addEventListener("blur", endDrag);
     return () => {
       follow.disconnect();
       element.removeEventListener("scroll", onScroll);
+      element.removeEventListener("wheel", onWheel);
+      element.removeEventListener("touchmove", onTouchMove);
+      element.removeEventListener("touchend", onTouchEnd);
+      element.removeEventListener("touchcancel", onTouchEnd);
+      element.removeEventListener("focusin", onFocusIn);
+      element.removeEventListener("click", onClick, true);
+      window.removeEventListener("pointerdown", onUserPointerDown, true);
+      window.removeEventListener("keydown", onUserKeyDown, true);
+      window.removeEventListener("pointermove", onPointerMove, true);
+      window.removeEventListener("pointerup", endDrag, true);
+      window.removeEventListener("pointercancel", endDrag, true);
+      window.removeEventListener("blur", endDrag);
       fades.stop();
     };
   });
-  let focusedNonce: number | undefined;
-  // The thread scrolls to a message once, when its row shows, for example its source after "Branched from".
-  createEffect(
-    () => ({ focus: props.focusMessage, count: props.messages.length, taskId: props.task?.id }),
-    ({ focus }) => {
-      if (!focus || focus.nonce === focusedNonce || !scroller) return;
-      const message = scroller.querySelector<HTMLElement>(
-        `[data-chat-search-message="${CSS.escape(focus.messageId)}"]`,
-      );
-      const row = message?.closest<HTMLElement>(".virtual-chat-row");
-      if (!row) return;
-      focusedNonce = focus.nonce;
-      atEnd = false;
-      row.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
-      // The same mark as a click on a quote: the row lights up, then fades.
+  function showMessage(messageId: string): boolean {
+    const id = CSS.escape(messageId);
+    const message = scroller?.querySelector<HTMLElement>(
+      `[data-chat-search-message="${id}"],[data-chat-search-group~="${id}"]`,
+    );
+    const row = message?.closest<HTMLElement>(".virtual-chat-row");
+    if (!row || !scroller) return false;
+    atEnd = false;
+    const view = scroller.getBoundingClientRect();
+    const bounds = row.getBoundingClientRect();
+    const distance = Math.abs(bounds.top + bounds.height / 2 - (view.top + view.height / 2));
+    const behavior = distance <= view.height * NEAR_SCROLL_VIEWS ? preferredMessageScrollBehavior() : "auto";
+    row.scrollIntoView({ behavior, block: "center", inline: "nearest" });
+    delete row.dataset.replyFlash;
+    void row.offsetWidth;
+    row.dataset.replyFlash = "";
+    const end = (event: AnimationEvent) => {
+      if (event.target !== row || event.animationName !== "reply-flash") return;
+      row.removeEventListener("animationend", end);
       delete row.dataset.replyFlash;
-      void row.offsetWidth;
-      row.dataset.replyFlash = "";
-      const end = (event: AnimationEvent) => {
-        if (event.target !== row || event.animationName !== "reply-flash") return;
-        row.removeEventListener("animationend", end);
-        delete row.dataset.replyFlash;
-      };
-      row.addEventListener("animationend", end);
+    };
+    row.addEventListener("animationend", end);
+    return true;
+  }
+  let focusedNonce: number | undefined;
+  createEffect(
+    () => ({
+      focus: props.focusMessage,
+      count: props.messages.length,
+      first: props.messages[0]?.id,
+      last: props.messages.at(-1)?.id,
+      taskId: props.task?.id,
+    }),
+    ({ focus }) => {
+      if (!focus || focus.nonce === focusedNonce) return;
+      if (showMessage(focus.messageId)) focusedNonce = focus.nonce;
     },
   );
+  const teammateTurns = createMemo(() => teammateTurnIds(props.messages));
+  const shownTeammateAnswer = (message: AgentMessage | undefined) =>
+    message && localizeTeammateAnswer(message, teammateTurns(), t);
+  const messagesById = createMemo(() => new Map(props.messages.map((message) => [message.id, message])));
+  const placedPage = (messageId: string) => {
+    const page = untrack(messagesById).get(messageId);
+    return page && props.messageCard?.(page, quoteSelection);
+  };
+  const referenced = (message: AgentMessage) => {
+    const id = message.replyToMessageId;
+    return id ? messagesById().get(id) : undefined;
+  };
+  const [replyFocus, setReplyFocus] = createSignal(0);
+  const replyAction = (message: AgentMessage) => {
+    const onReply = props.onReply;
+    if (!onReply) return undefined;
+    return () => {
+      onReply(message);
+      setReplyFocus((current) => current + 1);
+    };
+  };
   const active = () => (props.task ? isAgentTaskActive(props.task) : false);
-  /** The answers that end a finished turn: each offers a branch. */
   const branchPoints = createMemo(() => branchPointIds(props.messages, props.task?.activeTurnId));
-  /** A turn runs, so a branch waits: the backend copies only a thread that does not run. */
   const branchBusy = () => props.task?.activeTurnId != null;
   const branchAction = (message: AgentMessage) => {
     const onBranch = props.onBranch;
     if (!onBranch || !branchPoints().has(message.id)) return undefined;
     return () => onBranch(message.id);
   };
+  const [deleteTargetId, setDeleteTargetId] = createSignal<string | null>(null);
+  const deleteAction = (message: AgentMessage) => {
+    if (!props.onDeleteMessage || message.streaming) return undefined;
+    if (props.canDeleteMessage && !props.canDeleteMessage(message)) return undefined;
+    return () => setDeleteTargetId(message.id);
+  };
+  const deleteMessage = (messageId: string) => props.onDeleteMessage?.(messageId) ?? Promise.resolve();
   const title = () => props.task?.title ?? t("conversation.threads.new");
-  const placeholder = () =>
-    props.task
-      ? t("conversation.threads.view.placeholder", { name: props.agent.name, title: props.task.title })
+  const placeholder = () => {
+    if (props.task?.state === "closed") return t("conversation.threads.view.restorePlaceholder");
+    return props.task
+      ? t("conversation.threads.view.placeholder", { name: props.agent.name })
       : t("conversation.threads.view.newPlaceholder", { name: props.agent.name });
+  };
   const voicePhase = () => props.voice?.phase ?? "idle";
   const recording = () => voicePhase() === "recording";
-  /** As in the agent's own chat, nothing sends while the microphone opens or the speech becomes text. */
-  const voiceBusy = () => voicePhase() !== "idle" && !recording();
+  const voiceDownloading = () => voicePhase() === "preparing" && (props.voice?.modelProgress ?? null) !== null;
+  const voiceBusy = () => voicePhase() !== "idle" && !recording() && !voiceDownloading();
   const send = async () => {
-    // As in the agent's own chat, a send while recording sends what was said.
+    if (!canSend()) return;
     if (recording()) {
       props.voice?.onSend();
       return;
     }
     const text = props.draft.trim();
-    if (draftEmpty() || sending() || voiceBusy()) return;
+    if (draftEmpty() || sending() || voiceBusy() || props.uploadFailed) return;
     setSending(true);
+    if (voiceDownloading()) props.voice?.onCancel();
     try {
       await props.onSend(text);
     } finally {
       setSending(false);
     }
   };
-  // An answer from another agent to a request of this thread shows with the name of that agent.
   const author = (message: AgentMessage): ChatMessageAuthor => {
-    if (message.author === "you") return { kind: "you", name: t("chat.message.you") };
+    if (message.meetSpeaker) return { kind: "member", name: message.meetSpeaker, avatarSeed: message.meetSpeaker };
+    if (message.author === "you")
+      return ownMessageAuthor({
+        name: t("chat.message.you"),
+        style: props.bubbleStyle ?? "classic",
+        agent: props.agent,
+        chatColor: undefined,
+      });
     const senderId = message.senderAgentId;
     if (senderId === undefined || senderId === props.agent.id)
       return { kind: "agent", name: props.agent.name, agent: props.agent };
@@ -303,140 +737,603 @@ export function AgentThreadView(props: AgentThreadViewProps) {
       avatarSeed: senderId,
     };
   };
-  /** The action row of a message: Copy, and Branch on the last answer of a finished turn. */
+  const [openAgentMessages, setOpenAgentMessages] = createSignal<ReadonlySet<string>>(new Set());
+  const toggleAgentMessage = (messageId: string) =>
+    setOpenAgentMessages((open) => {
+      const next = new Set(open);
+      if (!next.delete(messageId)) next.add(messageId);
+      return next;
+    });
+  const agentMessageMarker = (message: AgentMessage) => {
+    const marker = message.actionMarker;
+    if (marker?.kind !== "agent-message" || !props.onSelectAgent) return undefined;
+    if (message.body.trim() === "") return marker;
+    return { ...marker, expanded: openAgentMessages().has(marker.messageId) };
+  };
+  const changeMarker = (message: AgentMessage) => {
+    const marker = message.actionMarker;
+    return marker && MARKER_ROW_KINDS.has(marker.kind) ? marker : undefined;
+  };
+  const sharedFileOpener = (agentId: string | undefined) => {
+    const open = props.onOpenFile;
+    return open
+      ? (path: string, asWritten?: string, cutPath?: string) => open("shared", agentId, path, asWritten, cutPath)
+      : undefined;
+  };
+  const workspaceFileOpener = (agentId: string | undefined) => {
+    const open = props.onOpenFile;
+    return open && agentId
+      ? (path: string, asWritten?: string) => open("workspace", agentId, path, asWritten)
+      : undefined;
+  };
+  const agentMessageText = (messageId: string) => {
+    const message = () => props.messages.find((candidate) => candidate.exchange?.messageId === messageId);
+    return (
+      <Show when={message()}>
+        {(current) => (
+          <ChatMessageRow
+            message={{
+              id: current().id,
+              author: "agent",
+              body: localizeTeammateReply(current().body, t),
+              time: current().time,
+              ...(current().createdAt === undefined ? {} : { createdAt: current().createdAt }),
+              kind: "text",
+            }}
+            author={author(current())}
+            showAuthor
+            showTime
+            agents={props.agents}
+            skills={props.skills}
+            onSelectAgent={(agentId) =>
+              agentId === current().exchange?.senderAgentId
+                ? props.onSelectAgent?.(agentId, current().exchange?.senderTaskId ?? MAIN_THREAD_ID)
+                : props.onSelectAgent?.(agentId)
+            }
+            onOpenTag={props.onOpenTag}
+            onOpenLink={props.onOpenLink}
+            onPreview={props.onPreview}
+            onAttachmentAction={props.onAttachmentAction}
+            onOpenSharedFile={sharedFileOpener(current().exchange?.senderAgentId)}
+            onOpenWorkspaceFile={workspaceFileOpener(current().exchange?.senderAgentId)}
+            macWindowControls={props.macWindowControls}
+            remoteContent={props.remoteContent}
+          />
+        )}
+      </Show>
+    );
+  };
+  function pinAction(message: AgentMessage) {
+    const pins = props.messagePins;
+    if (!pins || message.streaming) return undefined;
+    const pinned = pins.isPinned(message.id);
+    return { pinned, onToggle: () => pins.onToggle(message.id, !pinned) };
+  }
+  function menuItems(message: AgentMessage, onCopy: (message: AgentMessage) => void): MessageMenuItemsProps {
+    return {
+      message,
+      reactions: false,
+      onReact: () => undefined,
+      onReply: replyAction(message),
+      onCopy: () => onCopy(message),
+      onBranch: branchAction(message),
+      branchDisabled: branchBusy(),
+      pin: pinAction(message),
+      onUseAsBackdrop: props.backdropAction?.(message),
+      onDelete: deleteAction(message),
+    };
+  }
   function messageActions(message: AgentMessage): JSX.Element | undefined {
     const onCopy = props.onCopyMessage;
-    if (!onCopy || message.streaming) return undefined;
+    if (!onCopy || message.streaming || message.itemType === "commentary") return undefined;
     return (
-      <MessageActions
-        message={message}
-        authorName={author(message).name}
-        reactions={false}
-        pickerOpen={false}
-        expandedEmoji={false}
-        copied={props.copiedMessageId === message.id}
-        onTogglePicker={() => undefined}
-        onExpandEmoji={() => undefined}
-        onReact={() => undefined}
-        onCopy={() => onCopy(message)}
-        onBranch={branchAction(message)}
-        branchDisabled={branchBusy()}
-      />
+      <Show
+        when={props.compactMessageActions !== false}
+        fallback={
+          <MessageActions
+            message={message}
+            authorName={author(message).name}
+            reactions={false}
+            pickerOpen={false}
+            expandedEmoji={false}
+            copied={props.copiedMessageId === message.id}
+            onTogglePicker={() => undefined}
+            onExpandEmoji={() => undefined}
+            onReact={() => undefined}
+            onReply={replyAction(message)}
+            onCopy={() => onCopy(message)}
+            onBranch={branchAction(message)}
+            branchDisabled={branchBusy()}
+          />
+        }
+      >
+        <MessageActions
+          message={message}
+          authorName={author(message).name}
+          reactions={false}
+          pickerOpen={false}
+          expandedEmoji={false}
+          onTogglePicker={() => undefined}
+          onExpandEmoji={() => undefined}
+          onReact={() => undefined}
+          onReply={replyAction(message)}
+          menu={() => <MessageMenuItems {...menuItems(message, onCopy)} />}
+        />
+      </Show>
     );
   }
-  /** The right-click menu of a message, with the actions of its action row. */
   function messageMenu(message: AgentMessage): (() => JSX.Element) | undefined {
     const onCopy = props.onCopyMessage;
-    if (!onCopy || message.streaming) return undefined;
-    return () => (
-      <MessageMenu
-        message={message}
-        authorName={author(message).name}
-        reactions={false}
-        onReact={() => undefined}
-        onCopy={() => onCopy(message)}
-        onBranch={branchAction(message)}
-        branchDisabled={branchBusy()}
-      />
-    );
+    if (!onCopy || message.streaming || message.itemType === "commentary") return undefined;
+    return () => <MessageMenu {...menuItems(message, onCopy)} authorName={author(message).name} />;
   }
-  /** The branch line shows after the last message that the branch copied. */
-  function branchDividerAfter(messageId: string): AgentThreadBranchSource | undefined {
-    const source = props.branchSource;
-    return source?.throughMessageId === messageId ? source : undefined;
-  }
+  const shownRow = (message: AgentMessage) =>
+    shownInThread(message) || (message.kind === "thinking" && props.stepsAbove?.(message.id) !== undefined);
   const failed = () => (props.task?.state === "idle" && props.task.outcome === "failed" ? props.task : undefined);
+  const composerFailure = createMemo(() => {
+    if (!failed() || !canSend()) return undefined;
+    const notice = latestTurnFailureNotice(props.messages);
+    if (notice?.actionMarker?.kind !== "no-answer") return undefined;
+    const text = notice.actionMarker.text;
+    return sourceText(props.failureText?.(text) ?? text);
+  });
+  const shownRows = createMemo(() => {
+    const messages = composerFailure() ? props.messages.slice(0, -1) : props.messages;
+    const placed = props.placedPages?.replyByPage;
+    return groupRoutineCards(messages.filter((message) => shownRow(message) && !placed?.has(message.id)));
+  });
+  const runDock = createChatRunDock({
+    rows: shownRows,
+    routineTasks: () => props.routineTasks,
+    sourceThreadId: () => props.task?.threadId,
+    scrollElement: () => scroller,
+    showSubagents: () => !!props.subagents,
+  });
+  const holdsSenderRun = (message: AgentMessage) =>
+    message.kind !== "thinking" &&
+    message.kind !== "plan" &&
+    message.kind !== "subagents" &&
+    message.kind !== "memory-changes" &&
+    message.kind !== "near-payment" &&
+    message.questionPrompt === undefined &&
+    !agentMessageMarker(message) &&
+    !changeMarker(message);
+  const senderRunRow = (message: AgentMessage) => ({
+    author: message.meetSpeaker
+      ? `meet:${message.meetSpeaker}`
+      : message.author === "agent"
+        ? `agent:${message.senderAgentId ?? props.agent.id}`
+        : message.author,
+    ...(message.createdAt === undefined ? {} : { createdAt: message.createdAt }),
+    ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
+  });
+  const timeMarkers = createMemo(() => {
+    const labels = new Map<string, string>();
+    const gap = props.compactMessageActions === false ? {} : { gapMs: CHAT_TIME_GAP_MS };
+    let previous: AgentMessage | undefined;
+    for (const message of shownRows()) {
+      const label =
+        message.createdAt === undefined
+          ? previous === undefined
+            ? (message.time ?? t("chat.day.now"))
+            : null
+          : dayMarkerLabel(previous?.createdAt, message.createdAt, { t, format, ...gap });
+      if (label !== null) labels.set(message.id, label);
+      previous = message;
+    }
+    return labels;
+  });
+  const continuesRunIds = createMemo(() => {
+    const ids = new Set<string>();
+    const markers = timeMarkers();
+    let previous: AgentMessage | undefined;
+    for (const message of shownRows()) {
+      if (
+        holdsSenderRun(message) &&
+        continuesSenderRun(previous && senderRunRow(previous), senderRunRow(message), {
+          previousDrawsTime: previous !== undefined && holdsSenderRun(previous),
+          startsDay: markers.has(message.id),
+        })
+      )
+        ids.add(message.id);
+      previous = message;
+    }
+    return ids;
+  });
+  const [runOpeners, setRunOpeners] = createStore<Record<string, "agent" | "user">>({});
+  const branchDividerId = createMemo(() => {
+    const source = props.branchSource;
+    if (!source) return undefined;
+    const shown = shownRows();
+    if (shown.some((message) => message.id === source.throughMessageId)) return source.throughMessageId;
+    const branchedAt = props.task ? Date.parse(props.task.createdAt) : Number.NaN;
+    if (Number.isNaN(branchedAt)) return undefined;
+    return shown.findLast((message) => message.createdAt !== undefined && Date.parse(message.createdAt) < branchedAt)
+      ?.id;
+  });
+  function branchDividerAfter(messageId: string): AgentThreadBranchSource | undefined {
+    return branchDividerId() === messageId ? props.branchSource : undefined;
+  }
+  const failure = (error: string | null) => {
+    const reason = error?.trim() ?? "";
+    if (!reason) return { body: t("conversation.threads.view.failedBody"), details: null };
+    const fallback = t("agent.error.continueFailed");
+    const body = errorMessage(props.failureText?.(reason) ?? reason, fallback);
+    return { body, details: body === fallback || userErrorKeepsDetails(reason) ? reason : null };
+  };
   const running = () =>
     props.task?.state === "running" && !props.approval && !props.waitsForAnswer ? props.task : undefined;
+  const loadedPage = createMemo(() => `${props.newerMessages !== undefined}:${props.messages[0]?.id ?? ""}`);
+  createEffect(loadedPage, () => {
+    lengthHold?.notePageChange();
+  });
+  createEffect(
+    () => props.task?.state === "running",
+    (runs) => {
+      if (runs) {
+        turnRuns = true;
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        turnRuns = false;
+        lengthHold?.release();
+      }, CHAT_ROOM_RELEASE_DELAY_MS);
+      return () => window.clearTimeout(timer);
+    },
+  );
   const queued = () => (props.task && props.task.queuedMessages.length > 0 ? props.task : undefined);
+  const backgroundWorkSince = () => (props.task?.state === "running" ? undefined : props.backgroundWorkSince);
   const hold = () => (props.task ? agentThreadHoldText(props.task, props.limit, t) : null);
-  const sendLabel = () => t(recording() ? "composer.send.voice" : "composer.send.message");
+  const editingQueued = () => Boolean(props.queue?.editingDeliveryId);
+  const sendLabel = () =>
+    t(recording() ? "composer.send.voice" : editingQueued() ? "composer.send.saveQueued" : "composer.send.message");
+  const [queueRows, setQueueRows] = createSignal<{ taskId: string | undefined; deliveries: QueueDelivery[] }>({
+    taskId: undefined,
+    deliveries: [],
+  });
+  let queueExitTimer: number | undefined;
+  createEffect(
+    () => {
+      const shown = untrack(queueRows);
+      const taskId = props.task?.id;
+      const incoming = props.queue?.deliveries ?? [];
+      if (taskId === shown.taskId && incoming.length === 0 && shown.deliveries.length === 0) return null;
+      const previous = new Map(shown.deliveries.map((delivery) => [delivery.id, delivery]));
+      const deliveries = incoming.map((delivery) => {
+        const known = previous.get(delivery.id);
+        return known && JSON.stringify(known) === JSON.stringify(delivery) ? known : delivery;
+      });
+      return { taskId, deliveries, leaving: taskId === shown.taskId && deliveries.length === 0 };
+    },
+    (next) => {
+      if (!next) return;
+      if (!next.leaving) {
+        if (queueExitTimer !== undefined) window.clearTimeout(queueExitTimer);
+        queueExitTimer = undefined;
+        setQueueRows(next);
+        return;
+      }
+      if (queueExitTimer !== undefined) return;
+      queueExitTimer = window.setTimeout(() => {
+        queueExitTimer = undefined;
+        setQueueRows(next);
+      }, agentActivityExitDuration());
+    },
+  );
+  onCleanup(() => {
+    if (queueExitTimer !== undefined) window.clearTimeout(queueExitTimer);
+  });
+  const queuePanelOwner = () => (queueRows().deliveries.length > 0 ? queueRows().taskId : undefined);
+  const queueOpen = () => (props.queue?.deliveries.length ?? 0) > 0 && queueRows().taskId === props.task?.id;
+  const draftRows = createComposerRowsResize(() => props.task?.id ?? "");
   const hasRow = () =>
     Boolean(props.onRemoveAttachment) &&
-    ((props.rowAttachments?.length ?? 0) > 0 || (props.pendingImages?.length ?? 0) > 0);
+    ((props.rowAttachments?.length ?? 0) > 0 ||
+      (props.pendingImages?.length ?? 0) > 0 ||
+      (props.uploads?.length ?? 0) > 0);
   const draftEmpty = () => props.draft.trim().length === 0 && (props.rowAttachments?.length ?? 0) === 0;
-  /** As in the agent's own chat: Send, Send what was said while a recording runs, or Stop while the thread works. */
   const sendButton = () => (
     <ComposerSendControl
       stop={active() && draftEmpty() && !recording()}
       onStop={() => props.onStop()}
       label={sendLabel()}
-      disabled={sending() || voiceBusy() || (!recording() && draftEmpty())}
+      disabled={sending() || voiceBusy() || (!recording() && (draftEmpty() || Boolean(props.uploadFailed)))}
       busy={sending()}
     />
   );
   return (
     <>
+      <Show when={canSend() && props.selectionActions}>
+        {(actions) => (
+          <MessageSelectionActions
+            scope={selectionScope()}
+            contextKey={props.task?.id}
+            disabled={!props.task || sending() || voicePhase() === "transcribing"}
+            onSend={(messageId, body) => actions().onSend(messageId, body)}
+            onQuote={quoteSelection}
+            quoteShortcut={actions().quoteShortcut}
+          />
+        )}
+      </Show>
+      <ChatRunDock
+        dock={runDock}
+        routineCard={props.changeMarkerActions?.routineCard}
+        hasRoutine={props.changeMarkerActions?.hasRoutine}
+        onOpenRoutine={props.changeMarkerActions?.onOpenRoutine}
+        onReveal={async (cardId) => {
+          atEnd = false;
+          if (props.task && !runDock.article(cardId) && (await props.loadThreadMessage?.(props.task.id, cardId))) {
+            await new Promise<void>((ready) => requestAnimationFrame(() => ready()));
+          }
+          return runDock.article(cardId) ?? undefined;
+        }}
+      />
       <section
         ref={(element: HTMLElement) => {
           scroller = element;
+          setSelectionScope(element);
           fades.bind(element);
           props.scrollRef?.(element);
         }}
         class={["conversation-scroll agent-thread-scroll", fades.classes()]}
+        data-selection-scope=""
         aria-label={t("conversation.threads.view.label", { title: title() })}
-        onScroll={fades.measure}
+        onScroll={() => {
+          fades.measure();
+          runDock.update();
+        }}
       >
-        <div class="virtual-chat-list virtual-chat-list-static" ref={fades.watch}>
-          <Show when={props.task?.origin === "agent"}>
+        <Show when={props.newerMessages}>
+          {(newer) => <ScrollToLatestButton onClick={() => loadLatest(newer())} />}
+        </Show>
+        <div
+          class="virtual-chat-list virtual-chat-list-static"
+          ref={(element: HTMLDivElement) => {
+            messageList = element;
+            fades.watch(element);
+          }}
+        >
+          <Show when={props.olderMessages}>
+            {(older) => (
+              <div class="conversation-history-status">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={older().loading}
+                  onClick={() => loadOlder(older())}
+                >
+                  {older().loading ? t("chat.history.loadingOlder") : t("conversation.threads.view.loadOlder")}
+                </Button>
+              </div>
+            )}
+          </Show>
+          <Show
+            when={
+              props.task?.origin === "agent" &&
+              !props.olderMessages &&
+              !props.task.liveMeeting &&
+              !sourceTextValues(props.task.title, "status.agent.meetThreadTitle")
+            }
+          >
             <p class="agent-thread-origin">
               {t("conversation.threads.view.startedByAgent", { name: props.agent.name })}
             </p>
           </Show>
-          <For each={props.messages.filter(shownInThread)} keyed={(message) => message.id}>
-            {(message) => (
-              <div class="virtual-chat-row">
+          <For each={shownRows()} keyed={(message) => message.id}>
+            {(message, index) => {
+              const card = createMemo(() => props.messageCard?.(message(), quoteSelection));
+              const pages = createMemo((): MessagePages | undefined => {
+                const ids = props.placedPages?.pagesByReply.get(message().id);
+                return ids && { ids, render: placedPage };
+              });
+              const subagentGroup = () =>
+                props.subagents && message().kind === "subagents" ? message().subagents : undefined;
+              const actionsBeside = () =>
+                author(message()).kind === "you" ||
+                (props.traceAbove !== undefined &&
+                  !props.stepsOpenByDefault &&
+                  message().questionPrompt === undefined &&
+                  author(message()).kind === "agent");
+              const stepsDisclosure = () => (
                 <Show when={props.stepsAbove?.(message().id)}>
                   {(steps) => (
                     <AgentStepsDisclosure
                       steps={steps()}
                       defaultOpen={props.stepsOpenByDefault ?? false}
+                      list
+                      trace={message().kind === "thinking" ? undefined : props.traceAbove?.(message().id)}
                       facts={props.factsAbove?.(message().id)}
                     />
                   )}
                 </Show>
-                <ChatMessageRow
-                  message={message()}
-                  author={author(message())}
-                  agents={props.agents}
-                  skills={props.skills}
-                  onSelectAgent={() => undefined}
-                  onOpenLink={props.onOpenLink}
-                  onPreview={props.onPreview}
-                  onAttachmentAction={props.onAttachmentAction}
-                  mediaSource={props.mediaSource}
-                  onDownload={(attachment) => props.onAttachmentAction(attachment, "download")}
-                  macWindowControls={props.macWindowControls}
-                  actions={messageActions(message())}
-                  menu={messageMenu(message())}
-                  data-chat-search-message={message().id}
-                />
-                <Show when={branchDividerAfter(message().id)}>{(source) => <BranchDivider source={source()} />}</Show>
-              </div>
-            )}
+              );
+              const opensRun = createMemo((): "agent" | "user" | undefined => {
+                const current = message();
+                if (card() || !continuesRunIds().has(current.id)) return undefined;
+                if (props.stepsAbove?.(current.id)) return undefined;
+                return author(current).kind === "agent" ? "agent" : "user";
+              });
+              createEffect(
+                () => ({ id: message().id, kind: opensRun() }),
+                ({ id, kind }) => {
+                  if (!kind) return;
+                  setRunOpeners((draft) => {
+                    draft[id] = kind;
+                  });
+                  return () =>
+                    setRunOpeners((draft) => {
+                      delete draft[id];
+                    });
+                },
+              );
+              const nextOpensRun = () => {
+                const next = shownRows()[index() + 1];
+                return next ? runOpeners[next.id] : undefined;
+              };
+              return (
+                <div
+                  class="virtual-chat-row"
+                  data-grouped={!card() && continuesRunIds().has(message().id) ? "sender" : undefined}
+                  data-next-grouped={nextOpensRun()}
+                >
+                  <Show when={timeMarkers().get(message().id)}>
+                    {(label) => (
+                      <div class="time-marker">
+                        <span>{label()}</span>
+                      </div>
+                    )}
+                  </Show>
+                  {stepsDisclosure()}
+                  <Show when={message().kind !== "thinking" && agentMessageMarker(message())}>
+                    {(marker) => (
+                      <article data-chat-search-message={message().id}>
+                        <ChatActionMarker
+                          marker={marker()}
+                          agents={props.agents}
+                          onSelectAgent={(agentId, tabId) => props.onSelectAgent?.(agentId, tabId)}
+                          onToggleAgentMessage={toggleAgentMessage}
+                          agentMessageText={agentMessageText}
+                        />
+                        <Show when={marker().direction === "incoming" && (message().attachments?.length ?? 0) > 0}>
+                          <div class="chat-action-attachments">
+                            <AttachmentCards
+                              attachments={message().attachments ?? []}
+                              mediaSource={props.mediaSource}
+                              downloads={props.downloads}
+                              onPreview={(attachment) => props.onPreview(attachment)}
+                              onAction={props.onAttachmentAction}
+                            />
+                          </div>
+                        </Show>
+                      </article>
+                    )}
+                  </Show>
+                  <Show when={message().kind !== "thinking" && changeMarker(message())}>
+                    {(marker) => (
+                      <article
+                        data-chat-search-message={message().id}
+                        data-chat-search-group={groupedMessageIds(message())}
+                      >
+                        <ChatActionMarker
+                          marker={marker()}
+                          agents={props.agents}
+                          onSelectAgent={(agentId, tabId) => props.onSelectAgent?.(agentId, tabId)}
+                          routineCard={props.changeMarkerActions?.routineCard}
+                          hasRoutine={props.changeMarkerActions?.hasRoutine}
+                          routineAvailable={props.changeMarkerActions?.hasRoutine?.(marker())}
+                          onOpenRoutine={props.changeMarkerActions?.onOpenRoutine}
+                          onOpenSkill={props.changeMarkerActions?.onOpenSkill}
+                          onOpenInstructions={props.changeMarkerActions?.onOpenInstructions}
+                        />
+                      </article>
+                    )}
+                  </Show>
+                  <Show when={subagentGroup()}>
+                    {(subagents) => (
+                      <article data-chat-search-message={message().id}>
+                        <SubagentGroup
+                          subagents={subagents()}
+                          selectedId={props.subagents?.selectedId}
+                          onOpen={(subagentId) => props.subagents?.onOpen(subagentId)}
+                        />
+                      </article>
+                    )}
+                  </Show>
+                  <Show
+                    when={
+                      message().kind !== "thinking" &&
+                      !subagentGroup() &&
+                      !agentMessageMarker(message()) &&
+                      !changeMarker(message())
+                    }
+                  >
+                    <Show
+                      when={card()}
+                      fallback={
+                        <ChatMessageRow
+                          message={localizeTeammateAnswer(message(), teammateTurns(), t)}
+                          author={author(message())}
+                          showAuthor={message().meetSpeaker ? true : undefined}
+                          showFull={props.showFullMessage?.(message())}
+                          agents={props.agents}
+                          skills={props.skills}
+                          onSelectAgent={() => undefined}
+                          onOpenTag={props.onOpenTag}
+                          onOpenLink={props.onOpenLink}
+                          onPreview={props.onPreview}
+                          onAttachmentAction={props.onAttachmentAction}
+                          onOpenSharedFile={sharedFileOpener(props.agent.id)}
+                          onOpenWorkspaceFile={workspaceFileOpener(props.agent.id)}
+                          mediaSource={props.mediaSource}
+                          imageCopies={props.imageCopies}
+                          downloads={props.downloads}
+                          onDownload={(attachment) => props.onAttachmentAction(attachment, "download")}
+                          macWindowControls={props.macWindowControls}
+                          remoteContent={props.remoteContent}
+                          pages={pages()}
+                          referencedMessage={shownTeammateAnswer(referenced(message()))}
+                          referencedAuthorName={referenced(message())?.meetSpeaker}
+                          onOpenReference={() => {
+                            const id = message().replyToMessageId;
+                            if (id) showMessage(id);
+                          }}
+                          actions={messageActions(message())}
+                          pinned={pinAction(message())?.pinned}
+                          actionTime={props.compactMessageActions === false}
+                          actionsBeside={actionsBeside()}
+                          menu={messageMenu(message())}
+                          textAtOnce={plainActivity()}
+                          data-chat-search-message={message().id}
+                        />
+                      }
+                    >
+                      {card()}
+                    </Show>
+                  </Show>
+                  <Show when={branchDividerAfter(message().id)}>{(source) => <BranchDivider source={source()} />}</Show>
+                </div>
+              );
+            }}
           </For>
           <Show when={running()}>
             {(task) => (
-              <div class="virtual-chat-row">
+              <div class="virtual-chat-row virtual-chat-row-activity">
                 <AgentActivityIndicator
                   agent={props.agent}
-                  label={activityLabel}
+                  label={activityLabel()}
                   detail={task().progress}
                   steps={props.activeSteps}
                   stepsOpenByDefault={props.stepsOpenByDefault}
+                  plain={plainActivity()}
                 />
               </div>
             )}
           </Show>
-          <Show keyed when={props.approval}>
+          <Show when={backgroundWorkSince()}>
+            {(since) => (
+              <div class="virtual-chat-row virtual-chat-row-activity">
+                <AgentActivityIndicator
+                  agent={props.agent}
+                  label={rotatingActivityLabel}
+                  detail={t("chat.activity.backgroundWork")}
+                  since={since()}
+                />
+              </div>
+            )}
+          </Show>
+          <Show keyed when={!props.readOnly && props.approval}>
             {(approval) => (
               <div class="virtual-chat-row">
-                <ApprovalCard
-                  approval={approval}
-                  agentName={props.agent.name}
-                  onApprove={() => props.onRespondApproval("accept")}
-                  onReject={() => props.onRespondApproval("decline")}
-                />
+                {props.approvalCard?.(approval) ?? (
+                  <ApprovalCard
+                    approval={approval}
+                    agentName={props.agent.name}
+                    onApprove={() => props.onRespondApproval("accept")}
+                    onReject={() => props.onRespondApproval("decline")}
+                    media={props.media}
+                  />
+                )}
               </div>
             )}
           </Show>
@@ -452,7 +1349,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
               </div>
             )}
           </Show>
-          <Show when={queued()}>
+          <Show when={!props.queue && queued()}>
             {(task) => (
               <section class="agent-thread-queued" aria-label={t("conversation.threads.view.queued")}>
                 <For each={task().queuedMessages} keyed={(message) => message.deliveryId}>
@@ -463,17 +1360,101 @@ export function AgentThreadView(props: AgentThreadViewProps) {
           </Show>
         </div>
       </section>
-      <div class="composer-wrap">
-        <Show when={failed()}>
-          {(task) => (
-            <ComposerNotice
-              tone="danger"
-              title={t("conversation.threads.view.failed")}
-              body={task().error || t("conversation.threads.view.failedBody")}
-            />
-          )}
-        </Show>
+      <div class="composer-wrap" hidden={!canSend()}>
+        <div class="composer-stack">
+          <ComposerStackCard when={failed()}>
+            {(task) => {
+              const shown = () => failure(task().error);
+              return (
+                <ComposerNotice
+                  tone="danger"
+                  title={t("conversation.threads.view.failed")}
+                  body={composerFailure() ?? shown().body}
+                  action={
+                    <Show when={shown().details}>
+                      {(details) => (
+                        <CopyButton
+                          value={details()}
+                          variant="outline"
+                          size="sm"
+                          label={t("agent.error.copyDetails")}
+                          onCopyError={() => toast.error(t("app.clipboard.copyFailed"))}
+                        />
+                      )}
+                    </Show>
+                  }
+                />
+              );
+            }}
+          </ComposerStackCard>
+          <ComposerStackCard when={props.awaiting?.length ? props.awaiting : undefined}>
+            {(items) => (
+              <AwaitingReplies items={items()} onOpenAgent={props.onOpenWaitingAgent ?? props.onSelectAgent} />
+            )}
+          </ComposerStackCard>
+          <Show when={props.queue}>
+            {(queue) => (
+              <>
+                <div
+                  class="agent-queue-slot"
+                  data-open={queueOpen() ? "true" : "false"}
+                  aria-hidden={queueOpen() ? undefined : "true"}
+                  inert={queueOpen() ? undefined : true}
+                >
+                  <div class="agent-queue-slot-inner">
+                    <Show when={queuePanelOwner()} keyed>
+                      {(_taskId) => (
+                        <QueuePanel
+                          deliveries={queueRows().deliveries}
+                          agents={props.agents}
+                          skills={props.skills}
+                          editingDeliveryId={queue().editingDeliveryId}
+                          routineThread={Boolean(props.task?.routineId)}
+                          canSteer={Boolean(props.task?.activeTurnId)}
+                          onSteer={queue().onSteer}
+                          onCancel={(deliveryId) => queue().onCancel(deliveryId)}
+                          onEdit={(delivery) => queue().onEdit(delivery)}
+                          onReorder={(deliveryIds) => queue().onReorder(deliveryIds)}
+                        />
+                      )}
+                    </Show>
+                  </div>
+                </div>
+                <ComposerStackCard when={queue().editingDeliveryId}>
+                  {() => (
+                    <ComposerNotice
+                      body={t("composer.queueEdit.body")}
+                      action={
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          disabled={queue().editBusy}
+                          onClick={() => queue().onCancelEdit()}
+                        >
+                          {t("composer.queueEdit.cancel")}
+                        </Button>
+                      }
+                    />
+                  )}
+                </ComposerStackCard>
+              </>
+            )}
+          </Show>
+          <ComposerStackCard when={props.replyTo}>
+            {(message) => (
+              <ComposerReplyPreview
+                message={localizeTeammateAnswer(message(), teammateTurns(), t)}
+                agents={props.agents}
+                skills={props.skills}
+                disabled={sending() || voicePhase() === "transcribing"}
+                onCancel={() => props.onCancelReply?.()}
+              />
+            )}
+          </ComposerStackCard>
+        </div>
         <form
+          ref={draftRows.form}
           class="composer agent-thread-composer"
           data-compact={hasRow() ? undefined : "true"}
           data-has-attachments={hasRow() ? "" : undefined}
@@ -487,23 +1468,31 @@ export function AgentThreadView(props: AgentThreadViewProps) {
               <ComposerAttachmentRow
                 attachments={props.rowAttachments ?? []}
                 pending={props.pendingImages}
+                uploads={props.uploads}
+                onRemoveUpload={props.onRemoveUpload}
+                onRetryUpload={props.onRetryUpload}
                 removeDisabled={sending() || voicePhase() === "transcribing"}
                 onRemove={(attachment) => remove()(attachment)}
+                macWindowControls={props.macWindowControls}
               />
             )}
           </Show>
-          <div class="composer-input-label">
+          <div class="composer-input-label" ref={draftRows.label}>
             <ComposerEditor
               agentId={props.agent.id}
               agents={props.agents}
               skills={props.skills}
               skillsLoadFailed={props.skillsLoadFailed}
               mcpServers={props.mcpServers}
+              browserTabs={props.browserTabs}
+              threads={otherThreads()}
+              onOpenTag={props.onOpenTag}
               attachments={props.draftAttachments}
               value={props.draft}
-              placeholder={placeholder()}
+              placeholder={props.replyTo ? t("composer.placeholder.reply") : placeholder()}
               ariaLabel={placeholder()}
-              focusRequest={props.focusRequest}
+              focusRequest={(props.focusRequest ?? 0) + replyFocus()}
+              quoteRequest={quoteRequest()}
               skillPickerRequest={skillPickerRequest()}
               dictation={{ text: props.voice?.liveText ?? "", final: voicePhase() === "transcribing" }}
               disabled={sending() || voicePhase() === "transcribing"}
@@ -521,10 +1510,10 @@ export function AgentThreadView(props: AgentThreadViewProps) {
               disabled={sending() || voicePhase() === "transcribing"}
               onAttach={props.onAttachFiles}
               onPickSkill={() => setSkillPickerRequest((current) => current + 1)}
+              onTeach={props.onTeach}
               onSideQuestion={props.onSideQuestion}
             />
             <div class="composer-primary-actions">
-              {/* One meter for each thread: a pending Compact or an open popover stays with its thread. */}
               <Show when={props.task?.id} keyed>
                 {(_taskId) => (
                   <Show when={props.context}>
@@ -543,6 +1532,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
                     onStart={() => voice().onStart()}
                     onCancel={() => voice().onCancel()}
                     onFinish={() => voice().onFinish()}
+                    onSend={() => void send()}
                     send={sendButton()}
                   />
                 )}
@@ -551,6 +1541,11 @@ export function AgentThreadView(props: AgentThreadViewProps) {
           </div>
         </form>
       </div>
+      <DeleteMessageDialog
+        messageId={deleteTargetId()}
+        onDelete={deleteMessage}
+        onClose={() => setDeleteTargetId(null)}
+      />
     </>
   );
 }

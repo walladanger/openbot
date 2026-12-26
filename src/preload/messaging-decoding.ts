@@ -1,23 +1,34 @@
-// What main answers for the Slack workspaces, Discord servers and Telegram chats of this computer.
-// These guard the renderer.
-
 import {
   type AddMessagingOrchestratorResult,
+  type ConnectWhatsAppAgentResult,
   type DiscordAccess,
   type DiscordRoleList,
+  decodeMessagingStatusSettings,
   isAddMessagingOrchestratorResult,
+  isConnectWhatsAppAgentResult,
   isDiscordAccess,
   isDiscordRoleList,
   isMessagingOverview,
   isTelegramOverview,
+  isWhatsAppAgentOverview,
+  isWhatsAppGroupList,
+  isWhatsAppLinkState,
+  isWhatsAppOverview,
   type MessagingOverview,
   type TelegramOverview,
+  type WhatsAppAgentOverview,
+  type WhatsAppGroupList,
+  type WhatsAppLinkState,
+  type WhatsAppOverview,
 } from "@openbot/contracts/ipc";
 
-/** The orchestrator that main created, and the sidebar section it went to. */
 export function decodeAddOrchestratorReply(value: unknown): AddMessagingOrchestratorResult {
   if (!isAddMessagingOrchestratorResult(value)) throw new Error("Invalid messaging orchestrator response.");
   return value;
+}
+
+export function decodeHostStatusMessagesReply(value: unknown) {
+  return value === null ? null : decodeMessagingStatusSettings(value);
 }
 
 export function decodeMessagingOverviewReply(value: unknown): MessagingOverview {
@@ -37,5 +48,30 @@ export function decodeDiscordAccessReply(value: unknown): DiscordAccess {
 
 export function decodeDiscordRolesReply(value: unknown): DiscordRoleList {
   if (!isDiscordRoleList(value)) throw new Error("Invalid Discord roles response.");
+  return value;
+}
+
+export function decodeWhatsAppOverviewReply(value: unknown): WhatsAppOverview {
+  if (!isWhatsAppOverview(value)) throw new Error("Invalid WhatsApp overview response.");
+  return value;
+}
+
+export function decodeWhatsAppLinkStateReply(value: unknown): WhatsAppLinkState {
+  if (!isWhatsAppLinkState(value)) throw new Error("Invalid WhatsApp link response.");
+  return value;
+}
+
+export function decodeWhatsAppGroupsReply(value: unknown): WhatsAppGroupList {
+  if (!isWhatsAppGroupList(value)) throw new Error("Invalid WhatsApp groups response.");
+  return value;
+}
+
+export function decodeWhatsAppAgentOverviewReply(value: unknown): WhatsAppAgentOverview {
+  if (!isWhatsAppAgentOverview(value)) throw new Error("Invalid WhatsApp overview response.");
+  return value;
+}
+
+export function decodeConnectWhatsAppAgentReply(value: unknown): ConnectWhatsAppAgentResult {
+  if (!isConnectWhatsAppAgentResult(value)) throw new Error("Invalid WhatsApp response.");
   return value;
 }

@@ -5,22 +5,12 @@ import type { AgentClient } from "../agent-client";
 import { getArray, getRecord, getString, isRecord } from "../protocol";
 import { providerFailure, providerSync } from "../provider-client-effects";
 
-/**
- * The ids Claude (`:reasoning`) and the ACP client (`:thought`, then `:thought:<n>` for each later
- * block) give a turn's thinking.
- */
 export const REASONING_ID = /:(?:reasoning|thought(?::\d+)?)$/u;
 
-/** The most text one step adds, and the end of a command's output that is kept. */
 const STEP_LIMIT = 1_000;
 const OUTPUT_TAIL = 600;
-/** The most text the steps of one turn add. The newest steps are kept. */
 const TURN_LIMIT = 4_000;
 
-/**
- * A text field of a step, redacted whole. Redaction runs before any cut: a cut through a secret
- * leaves a part that no rule recognizes.
- */
 function field(item: unknown, key: string): string | null {
   const value = getString(item, key);
   return value === null ? null : redactText(value);
@@ -28,6 +18,10 @@ function field(item: unknown, key: string): string | null {
 
 function clip(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+export function capturedNote(text: string): string {
+  return `note: ${clip(redactText(text).trim(), STEP_LIMIT)}`;
 }
 
 function renderStep(item: DynamicRecord): string | null {
@@ -66,25 +60,18 @@ function renderStep(item: DynamicRecord): string | null {
       return query ? `searched: ${clip(query, STEP_LIMIT)}` : null;
     }
     case "agentMessage": {
-      // Progress notes between tool calls. Claude's and the ACP agents' thinking come back with the
-      // same phase; their ids mark them, and reasoning stays with the provider that produced it.
       const id = getString(item, "id") ?? "";
       if (getString(item, "phase") !== "commentary" || REASONING_ID.test(id)) return null;
-      const text = field(item, "text")?.trim();
-      return text ? `note: ${clip(text, STEP_LIMIT)}` : null;
+      const text = getString(item, "text");
+      return text?.trim() ? capturedNote(text) : null;
     }
     default:
       return null;
   }
 }
 
-/** How many of a session's newest turns with work steps a capture keeps. */
 const CAPTURED_TURNS = 60;
 
-/**
- * Keep only rendered steps, never the provider's full tool results. With `turnId`, the read stops
- * when that turn is complete.
- */
 export const readCapturedSteps = Effect.fn("ProviderHistory.readCapturedSteps")(function* (
   client: AgentClient,
   threadId: string,
@@ -92,25 +79,40 @@ export const readCapturedSteps = Effect.fn("ProviderHistory.readCapturedSteps")(
 ) {
   if (!client.readHistory) return yield* providerFailure(new Error("Provider history reader is unavailable."));
   const captured = new Map<string, string>();
+  const continuations = new Map<string, { steps: string[]; omitted: number }>();
   let kept: string[] = [];
   let size = 0;
   let omitted = 0;
+  const append = (step: string) => {
+    kept.push(step);
+    size += step.length + 1;
+    while (size > TURN_LIMIT - 100 && kept.length) {
+      size -= (kept.shift()?.length ?? 0) + 1;
+      omitted += 1;
+    }
+  };
   yield* client.readHistory({ threadId, items: "full" }, (fragment) =>
     providerSync(() => {
       for (const item of fragment.items) {
         const step = renderStep(item);
-        if (!step) continue;
-        kept.push(step);
-        size += step.length + 1;
-        while (size > TURN_LIMIT - 100 && kept.length) {
-          size -= (kept.shift()?.length ?? 0) + 1;
-          omitted += 1;
-        }
+        if (step) append(step);
       }
-      if (fragment.complete) {
+      if (!fragment.complete) return true;
+      const root = fragment.rootTurnId ?? fragment.turnId;
+      const later = continuations.get(root);
+      if (later?.omitted) {
+        omitted += kept.length + later.omitted;
+        kept = later.steps;
+      } else if (later) {
+        for (const step of later.steps) append(step);
+      }
+      if (fragment.rootTurnId) {
+        if (kept.length) continuations.set(root, { steps: kept, omitted });
+      } else {
+        continuations.delete(root);
         if (kept.length) {
           captured.set(
-            fragment.turnId,
+            root,
             [
               "[work steps]",
               ...(omitted ? [`(${omitted} earlier steps left out)`] : []),
@@ -119,12 +121,11 @@ export const readCapturedSteps = Effect.fn("ProviderHistory.readCapturedSteps")(
             ].join("\n"),
           );
         }
-        kept = [];
-        size = 0;
-        omitted = 0;
-        if (fragment.turnId === turnId) return false;
       }
-      return captured.size < CAPTURED_TURNS;
+      kept = [];
+      size = 0;
+      omitted = 0;
+      return fragment.turnId !== turnId && captured.size < CAPTURED_TURNS;
     }),
   );
   return captured;

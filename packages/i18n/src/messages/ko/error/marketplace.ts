@@ -37,14 +37,22 @@ export const messages = {
   "error.marketplace.linkInvalid": "에이전트 링크가 올바르지 않아요.",
   "error.marketplace.changedSinceOpened":
     "이 에이전트가 열어본 이후에 변경되었어요. 링크를 다시 열어 새 버전을 확인해 주세요.",
-  "error.marketplace.skillNameConflict":
-    '이미 "{name}"이라는 다른 로컬 스킬이 있어요. 이름을 바꾸거나 삭제한 다음 이 에이전트를 다시 추가해 주세요.',
   "error.marketplace.avatarInvalid": "에이전트 아바타가 올바르지 않아요.",
   "error.marketplace.secretInName": "게시하기 전에 이름에서 시크릿이나 이메일 주소를 제거해 주세요.",
   "error.marketplace.secretInTitle": "게시하기 전에 제목에서 시크릿이나 이메일 주소를 제거해 주세요.",
   "error.marketplace.secretInInstructions": "게시하기 전에 지침에서 시크릿이나 이메일 주소를 제거해 주세요.",
   "error.marketplace.secretInRoutine": '게시하기 전에 "{name}" 루틴에서 시크릿이나 이메일 주소를 제거해 주세요.',
   "error.marketplace.secretInSkill": '게시하기 전에 "{name}" 스킬에서 시크릿이나 이메일 주소를 제거해 주세요.',
+  "error.marketplace.savedSecretInName":
+    "이름의 단어가 OpenBot이 보관하는 비밀번호나 다른 시크릿과 같거나 이를 포함합니다. 그 단어나 시크릿을 바꾼 뒤 다시 게시해 주세요.",
+  "error.marketplace.savedSecretInTitle":
+    "제목의 단어가 OpenBot이 보관하는 비밀번호나 다른 시크릿과 같거나 이를 포함합니다. 그 단어나 시크릿을 바꾼 뒤 다시 게시해 주세요.",
+  "error.marketplace.savedSecretInInstructions":
+    "지침의 단어가 OpenBot이 보관하는 비밀번호나 다른 시크릿과 같거나 이를 포함합니다. 그 단어나 시크릿을 바꾼 뒤 다시 게시해 주세요.",
+  "error.marketplace.savedSecretInRoutine":
+    '"{name}" 루틴의 단어가 OpenBot이 보관하는 비밀번호나 다른 시크릿과 같거나 이를 포함합니다. 그 단어나 시크릿을 바꾼 뒤 다시 게시해 주세요.',
+  "error.marketplace.savedSecretInSkill":
+    '"{name}" 스킬의 단어가 OpenBot이 보관하는 비밀번호나 다른 시크릿과 같거나 이를 포함합니다. 그 단어나 시크릿을 바꾼 뒤 다시 게시해 주세요.',
   "error.marketplace.catalogLoadFailed": "마켓플레이스를 불러오지 못했어요. 다시 시도해 주세요.",
   "error.marketplace.templateUnreadable": "공유된 에이전트를 읽지 못했어요. 소유자가 삭제했을 수 있어요.",
 } as const satisfies PartialTranslation<typeof source>;

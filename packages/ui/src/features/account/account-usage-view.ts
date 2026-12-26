@@ -7,6 +7,7 @@ import {
   agentProviderName,
   DEFAULT_PROVIDER_ACCOUNT_ID,
   isAgentProvider,
+  type ProviderAccountPool,
   type ProviderAccountStatus,
 } from "@openbot/contracts/ipc";
 import {
@@ -16,83 +17,80 @@ import {
   usageRemainingPercent,
   usageTone,
 } from "@openbot/team-client/plan-limits";
-import { isApiKeyAccount, providerAccountName } from "../../components/provider-accounts";
+import { isPlanlessAccount, providerAccountName } from "../../components/provider-accounts";
 import { currentText, type TextValue } from "../../text";
 
 type UsageText = Pick<TextValue, "t" | "format">;
 
 export type AccountUsageTone = PlanLimitTone;
 
-/** One limit window that a provider reported, such as its 5-hour or its weekly window. */
 export interface AccountUsageWindowRow {
   label: string;
+  group?: { name: string; window: string };
   remainingPercent: number;
   tone: AccountUsageTone;
-  /** Unix seconds. */
+  durationMins: number | null;
   resetsAt: number | null;
   resetsAtLabel: string | null;
 }
 
 export interface AccountUsageProviderRow {
   provider: AgentProviderId;
-  /** The account after the first that the reading is for. Null for the provider's own sign-in. */
   accountId: string | null;
-  /** The provider, and the account when the provider has more than one. */
   name: string;
-  /** The window that stops work first. The dock chip shows it. */
+  accountName?: string | undefined;
+  pool?: "active" | "member" | "excluded" | undefined;
   remainingPercent: number | null;
   tone: AccountUsageTone;
-  /**
-   * Every reported window, the shortest first, so a weekly limit does not hide the 5-hour one. For a
-   * provider that names quota groups, the windows of each group in the provider's order.
-   */
   windows: AccountUsageWindowRow[];
-  /** The reading's own windows, the shortest first. The rail ring shows them, not the quota groups. */
   ringWindows: AccountUsageWindowRow[];
-  /** `false` for a provider that has no usage reading, so a missing amount is not a failure. */
   reportsUsage: boolean;
-  /** The provider whose plan quota this reading also counts, such as Grok for a merged Cursor plan. */
   sharedQuotaWith: AgentProviderId | null;
+  readFailed: boolean;
+  verifyAccount: boolean;
 }
 
-/**
- * One row per connected provider account. A limit the provider reported fills the remaining amount;
- * an available provider with no reading still appears, so the dock does not hide Claude or Grok.
- */
+interface UsageProvider {
+  id: string;
+  state: string;
+  accounts?: readonly ProviderAccountStatus[] | undefined;
+  accountPool?: ProviderAccountPool | undefined;
+}
+
 export function accountUsageProviderRows(
   usage: AccountUsage | null,
-  providers?: ReadonlyArray<{ id: string; state: string; accounts?: readonly ProviderAccountStatus[] | undefined }>,
+  providers?: readonly UsageProvider[],
   text: UsageText = currentText(),
 ): AccountUsageProviderRow[] {
-  const accountsOf = (provider: AgentProviderId) => {
-    const accounts = providers?.find((candidate) => candidate.id === provider)?.accounts ?? [];
-    return accounts.length > 1 ? accounts : [];
-  };
+  const providerInfo = (provider: AgentProviderId) => providers?.find((candidate) => candidate.id === provider);
   const rows = new Map<string, AccountUsageProviderRow>();
   for (const limit of usage?.limits ?? []) {
     if (!isAgentProvider(limit.id)) continue;
     const accountId = limit.accountId ?? null;
-    rows.set(usageRowKey(limit.id, accountId), usageRow(limit.id, accountId, accountsOf(limit.id), limit, text));
+    rows.set(usageRowKey(limit.id, accountId), usageRow(limit.id, accountId, providerInfo(limit.id), limit, text));
   }
   for (const provider of providers ?? []) {
     if (!isAgentProvider(provider.id) || provider.state !== "available" || provider.id === "opencode") continue;
-    const accounts = accountsOf(provider.id);
-    const ids = accounts.length
-      ? accounts.flatMap((account) =>
-          account.id === DEFAULT_PROVIDER_ACCOUNT_ID
-            ? [null]
-            : account.state === "connected" && !isApiKeyAccount(account.id)
-              ? [account.id]
-              : [],
-        )
-      : [null];
+    const accounts = provider.accounts ?? [];
+    const ids =
+      accounts.length > 1
+        ? accounts.flatMap((account) =>
+            account.id === DEFAULT_PROVIDER_ACCOUNT_ID
+              ? [null]
+              : account.state === "connected" && !isPlanlessAccount(account.id, provider.id)
+                ? [account.id]
+                : [],
+          )
+        : [null];
     for (const accountId of ids) {
       if (!rows.has(usageRowKey(provider.id, accountId)))
-        rows.set(usageRowKey(provider.id, accountId), usageRow(provider.id, accountId, accounts, null, text));
+        rows.set(usageRowKey(provider.id, accountId), usageRow(provider.id, accountId, provider, null, text));
     }
   }
   const accountOrder = (row: AccountUsageProviderRow) =>
-    accountsOf(row.provider).findIndex((account) => account.id === (row.accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID));
+    providerInfo(row.provider)?.accounts?.findIndex(
+      (account) => account.id === (row.accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID),
+    ) ?? -1;
   return [...rows.values()].sort(
     (left, right) =>
       agentProviderDescriptor(left.provider).pickerOrder - agentProviderDescriptor(right.provider).pickerOrder ||
@@ -104,15 +102,19 @@ function usageRowKey(provider: AgentProviderId, accountId: string | null): strin
   return `${provider}\u0000${accountId ?? ""}`;
 }
 
-/** The identity of a row across readings. A list keyed by it keeps its items when a reading builds new rows. */
 export function accountUsageRowKey(row: AccountUsageProviderRow): string {
   return usageRowKey(row.provider, row.accountId);
+}
+
+export interface AccountUsagePaceChoice {
+  shown: readonly string[];
+  onChange: (key: string, shown: boolean) => void;
 }
 
 function usageRow(
   provider: AgentProviderId,
   accountId: string | null,
-  accounts: readonly ProviderAccountStatus[],
+  info: UsageProvider | undefined,
   limit: AccountUsageLimit | null,
   text: UsageText,
 ): AccountUsageProviderRow {
@@ -122,62 +124,78 @@ function usageRow(
       label,
       remainingPercent,
       tone: usageTone(remainingPercent),
+      durationMins: window.windowDurationMins,
       resetsAt: window.resetsAt,
       resetsAtLabel: formatUsageReset(window.resetsAt, text),
     };
   };
-  const reported = limit ? reportedUsageWindows(limit) : [];
+  const cursorTotal = provider === "cursor" ? limit?.tertiary : undefined;
+  const reported = limit
+    ? cursorTotal
+      ? [cursorTotal, ...reportedUsageWindows({ primary: limit.primary, secondary: limit.secondary })]
+      : reportedUsageWindows(limit)
+    : [];
   const ownWindows = reported.map((window) =>
     windowRow(
       window,
-      // Cursor's two windows share one billing cycle and differ by the models they cover. One
-      // window alone is the whole plan.
-      provider === "cursor" && limit?.primary && limit.secondary
-        ? text.t(window === limit?.primary ? "account.usage.window.cursorModels" : "account.usage.window.otherModels")
-        : usageWindowLabel(window.windowDurationMins, text),
+      window === cursorTotal
+        ? text.t("account.usage.window.total")
+        : provider === "cursor" && (cursorTotal || (limit?.primary && limit.secondary))
+          ? text.t(window === limit?.primary ? "account.usage.window.cursorModels" : "account.usage.window.otherModels")
+          : usageWindowLabel(window.windowDurationMins, text),
     ),
   );
-  // Antigravity limits each group of models apart, such as Gemini 4 Argon: one line per group, by
-  // Google's name. The ring stays on the reading's own windows, the "Gemini Models" group.
   const groups = limit?.groups ?? [];
   const windows =
-    groups.length > 1
+    groups.length > 0
       ? groups.flatMap((group) => {
           const groupWindows = reportedUsageWindows(group);
-          return groupWindows.map((window) =>
-            windowRow(
-              window,
+          return groupWindows.map((window) => {
+            const windowName = usageWindowLabel(window.windowDurationMins, text);
+            const label =
               groupWindows.length > 1
-                ? text.t("account.usage.window.group", {
-                    group: group.name,
-                    window: usageWindowLabel(window.windowDurationMins, text),
-                  })
-                : group.name,
-            ),
-          );
+                ? text.t("account.usage.window.group", { group: group.name, window: windowName })
+                : group.name;
+            return { ...windowRow(window, label), group: { name: group.name, window: windowName } };
+          });
         })
       : ownWindows;
-  // OpenCode's third window is a list line only: `secondary` already holds the long window that stops
-  // work first, and the ring has two tracks.
-  const ringWindows = ownWindows.filter((_, index) => reported[index] !== limit?.tertiary);
-  // The shortest window comes first, so on a tie the shorter window stops work first.
+  const cursorSpent = ownWindows.filter(
+    (_, index) => cursorTotal && reported[index] !== cursorTotal && (reported[index]?.usedPercent ?? 0) >= 100,
+  );
+  const ringWindows = cursorTotal
+    ? cursorSpent.length
+      ? cursorSpent
+      : ownWindows.filter((_, index) => reported[index] === cursorTotal)
+    : ownWindows.filter((_, index) => reported[index] !== limit?.tertiary);
   const binding = ringWindows.reduce<AccountUsageWindowRow | null>(
     (lowest, window) => (lowest === null || window.remainingPercent < lowest.remainingPercent ? window : lowest),
     null,
   );
   const remainingPercent = binding?.remainingPercent ?? null;
+  const id = accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID;
+  const accounts = info?.accounts ?? [];
+  const account = accounts.find((item) => item.id === id);
+  const accountName = account ? providerAccountName(text.t, accounts, id) : undefined;
+  const pool = info?.accountPool;
+  const excluded = pool && (pool.leftOut.includes(id) || account?.usesApiKey || isPlanlessAccount(id, provider));
   return {
     provider,
     accountId,
-    name: accounts.length
-      ? `${agentProviderName(provider)} · ${providerAccountName(text.t, accounts, accountId ?? DEFAULT_PROVIDER_ACCOUNT_ID)}`
-      : agentProviderName(provider),
+    accountName,
+    pool: !pool ? undefined : excluded ? "excluded" : pool.inUse === id ? "active" : "member",
+    name:
+      accounts.length > 1 && accountName
+        ? `${agentProviderName(provider)} · ${accountName}`
+        : agentProviderName(provider),
     remainingPercent,
     tone: usageTone(remainingPercent),
     windows,
     ringWindows,
     reportsUsage: agentProviderDescriptor(provider).reportsUsage,
     sharedQuotaWith: limit?.sharedQuotaWith ?? null,
+    readFailed: limit?.readFailed === true && windows.length === 0,
+    verifyAccount: limit?.readFailedReason === "accountVerification" && windows.length === 0,
   };
 }
 
@@ -214,7 +232,6 @@ export function formatUsageReset(resetsAt: number | null, text: UsageText = curr
   });
 }
 
-/** Time until a window resets, in short units: "38m", "1h 12m", "5d 2h". */
 export function formatUsageResetIn(
   resetsAt: number | null,
   nowMs: number,
@@ -222,7 +239,6 @@ export function formatUsageResetIn(
 ): string | null {
   if (resetsAt === null) return null;
   const remainingMs = resetsAt * 1_000 - nowMs;
-  // A past reset means the reading is stale until the next refresh; show no countdown.
   if (!Number.isFinite(remainingMs) || remainingMs <= 0) return null;
   const totalMinutes = Math.ceil(remainingMs / 60_000);
   const days = Math.floor(totalMinutes / 1_440);
@@ -233,15 +249,11 @@ export function formatUsageResetIn(
   return text.t("account.usage.resetIn.minutes", { minutes });
 }
 
-export function accountUsageRowLabel(
-  row: AccountUsageProviderRow,
-  text: UsageText = currentText(),
-  loading = false,
-): string {
+export function accountUsageRowLabel(row: AccountUsageProviderRow, text: UsageText = currentText()): string {
   const { t } = text;
   if (!row.reportsUsage) return t("account.usage.row.notReported", { name: row.name });
-  if (row.remainingPercent === null)
-    return t(loading ? "account.usage.row.loading" : "account.usage.row.unavailable", { name: row.name });
+  if (row.remainingPercent === null && row.windows.length === 0)
+    return t("account.usage.row.unavailable", { name: row.name });
   const parts = [row.name];
   for (const window of row.windows) {
     parts.push(t("account.usage.row.window", { window: window.label, percent: window.remainingPercent }));

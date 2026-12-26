@@ -1,25 +1,18 @@
 import { type DynamicRecord, isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
 import type { InboundAction, InboundFile, InboundMessage } from "../messaging-types";
 
-/** The Block Kit action ids of the buttons the agent posts. */
 export const SLACK_ACTION_IDS = {
   accept: "openbot_accept",
   decline: "openbot_decline",
   stop: "openbot_stop",
 } as const;
 
-/**
- * One Events API payload as a message for OpenBot, or null when it does not address OpenBot.
- *
- * - `app_mention` in a channel starts or continues the thread it is in.
- * - A direct message always addresses OpenBot. OpenBot answers in a thread under it, so each
- *   top-level direct message is its own conversation, and the router picks its agent.
- * - A reply in a thread without a mention counts only in a thread that an agent already answers
- *   (`requiresLink`). A reply with a mention also arrives as `app_mention`, and both have the same
- *   dedup key, so it runs once.
- * - Messages of bots, of OpenBot itself, edits, deletions and joins are ignored.
- */
-export function slackInboundMessage(payload: unknown, workspaceId: string, botUserId: string): InboundMessage | null {
+export function slackInboundMessage(
+  payload: unknown,
+  workspaceId: string,
+  botUserId: string,
+  botId: string,
+): InboundMessage | null {
   if (!isDynamicRecord(payload) || payload.team_id !== workspaceId) return null;
   const event = payload.event;
   if (!isDynamicRecord(event)) return null;
@@ -30,16 +23,17 @@ export function slackInboundMessage(payload: unknown, workspaceId: string, botUs
   if (event.bot_id !== undefined || user === botUserId) return null;
   if (event.subtype !== undefined && event.subtype !== "file_share") return null;
   const threadTs = isString(event.thread_ts) ? event.thread_ts : null;
+  const text = isString(event.text) ? event.text : "";
   const base = {
     dedupKey: `${channel}:${ts}`,
     platformChannelId: channel,
     platformMessageId: ts,
     authorId: user,
-    text: plainText(isString(event.text) ? event.text : "", botUserId),
-    mentionedUserIds: slackMentionIds(isString(event.text) ? event.text : "", botUserId),
+    text: plainText(text, botUserId, botId),
+    mentionedUserIds: slackMentionIds(text, botUserId, botId),
     files: inboundFiles(event.files),
   };
-  if (event.type === "app_mention") {
+  if (event.type === "app_mention" || (event.type === "message" && addressesBotId(event, text, botUserId, botId))) {
     const threadKey = threadTs ?? ts;
     return {
       ...base,
@@ -47,6 +41,7 @@ export function slackInboundMessage(payload: unknown, workspaceId: string, botUs
       target: { platformChannelId: channel, replyThreadId: threadKey },
       isDirect: false,
       requiresLink: false,
+      mentioned: true,
     };
   }
   if (event.type !== "message") return null;
@@ -61,6 +56,9 @@ export function slackInboundMessage(payload: unknown, workspaceId: string, botUs
     };
   }
   if (!threadTs || threadTs === ts) return null;
+  if (text.includes(`<@${botUserId}>`)) return null;
+  const leading = /^\s*<@([A-Z0-9]+)(?:\|[^>]*)?>/.exec(text);
+  if (leading && leading[1] !== botUserId) return null;
   return {
     ...base,
     threadKey: threadTs,
@@ -70,7 +68,6 @@ export function slackInboundMessage(payload: unknown, workspaceId: string, botUs
   };
 }
 
-/** One `block_actions` payload as a button press on an OpenBot message, or null. */
 export function slackInboundAction(payload: unknown, workspaceId: string): InboundAction | null {
   if (!isDynamicRecord(payload) || payload.type !== "block_actions") return null;
   const team = payload.team;
@@ -117,31 +114,37 @@ function inboundFiles(value: unknown): InboundFile[] {
   );
 }
 
-/** The users that Slack markup mentions, without OpenBot. `plainText` writes each as `@<id>`. */
-export function slackMentionIds(text: string, botUserId: string): string[] {
-  const ids = [...text.matchAll(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g)].map((match) => match[1] ?? "");
-  return [...new Set(ids)].filter((id) => id && id !== botUserId);
+function addressesBotId(event: DynamicRecord, text: string, botUserId: string, botId: string): boolean {
+  if (!botId || event.channel_type === "im") return false;
+  const ids = mentionedIds(text);
+  return ids.includes(botId) && !ids.includes(botUserId);
 }
 
-/**
- * Slack's markup as plain text: OpenBot's own mention goes, other mentions stay as ids, a
- * channel link keeps its name, a link keeps its label and address, and the three escaped
- * characters come back.
- */
-export function plainText(text: string, botUserId: string): string {
+function mentionedIds(text: string): string[] {
+  return [...text.matchAll(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g)].map((match) => match[1] ?? "");
+}
+
+export function slackMentionIds(text: string, botUserId: string, botId: string): string[] {
+  return [...new Set(mentionedIds(text))].filter((id) => id && id !== botUserId && id !== botId);
+}
+
+function mailLink(_tag: string, value: string): string {
+  const separator = value.indexOf("|");
+  if (separator <= 0 || separator === value.length - 1) return value;
+  const address = value.slice(0, separator);
+  const label = value.slice(separator + 1);
+  return label === address ? label : `${label} (${address})`;
+}
+
+export function plainText(text: string, botUserId: string, botId: string): string {
   return text
     .replaceAll(`<@${botUserId}>`, "")
-    .replace(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g, "@$1")
-    .replace(
-      /<!subteam\^([A-Z0-9]+)(?:\|([^>]+))?>/g,
-      (_match, id: string, label: string | undefined) => label ?? `@group:${id}`,
-    )
+    .replace(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g, (_match, id: string) => (botId && id === botId ? "" : `@${id}`))
+    .replace(/<!subteam\^[A-Z0-9]+\|([^>]+)>/gu, "$1")
+    .replace(/<!subteam\^([A-Z0-9]+)>/gu, "@group:$1")
     .replace(/<#[A-Z0-9]+\|([^>]*)>/g, "#$1")
     .replace(/<!(here|channel|everyone)>/g, "@$1")
-    .replace(/<mailto:([^|>]+)\|([^>]+)>/g, (_match, address: string, label: string) =>
-      label === address ? address : `${label} (${address})`,
-    )
-    .replace(/<mailto:([^>]+)>/g, "$1")
+    .replace(/<mailto:([^>]+)>/gu, mailLink)
     .replace(/<(https?:[^|>]+)\|([^>]+)>/g, "$2 ($1)")
     .replace(/<(https?:[^>]+)>/g, "$1")
     .replaceAll("&lt;", "<")

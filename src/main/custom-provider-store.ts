@@ -1,35 +1,34 @@
-// The user's own model endpoints: what is on disk, and every write that changes it.
-//
-// An endpoint carries an API key, and often a header that is a credential as well, so this file is
-// the only place either exists outside the OpenCode process OpenBot spawns. The renderer is given
-// `list()`, which cannot carry a secret; the backend is given `configs()`, which is what a spawn
-// needs. Nothing else reads the file.
-//
-// Electron-free, with the cipher injected, so its tests need neither a keychain nor a display.
-
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import type {
   CustomProviderHarness,
   CustomProviderHeader,
   CustomProviderHeaderInput,
+  CustomProviderInputKind,
   CustomProviderModel,
+  CustomProviderReasoningEffort,
   CustomProviderSummary,
   SaveCustomProviderInput,
+  UnreadableCustomProvider,
   UpdateCustomProviderInput,
 } from "@openbot/contracts/ipc";
 import {
   CUSTOM_PROVIDER_HARNESSES,
   DEFAULT_CUSTOM_PROVIDER_HARNESS,
   isCustomProviderContextWindow,
+  isCustomProviderInputs,
   isCustomProviderMaxOutput,
+  isCustomProviderModelEfforts,
   sameCustomProviderOrigin,
 } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
+import { createOpenBotLogger, replaceSecretValueGroup } from "@openbot/logging";
 import { Effect, Schema, Semaphore } from "effect";
 import { z } from "zod";
-import { writeFileAtomically } from "../backend/atomic-json-file";
+import { withoutByteOrderMark, writeFileAtomically } from "../backend/atomic-json-file";
 import { causeHelpers } from "../backend/effect-boundary";
-import type { CustomProviderConfig } from "../backend/opencode-config";
+import { type CustomProviderConfig, customProviderSecretValues } from "../backend/opencode-config";
 
 export class CustomProviderFailure extends Schema.TaggedError<CustomProviderFailure>()("CustomProviderFailure", {
   cause: Schema.Defect(),
@@ -43,38 +42,30 @@ export interface CustomProviderCipher {
   decrypt: (value: Buffer) => string;
 }
 
-/**
- * `contextWindow` and `maxOutput` were added in later releases: a file without them still reads, and an
- * older build drops them. A value out of range is dropped, not refused, so that it cannot hide every
- * saved endpoint.
- */
 const modelSchema = z.object({
   id: z.string(),
   name: z.string(),
-  contextWindow: z.number().refine(isCustomProviderContextWindow).optional().catch(undefined),
-  maxOutput: z.number().refine(isCustomProviderMaxOutput).optional().catch(undefined),
+  contextWindow: z.custom<number>(isCustomProviderContextWindow).optional().catch(undefined),
+  maxOutput: z.custom<number>(isCustomProviderMaxOutput).optional().catch(undefined),
+  reasoningEfforts: z.custom<CustomProviderReasoningEffort[]>(isCustomProviderModelEfforts).optional().catch(undefined),
+  inputs: z.custom<CustomProviderInputKind[]>(isCustomProviderInputs).optional().catch(undefined),
 });
 const headerSchema = z.object({ name: z.string(), value: z.string() });
 
-/**
- * A plaintext envelope around one encrypted field, rather than a wholly encrypted file: a computer
- * that loses its keychain keeps its endpoint list and its models, and only the credentials are gone.
- */
 const entrySchema = z.object({
   id: z.string(),
   name: z.string(),
   baseUrl: z.string(),
   models: z.array(modelSchema),
-  /** One ciphertext for the key and every header value together, or absent for an endpoint with neither. */
   secret: z.string().nullish(),
-  /**
-   * Added in a later release, and written only for an endpoint that does not run on OpenCode. A file
-   * without it, and a value this build does not know, run on OpenCode; an older build drops it.
-   */
   harness: z.enum(CUSTOM_PROVIDER_HARNESSES).optional().catch(undefined),
 });
 
-const fileSchema = z.object({ version: z.literal(1), providers: z.array(entrySchema) });
+const fileSchema = z.object({ version: z.literal(1), providers: z.array(z.unknown()) });
+const labelSchema = z.object({
+  id: z.string().optional().catch(undefined),
+  name: z.string().optional().catch(undefined),
+});
 const secretSchema = z.object({ apiKey: z.string().nullish(), headers: z.array(headerSchema).optional() });
 
 type StoredEntry = z.infer<typeof entrySchema>;
@@ -87,13 +78,21 @@ interface ProviderSecret {
 
 interface Entry {
   readonly stored: StoredEntry;
-  /**
-   * The decrypted secret, or null for an endpoint that has none *and* for one whose ciphertext this
-   * computer can no longer read. Resolved once, when the entry is loaded or saved: the same plaintext
-   * is needed at every provider spawn, and `hasApiKey` has to be answerable without a keychain call
-   * on every list.
-   */
   readonly secret: ProviderSecret | null;
+}
+
+interface UnreadableEntry {
+  readonly key: string;
+  readonly id: string | null;
+  readonly name: string | null;
+  readonly raw: unknown;
+}
+
+function registerProviderSecrets(entries: readonly Entry[]): void {
+  const providers = entries.flatMap(({ stored, secret }) =>
+    secret ? [{ id: stored.id, name: stored.name, ...secret }] : [],
+  );
+  replaceSecretValueGroup("custom-providers", [{ values: customProviderSecretValues(providers) }]);
 }
 
 const READ_ONLY_MESSAGE = sourceText("error.provider.endpointsReadOnly");
@@ -101,13 +100,14 @@ const NO_SECURE_STORAGE_MESSAGE = sourceText("error.provider.endpointNoSecureSto
 const DUPLICATE_MESSAGE = sourceText("error.provider.endpointDuplicate");
 const NOT_SAVED_MESSAGE = sourceText("error.provider.endpointNotSaved");
 const KEY_FOR_NEW_ADDRESS_MESSAGE = sourceText("error.provider.endpointKeyForNewAddress");
-const SECRET_UNREADABLE_MESSAGE = sourceText("error.provider.endpointSecretUnreadable");
+
+const logger = createOpenBotLogger("custom-provider-store");
 
 export class CustomProviderStore {
   readonly #path: string;
   readonly #cipher: CustomProviderCipher;
   #entries: Entry[] = [];
-  /** Set when the file exists and this build cannot read it. See `load`. */
+  #unreadable: UnreadableEntry[] = [];
   #readOnly = false;
   #writes = Semaphore.makeUnsafe(1);
 
@@ -116,12 +116,6 @@ export class CustomProviderStore {
     this.#cipher = options.cipher;
   }
 
-  /**
-   * A missing file is a first run. A file this build cannot read is not an empty list: it is a list
-   * that must not be overwritten, because a newer build's endpoints would be lost with it. So the
-   * app still starts, with no custom providers, and every write is refused until the file is
-   * readable again.
-   */
   load(): Effect.Effect<void, CustomProviderFailure> {
     return Effect.gen({ self: this }, function* () {
       const contents = yield* providerIO(() => readFile(this.#path, "utf8")).pipe(
@@ -136,19 +130,41 @@ export class CustomProviderStore {
       if (!file) {
         this.#readOnly = true;
         this.#entries = [];
+        this.#unreadable = [];
+        logger.warn("The saved custom providers cannot be read. OpenBot keeps the file and does not change it.");
         return;
       }
       this.#readOnly = false;
-      this.#entries = yield* Effect.forEach(file.providers, (stored) =>
+      const { readable, unreadable } = sortEntries(file.providers);
+      const entries = yield* Effect.forEach(readable, (stored) =>
         this.#openSecret(stored.secret).pipe(Effect.map((secret) => ({ stored, secret }))),
       );
+      registerProviderSecrets(entries);
+      this.#entries = entries;
+      this.#unreadable = unreadable;
     });
   }
 
-  /**
-   * What the renderer is allowed to know. None of the fields can hold a credential: the header names
-   * are shown so that Edit can keep their values, which stay here.
-   */
+  listUnreadable(): UnreadableCustomProvider[] {
+    return this.#unreadable.map(({ key, name }) => ({ key, name }));
+  }
+
+  removeUnreadable(key: string): Effect.Effect<UnreadableCustomProvider[], CustomProviderFailure> {
+    return this.#writes.withPermit(
+      Effect.gen({ self: this }, function* () {
+        const remaining = yield* providerSync(() => {
+          if (this.#readOnly) throw new Error(READ_ONLY_MESSAGE);
+          const kept = this.#unreadable.filter((entry) => entry.key !== key);
+          if (kept.length === this.#unreadable.length) throw new Error(NOT_SAVED_MESSAGE);
+          return kept;
+        });
+        yield* this.#persist(this.#entries, remaining);
+        this.#unreadable = remaining;
+        return this.listUnreadable();
+      }).pipe(Effect.uninterruptible),
+    );
+  }
+
   list(): CustomProviderSummary[] {
     return this.#entries.map(({ stored, secret }) => ({
       id: stored.id,
@@ -156,13 +172,11 @@ export class CustomProviderStore {
       baseUrl: stored.baseUrl,
       hasApiKey: Boolean(secret?.apiKey),
       headerNames: (secret?.headers ?? []).map((header) => header.name),
-      // Copied, not shared: the renderer's list must not alias the stored entry.
       models: stored.models.map(copyModel),
       harness: harnessOf(stored),
     }));
   }
 
-  /** What a provider spawn needs. Only ever passed to `AgentService`, never to an IPC handler. */
   configs(): readonly CustomProviderConfig[] {
     return this.#entries.map(({ stored, secret }) => ({
       id: stored.id,
@@ -175,18 +189,15 @@ export class CustomProviderStore {
     }));
   }
 
-  /**
-   * Adds one endpoint. An id already in the list is refused rather than replaced, because editing a
-   * saved endpoint is a different operation: the form has no way to say "keep the stored key", so a
-   * second save under the same name would silently discard the key the user is not retyping.
-   */
   save(input: SaveCustomProviderInput): Effect.Effect<CustomProviderSummary[], CustomProviderFailure> {
     return this.#mutate(() => {
-      if (this.#entries.some((entry) => entry.stored.id === input.id)) throw new Error(DUPLICATE_MESSAGE);
+      if (
+        this.#entries.some((entry) => entry.stored.id === input.id) ||
+        this.#unreadable.some((entry) => entry.id === input.id)
+      )
+        throw new Error(DUPLICATE_MESSAGE);
       const secret: ProviderSecret | null =
         input.apiKey || input.headers.length > 0 ? { apiKey: input.apiKey || null, headers: input.headers } : null;
-      // Refused only for an endpoint that has something to protect. A keyless local endpoint still
-      // saves on a computer with no keychain, which is the common case for one.
       if (secret && !this.#cipher.canPersist()) throw new Error(NO_SECURE_STORAGE_MESSAGE);
       return [
         ...this.#entries,
@@ -205,15 +216,6 @@ export class CustomProviderStore {
     });
   }
 
-  /**
-   * Changes one saved endpoint. An absent `apiKey` or `headers` keeps the stored part, and a header
-   * with a `null` value keeps its stored value.
-   *
-   * A kept part may not follow the endpoint to another origin: the user typed the key for one server,
-   * and an edit of the address alone must not send it to another one. When nothing secret changes,
-   * the stored ciphertext is kept byte for byte, so an edit on a computer whose keychain is gone does
-   * not lose a key that a later keychain could still open.
-   */
   update(input: UpdateCustomProviderInput): Effect.Effect<CustomProviderSummary[], CustomProviderFailure> {
     return this.#mutate(() => {
       const { index, current, keepHeaders, headers } = this.#checkUpdate(input);
@@ -241,10 +243,6 @@ export class CustomProviderStore {
     });
   }
 
-  /**
-   * Throws what `update` would refuse for this input, and writes nothing. The caller moves agents
-   * off removed models before the write, so a refused edit must fail before that.
-   */
   checkUpdate(input: UpdateCustomProviderInput): void {
     if (this.#readOnly) throw new Error(READ_ONLY_MESSAGE);
     const { current, keepHeaders, headers } = this.#checkUpdate(input);
@@ -255,10 +253,6 @@ export class CustomProviderStore {
     }
   }
 
-  /**
-   * `headers` is the list that the edit leaves, with the kept values filled in. An edit that keeps
-   * every saved header, in the same order, is `keepHeaders`, so its ciphertext is not rewritten.
-   */
   #checkUpdate(input: UpdateCustomProviderInput): {
     index: number;
     current: Entry;
@@ -272,16 +266,11 @@ export class CustomProviderStore {
     const keepKey = input.apiKey === undefined;
     const keepHeaders = input.headers === undefined || keepsSavedHeaders(input.headers, saved);
     const unreadable = Boolean(current.stored.secret) && !current.secret;
-    // A ciphertext this computer cannot open cannot be merged: replacing one part would drop the other.
-    if (keepKey !== keepHeaders && unreadable) {
-      throw new Error(SECRET_UNREADABLE_MESSAGE);
-    }
     const headers = keepHeaders ? saved : mergeHeaders(input.headers ?? [], saved);
     const keptSecret =
       (keepKey && Boolean(current.secret?.apiKey)) ||
       (keepHeaders && saved.length > 0) ||
       (!keepHeaders && (input.headers ?? []).some((header) => header.value === null)) ||
-      // A ciphertext that this computer cannot open still holds something the user saved.
       (keepKey && keepHeaders && unreadable);
     if (keptSecret && !sameCustomProviderOrigin(current.stored.baseUrl, input.baseUrl)) {
       throw new Error(KEY_FOR_NEW_ADDRESS_MESSAGE);
@@ -289,7 +278,6 @@ export class CustomProviderStore {
     return { index, current, keepHeaders, headers };
   }
 
-  /** Removes one endpoint and its credentials. An id that is not saved writes nothing. */
   remove(id: string): Effect.Effect<CustomProviderSummary[], CustomProviderFailure> {
     return this.#mutate(() => {
       const remaining = this.#entries.filter((entry) => entry.stored.id !== id);
@@ -297,15 +285,6 @@ export class CustomProviderStore {
     });
   }
 
-  /**
-   * One endpoint change, start to end, with no other change between its read and its write.
-   *
-   * `build` reads `#entries` and returns the list that replaces it, or null for "nothing to do".
-   * Serializing the file write alone was not enough: two saves that ran together both read the list
-   * before either wrote, so the second one dropped the first endpoint, and two removals restored the
-   * endpoint the other had taken out. The list is published only after the durable write, so a
-   * failed write leaves the caller with exactly what the file still holds.
-   */
   #mutate(build: () => Entry[] | null): Effect.Effect<CustomProviderSummary[], CustomProviderFailure> {
     return this.#writes.withPermit(
       Effect.gen({ self: this }, function* () {
@@ -314,7 +293,8 @@ export class CustomProviderStore {
           return build();
         });
         if (entries) {
-          yield* this.#persist(entries);
+          yield* this.#persist(entries, this.#unreadable);
+          registerProviderSecrets(entries);
           this.#entries = entries;
         }
         return this.list();
@@ -322,12 +302,6 @@ export class CustomProviderStore {
     );
   }
 
-  /**
-   * A ciphertext this computer cannot read leaves the endpoint in the list with no credentials, and
-   * throws nothing: the user can still see which endpoint it is, and remove it or add it again. The
-   * alternative - refusing to start, or dropping the entry - loses the list to a keychain that a
-   * migrated machine or a reinstalled system commonly changes.
-   */
   #openSecret = Effect.fn("CustomProviderStore.openSecret")(function* (
     this: CustomProviderStore,
     sealed: string | null | undefined,
@@ -339,11 +313,13 @@ export class CustomProviderStore {
     }).pipe(Effect.catch(() => Effect.succeed(null)));
   });
 
-  /** Keep ciphertext unchanged until an explicit credential edit. */
-  #persist = Effect.fn("CustomProviderStore.persist")(function* (this: CustomProviderStore, entries: readonly Entry[]) {
-    const content = yield* providerSync(
-      () => `${JSON.stringify({ version: 1, providers: entries.map((entry) => entry.stored) })}\n`,
-    );
+  #persist = Effect.fn("CustomProviderStore.persist")(function* (
+    this: CustomProviderStore,
+    entries: readonly Entry[],
+    unreadable: readonly UnreadableEntry[],
+  ) {
+    const providers = [...entries.map((entry) => entry.stored), ...unreadable.map((entry) => entry.raw)];
+    const content = yield* providerSync(() => `${JSON.stringify({ version: 1, providers })}\n`);
     yield* writeFileAtomically(this.#path, content, { createDirectory: true }).pipe(
       Effect.mapError(({ cause }) => new CustomProviderFailure({ cause })),
     );
@@ -354,22 +330,20 @@ function harnessOf(stored: StoredEntry): CustomProviderHarness {
   return stored.harness ?? DEFAULT_CUSTOM_PROVIDER_HARNESS;
 }
 
-/** OpenCode is not written, so a file with OpenCode endpoints only stays as an older build wrote it. */
 function storedHarness(harness: CustomProviderHarness | undefined): { harness?: CustomProviderHarness } {
   return harness && harness !== DEFAULT_CUSTOM_PROVIDER_HARNESS ? { harness } : {};
 }
 
-/** The parse keeps an out-of-range `contextWindow` or `maxOutput` key as undefined. The copy drops that key. */
 function copyModel(model: z.infer<typeof modelSchema>): CustomProviderModel {
-  return {
-    id: model.id,
-    name: model.name,
-    ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
-    ...(model.maxOutput !== undefined ? { maxOutput: model.maxOutput } : {}),
-  };
+  const { id, name, contextWindow, maxOutput, reasoningEfforts, inputs } = model;
+  const copy: CustomProviderModel = { id, name };
+  if (contextWindow !== undefined) copy.contextWindow = contextWindow;
+  if (maxOutput !== undefined) copy.maxOutput = maxOutput;
+  if (reasoningEfforts) copy.reasoningEfforts = [...reasoningEfforts];
+  if (inputs) copy.inputs = [...inputs];
+  return copy;
 }
 
-/** The same names in the same order, each with its saved value. */
 function keepsSavedHeaders(
   input: readonly CustomProviderHeaderInput[],
   saved: readonly CustomProviderHeader[],
@@ -380,7 +354,6 @@ function keepsSavedHeaders(
   );
 }
 
-/** A `null` value takes the saved value of that name. Throws when there is none to take. */
 function mergeHeaders(
   input: readonly CustomProviderHeaderInput[],
   saved: readonly CustomProviderHeader[],
@@ -392,13 +365,32 @@ function mergeHeaders(
   });
 }
 
-/**
- * The file, or null when this build cannot read it. Malformed JSON and a version this build does not
- * know are the same answer to the caller: do not overwrite it.
- */
+function sortEntries(providers: readonly unknown[]): { readable: StoredEntry[]; unreadable: UnreadableEntry[] } {
+  const readable: StoredEntry[] = [];
+  const unreadable: UnreadableEntry[] = [];
+  for (const [index, raw] of providers.entries()) {
+    const parsed = entrySchema.safeParse(raw);
+    if (parsed.success) {
+      readable.push(parsed.data);
+      continue;
+    }
+    const label = labelSchema.safeParse(raw).data;
+    unreadable.push({ key: randomUUID(), id: label?.id ?? null, name: shownName(label?.name, label?.id), raw });
+    logger.warn("A saved custom provider cannot be read. OpenBot keeps it in the file and does not use it.", {
+      position: index + 1,
+      fields: [...new Set(parsed.error.issues.map((issue) => issue.path.join(".")))],
+    });
+  }
+  return { readable, unreadable };
+}
+
+function shownName(...labels: readonly (string | undefined)[]): string | null {
+  return labels.find((label) => label?.trim() && label.length <= INPUT_LIMITS.agentName) ?? null;
+}
+
 function parseProviderFile(contents: string): ProviderFile | null {
   try {
-    return fileSchema.parse(JSON.parse(contents));
+    return fileSchema.parse(JSON.parse(withoutByteOrderMark(contents)));
   } catch {
     return null;
   }

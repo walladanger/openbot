@@ -30,13 +30,14 @@ continue without the user.
    it is clearly the same feature.
 2. Find the current code for the feature, when it exists. Read it and its
    existing stories. Note what the user can do now, and the states it has
-   (empty, loading, error, long data, narrow width).
+   (empty, loading, error, long data). Phones use the mobile app: do not plan a
+   phone width for desktop or web client UI.
 3. Find the surface:
 
    | Surface | Story location | Stylesheet |
    | --- | --- | --- |
    | Desktop renderer, shared UI | `src/renderer/stories/` | Global; `.storybook/preview.tsx` loads it |
-   | Public web (`apps/auth-api`) | Beside the page, in `apps/auth-api/src/components/<area>/`. For a new page, use `landing/` | Import `apps/auth-api/src/styles.css` in the story, as `DiscordConnectPage.stories.tsx` does |
+   | Public web (`apps/auth-api`) | Beside the page, in `apps/auth-api/src/components/<area>/`. For a new page, use `landing/` | Import `apps/auth-api/src/styles.css` in the story, as `MessagingConnectPage.stories.tsx` does |
 
    A pricing page, landing page, or article is public web. A dialog, panel,
    sidebar, or settings screen is desktop.
@@ -178,6 +179,16 @@ Rules:
 
 - All variants use the same fixture data, so the user compares design, not
   content. Use realistic data: real plan names, long names, many rows.
+- Build only the feature. Do not invent a backdrop page, or sections and data
+  that the product does not have (history, uptime, members online). Leave the
+  area empty or use a real screen. Show a temporary state with an existing pattern,
+  such as a toast or a dialog.
+- Show a need with the component that already does that job (for example
+  the citation footer, a file chip, a side panel). Do not add a new toggle,
+  disclosure, heading, avatar, icon or presence dot that the real screen does
+  not have. When no component fits, ask the user in Step 6.
+- When a variant lists agents, show 100 agents in the first round with
+  `MANY_AGENTS` (see `src/renderer/AGENTS.md`, Design system).
 - Make each variant interactive with local signals or a store. A button that
   does nothing is acceptable only when its result is outside the feature.
 - When a state is important to the decision (empty, error, loading), add it
@@ -186,8 +197,8 @@ Rules:
   stories, prototype files beside them, or `apps/auth-api`. On desktop, use
   existing i18n keys when they fit; the chosen variant moves its other text
   to catalog keys in Step 7.
-- When you reuse a shared class, check its media queries at phone width.
-  Some site classes, such as `compare-table`, change layout below 640 px.
+- On public web, when you reuse a site class, check its media queries at phone
+  width. Some site classes, such as `compare-table`, change layout below 640 px.
 - Keep `a11y: { test: "error" }`. Fix each accessibility violation. Use real
   roles, labels, and focus order.
 - Do not add `play` functions or `data-testid`. `check:ui` rejects them.
@@ -216,7 +227,8 @@ Run these checks one at a time:
 5. Take a screenshot of each variant with the Playwright or Chrome DevTools
    tools. Save them in `.openbot-build/prototypes/<feature>/`
    (git ignores this directory), for example `a-plan-cards.png`. Use a
-   desktop width (1440 px) and, for public web, also a phone width (390 px).
+   desktop width (1440 px). For public web only, also use a phone width (390 px).
+   Desktop and web client UI get no phone-width screenshot.
    The desktop stylesheet sets `overflow: hidden` on `html` and `body`, so a
    full-page screenshot shows only the viewport. Before each screenshot,
    resize the viewport height to the `scrollHeight` of `#storybook-root`.
@@ -226,6 +238,8 @@ Run these checks one at a time:
    render the real one.
 7. Look at each screenshot. Fix broken layout, clipped text, overlap, and
    console errors that the prototype causes before you show the variants.
+   Also check the design rules in `src/renderer/AGENTS.md` (Design system):
+   computed shadows, focus styles and button icon sizes.
    Report errors that also occur without the prototype; do not fix them.
 
 Leave Storybook running, so that the user can open the variants. When a

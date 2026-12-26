@@ -1,16 +1,22 @@
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import {
+  isRoutineCheckScriptName,
   isRoutineSchedule,
   ROUTINE_LIMIT_POLICIES,
   ROUTINE_MINIMUM_INTERVAL_MINUTES,
   ROUTINE_MISSED_POLICIES,
+  ROUTINE_RUN_PLACES,
   type RoutineLimitPolicy,
   type RoutineMissedPolicy,
+  type RoutineRunPlace,
   type RoutineSchedule,
 } from "@openbot/contracts/ipc";
 import { type DynamicRecord, isOneOf, isString } from "@openbot/contracts/runtime-values";
+import { sourceText } from "@openbot/i18n/source";
 import { RoutineInputError } from "@openbot/team-client/routine-schedule";
 import { isRecord } from "../protocol";
+import { routineScheduleZodSchema } from "../routine-tool-schema";
+import { ROUTINE_CHECK_SCRIPT_FOLDER } from "./routine-check-script";
 
 export function routineToolArguments(value: unknown, allowedKeys: readonly string[]): DynamicRecord {
   if (!isRecord(value)) throw new RoutineInputError("Routine tool arguments are required.");
@@ -31,7 +37,6 @@ export function routineToolString(value: unknown, field: string, limit: number, 
   return value;
 }
 
-/** The recovery policies a routine tool call sets. A field the call leaves out stays out. */
 export function routineToolPolicies(args: DynamicRecord): {
   limitPolicy?: RoutineLimitPolicy;
   missedPolicy?: RoutineMissedPolicy;
@@ -49,6 +54,61 @@ export function routineToolPolicies(args: DynamicRecord): {
   };
 }
 
+export function routineToolRunPlace(args: DynamicRecord): { runIn?: RoutineRunPlace } {
+  const { runIn } = args;
+  if (runIn === undefined) return {};
+  if (!isOneOf(ROUTINE_RUN_PLACES, runIn)) {
+    throw new RoutineInputError(`runIn must be one of: ${ROUTINE_RUN_PLACES.join(", ")}.`);
+  }
+  return { runIn };
+}
+
+function checkScriptName(value: unknown): string {
+  if (!isRoutineCheckScriptName(value)) {
+    throw new RoutineInputError(
+      `checkScript must be the file name of a script in the agent's ${ROUTINE_CHECK_SCRIPT_FOLDER} folder, with no folder part.`,
+    );
+  }
+  return value;
+}
+
+export function routineToolCreatedCheckScript(args: DynamicRecord): { checkScript?: string } {
+  return args.checkScript === undefined ? {} : { checkScript: checkScriptName(args.checkScript) };
+}
+
+export function routineToolCheckScript(args: DynamicRecord): { checkScript?: string | null } {
+  const { checkScript } = args;
+  if (checkScript === undefined) return {};
+  if (checkScript === null || checkScript === "") return { checkScript: null };
+  return { checkScript: checkScriptName(checkScript) };
+}
+
+export const COMPLETE_ROUTINE_TOOL = "complete_routine";
+
+const ROUTINE_END_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+function endTimeValue(value: unknown): string {
+  if (!isString(value) || !ROUTINE_END_TIME_PATTERN.test(value) || Number.isNaN(Date.parse(value))) {
+    throw new RoutineInputError(
+      "endsAt must be an ISO 8601 date and time with an offset, for example 2026-12-24T18:00:00+01:00.",
+    );
+  }
+  return value;
+}
+
+export function routineToolCreatedEndTime(args: DynamicRecord): { endsAt?: string } {
+  return args.endsAt === undefined || args.endsAt === null || args.endsAt === ""
+    ? {}
+    : { endsAt: endTimeValue(args.endsAt) };
+}
+
+export function routineToolEndTime(args: DynamicRecord): { endsAt?: string | null } {
+  const { endsAt } = args;
+  if (endsAt === undefined) return {};
+  if (endsAt === null || endsAt === "") return { endsAt: null };
+  return { endsAt: endTimeValue(endsAt) };
+}
+
 export function siteToolString(value: unknown, field: string, limit: number): string {
   if (!isString(value) || !value.trim()) throw new Error(`${field} is required.`);
   if (value.length > limit) throw new Error(`${field} is too long.`);
@@ -56,10 +116,11 @@ export function siteToolString(value: unknown, field: string, limit: number): st
 }
 
 export function routineToolSchedule(value: unknown): RoutineSchedule {
-  if (!isRoutineSchedule(value)) throw new RoutineInputError("The routine schedule is invalid.");
-  // Validate the polling floor before the store runs so the provider gets a clear,
-  // actionable error instead of a raw failure after the request. Custom cron schedules
-  // still need a timezone and are checked by the routine store.
+  if (!isRoutineSchedule(value)) {
+    const detail = routineScheduleProblem(value);
+    if (detail === null) throw new RoutineInputError(sourceText("error.backend.routineScheduleInvalid"));
+    throw new RoutineInputError(sourceText("error.agent.routineScheduleArgumentsInvalid", { detail }));
+  }
   if (value.kind === "interval" && intervalMinutes(value.amount, value.unit) < ROUTINE_MINIMUM_INTERVAL_MINUTES) {
     throw new RoutineInputError(
       `Routine intervals must be at least ${ROUTINE_MINIMUM_INTERVAL_MINUTES} minutes. Use ${ROUTINE_MINIMUM_INTERVAL_MINUTES} minutes or more, or a daily, weekly, or cron schedule.`,
@@ -77,6 +138,21 @@ export function routineToolSchedule(value: unknown): RoutineSchedule {
   return structuredClone(value);
 }
 
+function routineScheduleProblem(value: unknown): string | null {
+  const parsed = routineScheduleZodSchema.safeParse(value);
+  const problems = parsed.success
+    ? // The schema checks the format of these values; `isRoutineSchedule` also checks that they exist.
+      parsed.data.kind === "interval"
+      ? ["schedule.anchorAt: Invalid date-time"]
+      : parsed.data.kind === "once"
+        ? ["schedule.date: Not a calendar date"]
+        : []
+    : parsed.error.issues.map((issue) => `${["schedule", ...issue.path.map(String)].join(".")}: ${issue.message}`);
+  if (problems.length === 0) return null;
+  const detail = `${problems.join("; ")}.`;
+  return detail.length > 600 ? `${detail.slice(0, 597)}...` : detail;
+}
+
 function intervalMinutes(amount: number, unit: "minutes" | "hours" | "days"): number {
   return unit === "minutes" ? amount : unit === "hours" ? amount * 60 : amount * 1440;
 }
@@ -89,10 +165,20 @@ export function localTimezone(): string {
   }
 }
 
-/** The shape every `openbot` namespace dynamic tool answers with. */
 export interface OpenBotToolResponse {
   success: boolean;
   contentItems: Array<{ type: "inputText"; text: string }>;
+}
+
+const ROUTINE_LIST_INSTRUCTION_LIMIT = 1_000;
+
+export const ROUTINE_LIST_OMITTED_NOTE =
+  "A routine with instructionLength and no instruction has a long instruction. To read or change it, call list_routines with its routineId: instruction in update_routine replaces the full saved text.";
+
+export function routineListInstruction(instruction: string) {
+  return instruction.length <= ROUTINE_LIST_INSTRUCTION_LIMIT
+    ? { instruction }
+    : { instructionLength: instruction.length };
 }
 
 export function openBotToolResult(value: unknown): OpenBotToolResponse {
@@ -102,16 +188,12 @@ export function openBotToolResult(value: unknown): OpenBotToolResponse {
   };
 }
 
-/**
- * A refusal the model is meant to read and act on, rather than a throw.
- *
- * `#handleServerRequest` turns a thrown error into an opaque JSON-RPC fault, which a model can only
- * give up on. `claude-client.ts` maps `success: false` onto `isError: true`, so both provider paths
- * show this as a failed tool call with the reason attached.
- */
-export function openBotToolFailure(message: string): OpenBotToolResponse {
+export function openBotToolFailure(
+  message: string,
+  details?: Readonly<Record<string, number | boolean>>,
+): OpenBotToolResponse {
   return {
     success: false,
-    contentItems: [{ type: "inputText", text: JSON.stringify({ error: message }) }],
+    contentItems: [{ type: "inputText", text: JSON.stringify({ ...details, error: message }) }],
   };
 }

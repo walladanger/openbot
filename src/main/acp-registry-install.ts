@@ -1,14 +1,13 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, copyFile, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import { promisify } from "node:util";
 import type { AcpRegistryDistribution } from "@openbot/contracts/ipc";
 import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect } from "effect";
 import { checkAcpAgent } from "../backend/acp-agent-check";
 import { assertAgentArgs, assertWindowsScriptArgs, resolveAgentCommand } from "../backend/acp-agent-command";
+import { agentLaunchPath } from "../backend/cli";
 import { type RegistryAgent, registryDownload } from "./acp-registry-catalog";
 import { runRegistryInstaller } from "./acp-registry-process";
 import {
@@ -16,11 +15,11 @@ import {
   assertSafeArchive,
   extractArchive,
   extractZipTree,
+  listArchive,
   rejectNonRegularFiles,
 } from "./provider-runtime-archive";
 import { ProviderRuntimeFailure, runtimeIO, runtimeSync, toProviderRuntimeFailure } from "./provider-runtime-effects";
 
-const execFileAsync = promisify(execFile);
 function registryTarget(platform = process.platform, arch = process.arch): string {
   return `${platform === "win32" ? "windows" : platform}-${arch === "arm64" ? "aarch64" : arch === "x64" ? "x86_64" : arch}`;
 }
@@ -37,7 +36,6 @@ export interface RegistryPrepared {
   env: Record<string, string>;
 }
 
-/** Rejects paths before archive or package metadata can select an executable. */
 function registryRelativePath(value: string): string {
   const path = value.replace(/^\.\//u, "");
   if (
@@ -57,16 +55,18 @@ const packageCommand = Effect.fn("AcpRegistry.packageCommand")(function* (
   args: string[],
   cwd: string,
   env: Record<string, string>,
+  launchPath: string | null,
 ) {
   const executable = yield* resolveAgentCommand(command).pipe(toProviderRuntimeFailure);
   if (!executable)
     return yield* new ProviderRuntimeFailure({
-      cause: new Error(sourceText("error.provider.registryPrerequisite", { tool: command })),
+      cause: new Error(
+        sourceText("error.provider.registryPrerequisite", { tool: command === "npm" ? "Node.js (npm)" : command }),
+      ),
     });
-  yield* runRegistryInstaller(executable, args, cwd, env);
+  yield* runRegistryInstaller(executable, args, cwd, { ...(launchPath ? { PATH: launchPath } : {}), ...env });
 });
 
-/** Stages in a unique permanent path: uv's virtual environments cannot be moved after installation. */
 export const prepareRegistryAgent = Effect.fn("AcpRegistry.prepare")(function* (
   agent: RegistryAgent,
   distribution: AcpRegistryDistribution,
@@ -74,6 +74,7 @@ export const prepareRegistryAgent = Effect.fn("AcpRegistry.prepare")(function* (
 ) {
   const payload = join(folder, "runtime");
   yield* runtimeIO(() => mkdir(payload, { recursive: true, mode: 0o700 }));
+  const launchPath = yield* agentLaunchPath().pipe(toProviderRuntimeFailure);
   let prepared: RegistryPrepared;
   if (distribution === "binary") {
     const target = agent.distribution.binary?.[registryTarget()];
@@ -89,10 +90,8 @@ export const prepareRegistryAgent = Effect.fn("AcpRegistry.prepare")(function* (
     if (pathname.endsWith(".zip"))
       yield* extractZipTree(archive, payload, "", sourceText("error.provider.nativeArchiveInvalid"));
     else if (pathname.endsWith(".tar.gz") || pathname.endsWith(".tgz")) {
-      const listing = yield* runtimeIO((signal) =>
-        execFileAsync("tar", ["-tzf", archive], { signal, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }),
-      );
-      const roots = listing.stdout
+      const listing = yield* listArchive(archive);
+      const roots = listing
         .split(/\r?\n/u)
         .filter(Boolean)
         .map((name) => archiveEntryName(name).split("/")[0] ?? "");
@@ -115,6 +114,7 @@ export const prepareRegistryAgent = Effect.fn("AcpRegistry.prepare")(function* (
       ["install", "--prefix", payload, "--omit=dev", "--no-audit", "--no-fund", "--save-exact", target.package],
       folder,
       {},
+      launchPath,
     );
     const name = target.package.slice(0, target.package.lastIndexOf("@"));
     const manifest = yield* runtimeIO(async () =>
@@ -146,6 +146,7 @@ export const prepareRegistryAgent = Effect.fn("AcpRegistry.prepare")(function* (
       ["tool", "install", "--no-progress", "--no-managed-python", target.package.replace(/@(?=v?\d)/u, "==")],
       folder,
       env,
+      launchPath,
     );
     const names = yield* runtimeIO(() => readdir(binDirectory));
     const packageName = target.package.split(/@|==/u)[0];
@@ -156,14 +157,14 @@ export const prepareRegistryAgent = Effect.fn("AcpRegistry.prepare")(function* (
     prepared = { command: join(binDirectory, name), args: [...(target.args ?? [])], env: { ...target.env } };
   }
   const executable = yield* runtimeIO(() => realpath(prepared.command));
-  const within = relative(payload, executable);
+  const within = relative(yield* runtimeIO(() => realpath(payload)), executable);
   if (within.startsWith("..") || isAbsolute(within) || !(yield* runtimeIO(() => stat(executable))).isFile())
     return yield* new ProviderRuntimeFailure({ cause: new Error(sourceText("error.provider.nativeArchiveInvalid")) });
   yield* runtimeSync(() => {
     assertAgentArgs(prepared.args);
     assertWindowsScriptArgs(prepared.command, prepared.args);
   });
-  yield* checkAcpAgent({ executable: prepared.command, args: prepared.args, env: prepared.env }).pipe(
+  yield* checkAcpAgent({ executable: prepared.command, args: prepared.args, env: prepared.env, path: launchPath }).pipe(
     toProviderRuntimeFailure,
   );
   return prepared;

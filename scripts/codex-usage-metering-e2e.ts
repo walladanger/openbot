@@ -1,21 +1,17 @@
-// Checks that Codex usage is metered in the agent's own chat and in its tasks, once, with the list
-// price (#2686). Runs the real agent service on a temporary profile with a fake Codex app-server
-// that reports `thread/tokenUsage/updated` as Codex 0.160.1 does: cumulative `total` and per-request
-// `last` counts, with cache writes in `cacheWriteInputTokens`. A message `prompts=<a>,<b>` makes one
-// model request per number, each with that many input tokens. Cases: a chat turn, a task turn, a task
-// request of 250,000 input tokens (short-context price), one of 300,000 (long-context price), and a
-// chat session that the counter before this change counted (its first update records only its own
-// request).
-// `bun scripts/codex-usage-metering-e2e.ts`. Writes .openbot-build/codex-usage-metering-e2e/report.json.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AGENT_PROVIDERS, decodeUsageTokens, type UsageTokens } from "@openbot/contracts/ipc";
+import { teeLogLines } from "@openbot/logging";
 import { Effect } from "effect";
+import { THREAD_TITLE_MARKER } from "../src/backend/agent/thread-title";
 import type { AgentBrowserHost } from "../src/backend/agent/turn-lifecycle";
+import { startProviderLog } from "../src/main/provider-log";
+import { appendRemoteDiagnosticLog } from "../src/main/remote-diagnostics";
+import { providerTurnReport, readTurnMetric, type TurnMetric } from "./provider-turn-report";
 
 const OUT = resolve(import.meta.dirname, "../.openbot-build/codex-usage-metering-e2e");
 const root = await mkdtemp(join(tmpdir(), "openbot-usage-metering-"));
@@ -23,7 +19,6 @@ const userData = join(root, "user-data");
 const home = join(root, "home");
 const fakeCodex = join(root, "codex");
 
-// Before the service modules load: the Codex process and the stores read the home folder.
 process.env.HOME = home;
 process.env.CODEX_HOME = join(home, ".codex");
 process.env.OPENBOT_CODEX_PATH = fakeCodex;
@@ -35,10 +30,6 @@ const { runCauseEffect } = await import("../src/backend/effect-boundary");
 const { MailboxStore } = await import("../src/backend/mailbox-store");
 const { OpenBotDatabase } = await import("../src/backend/openbot-database");
 
-/**
- * A Codex app-server with the methods that the service calls. Each request reuses the prompt of the
- * request before it as cached input, and writes half of its new input to the cache.
- */
 const FAKE_CODEX = `#!/usr/bin/env node
 if (process.argv.includes("--version")) {
   process.stdout.write("codex-cli 0.160.1\\n");
@@ -48,7 +39,6 @@ const config = { config: { mcp_servers: {} }, layers: [{ name: { type: "user", f
 let buffer = "";
 let threads = 0;
 let turns = 0;
-/** threadId -> cumulative counts and the prompt of the last request. */
 const usage = new Map();
 process.stdout.on("error", (error) => {
   if (error.code === "EPIPE") process.exit(0);
@@ -74,9 +64,19 @@ const answer = (message) => {
     case "thread/read": return write({ id: message.id, result: { thread: { id: params.threadId, turns: [] } } });
     case "turn/start": {
       const turnId = "turn-" + (++turns);
+      if (JSON.stringify(params.input).includes(${JSON.stringify(THREAD_TITLE_MARKER)})) {
+        write({ id: message.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
+        write({ method: "item/completed", params: { threadId: params.threadId, turnId, item: { type: "agentMessage", id: "message-" + turnId, text: '{"title":"Work"}', phase: "final_answer" } } });
+        return write({ method: "turn/completed", params: { threadId: params.threadId, turn: { id: turnId, status: "completed" } } });
+      }
       const prompts = (/prompts=([0-9,]+)/.exec(JSON.stringify(params.input))?.[1] ?? "1000").split(",").map(Number);
       write({ id: message.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
       write({ method: "turn/started", params: { threadId: params.threadId, turn: { id: turnId } } });
+      const tools = [
+        ...[1, 2].map((index) => ({ type: "commandExecution", id: "cmd-" + index, command: "printf PRIVATE_COMMAND_FIXTURE", cwd: "/private/path", status: "inProgress" })),
+        { type: "dynamicToolCall", id: "mcp", namespace: "private-server", tool: "bash", arguments: {} },
+      ];
+      for (const item of tools) write({ method: "item/started", params: { threadId: params.threadId, turnId, item } });
       const total = usage.get(params.threadId) ?? { input: 0, cached: 0, written: 0, output: 0, prompt: 0 };
       for (const prompt of prompts) {
         const cached = Math.min(total.prompt, prompt);
@@ -84,9 +84,11 @@ const answer = (message) => {
         Object.assign(total, { input: total.input + prompt, cached: total.cached + cached, written: total.written + written, output: total.output + 100, prompt });
         const tokenUsage = { total: breakdown(total.input, total.cached, total.written, total.output), last: breakdown(prompt, cached, written, 100), modelContextWindow: 1000000 };
         write({ method: "thread/tokenUsage/updated", params: { threadId: params.threadId, turnId, tokenUsage } });
+        write({ method: "thread/tokenUsage/updated", params: { threadId: params.threadId, turnId, tokenUsage } });
       }
       usage.set(params.threadId, total);
       setTimeout(() => {
+        for (const item of tools) write({ method: "item/completed", params: { threadId: params.threadId, turnId, item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: "PRIVATE_OUTPUT_FIXTURE" } } });
         const item = { type: "agentMessage", id: "message-" + turnId, text: "Done.", phase: "final_answer" };
         write({ method: "item/completed", params: { threadId: params.threadId, turnId, item } });
         write({ method: "turn/completed", params: { threadId: params.threadId, turn: { id: turnId, status: "completed" } } });
@@ -117,12 +119,9 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
-// The GPT-6 Luna list prices, per million tokens, from https://developers.openai.com/api/docs/pricing
-// on 2026-10-21. "Long context: >272K input tokens".
 const SHORT = { input: 0.1, cached: 0.01, cacheWrite: 0.125, output: 0.5 };
 const LONG = { input: 0.2, cached: 0.02, cacheWrite: 0.25, output: 0.75 };
 
-/** The records and the cost that the fake's requests of one turn must give. */
 function expected(prompts: number[], previousPrompt: number) {
   let prompt = previousPrompt;
   return prompts.map((next) => {
@@ -160,6 +159,7 @@ interface CaseReport {
   turnId: string;
   records: UsageRecord[];
   expectedCost: number;
+  metric?: TurnMetric;
   passed: boolean;
 }
 
@@ -174,6 +174,7 @@ const report: {
 const unused = () => Effect.die(new Error("Not used by this check."));
 const browser: AgentBrowserHost = {
   listTabs: () => [],
+  toolCanUseTab: () => false,
   beginTakeover: unused,
   endTakeover: () => {},
   resolveUploadTarget: unused,
@@ -187,9 +188,11 @@ const browser: AgentBrowserHost = {
   endControl: () => {},
   close: () => Effect.void,
   clearAgentSession: () => Effect.void,
+  shareTab: () => undefined,
+  unshareThread: () => undefined,
+  agentTab: () => null,
 };
 
-/** Waits for a state of the service or of its database. */
 async function waitFor<T>(label: string, read: () => T | null | undefined | false, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -211,15 +214,16 @@ const agents = new AgentService({
   preferredProvider: "codex",
   offProviders: AGENT_PROVIDERS.filter((provider) => provider !== "codex"),
 });
-// A second connection reads the usage tables and sets up the counter of an earlier release.
 let connection: DatabaseSync | null = null;
 const sqlite = () => {
   connection ??= new DatabaseSync(database.path);
   return connection;
 };
 const closeReader = () => connection?.close();
+const lines: string[] = [];
+const stopCapture = teeLogLines(["provider-turn"], (line) => lines.push(line));
+const stopProviderLog = startProviderLog(join(userData, "logs"));
 
-/** The usage records of one provider turn, with the public thread of their session. */
 function records(turnId: string): UsageRecord[] {
   return sqlite()
     .prepare(
@@ -239,7 +243,6 @@ function records(turnId: string): UsageRecord[] {
     }));
 }
 
-/** The provider turns that ran in one public thread, oldest first. */
 function turnsOf(threadId: string): string[] {
   return sqlite()
     .prepare(
@@ -279,6 +282,28 @@ function check(name: string, threadId: string, turnId: string, agentId: string, 
     assert.equal(record.context, entry.context, `${name}: request ${index + 1} context price`);
     assert.ok(record.cost !== null && Math.abs(record.cost - entry.cost) < 1e-12, `${name}: request ${index + 1} cost`);
   }
+  const line = lines[report.cases.length - 1];
+  assert.ok(line, `${name}: no local measurement`);
+  assert.doesNotMatch(line, /PRIVATE_|private-server|private\/path|prompts=|thread-|turn-/u);
+  assert.ok(!line.includes(agentId));
+  const metric = readTurnMetric(line);
+  assert.ok(metric, `${name}: invalid measurement`);
+  result.metric = metric;
+  assert.equal(metric.provider, "codex");
+  assert.equal(metric.platform, process.platform);
+  assert.equal(metric.status, "completed");
+  assert.equal(metric.commands, 2);
+  assert.equal(metric.timedCommands, 2);
+  assert.equal(metric.stepsLimited, false);
+  assert.ok(metric.commandMs <= metric.toolMs && metric.toolMs <= metric.turnMs);
+  assert.equal(metric.modelRequests, want.length);
+  assert.equal(metric.costSource, "estimate");
+  assert.ok(metric.costUsd !== null && Math.abs(metric.costUsd - result.expectedCost) < 1e-12);
+  for (const field of ["cachedInput", "uncachedInput", "cacheCreation"] as const)
+    assert.equal(
+      metric[field],
+      want.reduce((sum, entry) => sum + entry.tokens[field], 0),
+    );
   result.passed = true;
 }
 
@@ -319,7 +344,6 @@ try {
   await waitFor("the task turn to end", () => agents.listTasks(agent.id).tasks.find((t) => t.id === task.id)?.outcome);
   check("task turn", task.threadId, taskTurn, agent.id, expected([12000, 15000], 0));
 
-  // Under the old rule, any update with 200,000 or more input tokens stayed unpriced.
   for (const [index, prompt] of [250_000, 300_000].entries()) {
     const receipt = await runCauseEffect(
       agents.sendMessage({ agentId: agent.id, taskId: task.id, text: `prompts=${prompt}` }),
@@ -338,8 +362,6 @@ try {
     );
   }
 
-  // A session from before collection started, that the release before this change counted: its
-  // counter has no cache writes.
   const sessionId = String(
     sqlite().prepare("SELECT id FROM projection_provider_sessions WHERE thread_id = ?").get(chatThread)?.id,
   );
@@ -362,7 +384,6 @@ try {
   await settled(upgradeDelivery, "chat turn after the upgrade");
   const upgradeTurn = turnsOf(chatThread)[1];
   assert.ok(upgradeTurn, "chat turn after the upgrade: no turn");
-  // The new counter starts from the totals before the first request, so both requests count once.
   check("chat turn after the upgrade", chatThread, upgradeTurn, agent.id, expected([20000, 21000], 15000));
 
   const today = new Date().toISOString().slice(0, 10);
@@ -392,11 +413,36 @@ try {
     analytics.totals.estimatedCostUsd !== null && Math.abs(analytics.totals.estimatedCostUsd - cost) < 1e-12,
     "Analytics count each cost once.",
   );
+  assert.equal(lines.length, report.cases.length);
+  mkdirSync(OUT, { recursive: true });
+  const directory = join(userData, "logs", "providers");
+  await Effect.runPromise(
+    appendRemoteDiagnosticLog(directory, "providers", '2026-01-01 INFO [provider-turn] Turn {"provider":"PRIVATE"}\n'),
+  );
+  const log = join(directory, "providers.log");
+  const recordedLines = (await readFile(log, "utf8")).split("\n").filter((line) => readTurnMetric(line));
+  assert.deepEqual(recordedLines, lines);
+  await writeFile(join(OUT, "providers.log"), `${recordedLines.join("\n")}\n`);
+  const groups = await providerTurnReport([log]);
+  assert.equal(groups.length, 1);
+  const group = groups[0];
+  assert.ok(group);
+  assert.equal(group.turns, report.cases.length);
+  assert.equal(group.elapsedMs.turns, group.turns);
+  assert.ok(group.elapsedMs.total >= group.turnMs);
+  assert.equal(group.commands, 2 * report.cases.length);
+  assert.ok(group.commandMs > 0);
+  assert.equal(group.modelRequests.total, recorded.length);
+  assert.equal(group.costUsd.reported.turns, 0);
+  assert.equal(group.costUsd.estimate.turns, report.cases.length);
+  assert.ok(Math.abs(group.costUsd.estimate.total - cost) < 1e-12);
   report.passed = true;
 } catch (error) {
   report.error = error instanceof Error ? (error.stack ?? error.message) : String(error);
   process.exitCode = 1;
 } finally {
+  stopCapture();
+  stopProviderLog();
   await runCauseEffect(agents.stop()).catch(() => {});
   closeReader();
   database.close();

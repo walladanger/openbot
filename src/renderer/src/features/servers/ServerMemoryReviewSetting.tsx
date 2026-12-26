@@ -12,54 +12,33 @@ import {
   SelectValue,
 } from "@openbot/ui";
 import { useText } from "@openbot/ui/text";
-import { createEffect, createSignal, Show, untrack } from "solid-js";
+import { Show } from "solid-js";
+import { defineServerSettingStore, type RunServerSettingAction } from "./server-setting-store";
 
-/** The memory review calls of one server's host. The desktop reaches them through main. */
 export type HostMemoryReviewCalls = Pick<OpenBotDesktopApi["hostAdmin"], "getMemoryReview" | "setMemoryReview">;
 
 export interface ServerMemoryReviewOptions {
-  /** The calls of a client with no `window.openbot`, such as the web client. */
   calls?: HostMemoryReviewCalls;
 }
 
-/**
- * Server Settings > General: how many completed turns of one conversation pass between two
- * background memory reviews of the agents of this computer or a joined server, or Off
- * (`memory-review-v1`). The values come from the host. The host checks the role again.
- */
+const createSetting = defineServerSettingStore<HostMemoryReview>();
+
 export function ServerMemoryReviewSetting(
   props: ServerMemoryReviewOptions & {
     serverId: string;
     disabled: boolean;
     menuMount: HTMLElement | undefined;
-    run: (key: string, action: () => Promise<void>) => Promise<boolean>;
+    run: RunServerSettingAction;
   },
 ) {
-  const { t, errorMessage } = useText();
+  const { t } = useText();
   const calls = (): HostMemoryReviewCalls => props.calls ?? window.openbot.hostAdmin;
-  const [settings, setSettings] = createSignal<HostMemoryReview | null>(null);
-  const [loadError, setLoadError] = createSignal<string | null>(null);
-  /** Bumped for each server, so an answer for an earlier one is dropped. */
-  let generation = 0;
-
-  createEffect(
-    () => props.serverId,
-    (serverId) => {
-      const current = ++generation;
-      setSettings(null);
-      setLoadError(null);
-      untrack(calls)
-        .getMemoryReview(serverId)
-        .then(
-          (next) => {
-            if (current === generation) setSettings(next);
-          },
-          (error: unknown) => {
-            if (current === generation) setLoadError(errorMessage(error, t("server.settings.memoryReviewLoadFailed")));
-          },
-        );
-    },
-  );
+  const { settings, loadError, save } = createSetting({
+    serverId: () => props.serverId,
+    read: (serverId) => calls().getMemoryReview(serverId),
+    loadFailed: () => t("server.settings.memoryReviewLoadFailed"),
+    run: (key, action) => props.run(key, action),
+  });
 
   const label = (interval: number | null) =>
     interval === null
@@ -71,12 +50,7 @@ export function ServerMemoryReviewSetting(
   function choose(interval: number | null): void {
     const current = settings();
     if (interval === null || !current || interval === current.interval) return;
-    const serverId = props.serverId;
-    const request = generation;
-    void props.run("memoryReview", async () => {
-      const next = await calls().setMemoryReview(interval, serverId);
-      if (request === generation) setSettings(next);
-    });
+    save("memoryReview", (serverId) => calls().setMemoryReview(interval, serverId));
   }
 
   return (
@@ -89,7 +63,7 @@ export function ServerMemoryReviewSetting(
         {(current) => (
           <ItemActions>
             <Select<number>
-              // A host that no longer permits its stored value still shows it.
+              class="settings-modal-select"
               options={
                 current().choices.includes(current().interval)
                   ? current().choices

@@ -4,19 +4,20 @@ import type {
   ConversationFileSearchPage,
   ConversationPageAnchor,
   ConversationReadState,
-  ConversationSearchPage,
 } from "@openbot/contracts/ipc";
 import { Effect, Schema } from "effect";
 import type { AgentStore } from "../agent-store";
 import { type ConversationMarkerExclusions, ConversationReadStore } from "../conversation-read-store";
 import { mergeConversationSnapshots } from "../conversation-snapshots";
+import type { ConversationPageOptions } from "../database/conversation-queries";
 import { causeHelpers } from "../effect-boundary";
 import type { ConversationRuntime } from "./conversation-runtime";
 import type { MailboxSync } from "./mailbox-sync";
 
 export interface ConversationReaderHooks {
-  emit(event: AgentEvent): void;
+  emit(event: AgentEvent, memberId?: string): void;
   listAgents(): AgentSummary[];
+  saveStreamedText(agentId: string): void;
 }
 
 export interface ConversationReaderOptions {
@@ -26,12 +27,6 @@ export interface ConversationReaderOptions {
   hooks: ConversationReaderHooks;
 }
 
-/**
- * Owns the reads of a conversation and each member's read cursor: the snapshot, the page, the
- * search, and the read and unread marks.
- *
- * It never imports the agent service facade.
- */
 export class ConversationReader {
   readonly #store: AgentStore;
   readonly #conversation: ConversationRuntime;
@@ -47,12 +42,14 @@ export class ConversationReader {
     this.#hooks = options.hooks;
   }
 
+  #existingAgent(id: string) {
+    return this.#store.existing(id).pipe(toConversationReadFailed);
+  }
+
   readonly read = Effect.fn("ConversationReader.read")(function* (this: ConversationReader, agentId: string) {
-    const agent = yield* this.#store.existing(agentId).pipe(toConversationReadFailed);
+    const agent = yield* this.#existingAgent(agentId);
     return yield* readerStep(() => {
-      // The legacy read endpoint still returns the complete durable conversation. `setSnapshot`
-      // keeps only a bounded recent view after this transient response is built, so this read does
-      // not turn a large chat into a long-lived process cache.
+      this.#hooks.saveStreamedText(agentId);
       const persisted = this.#store.database.readConversation(agentId, agent.threadId);
       const live = this.#conversation.snapshot(agentId);
       const snapshot = live?.activeTurnId ? mergeConversationSnapshots(persisted, live) : persisted;
@@ -76,18 +73,40 @@ export class ConversationReader {
     });
   }, Effect.uninterruptible);
 
+  #preparePage(agent: AgentSummary): void {
+    this.#hooks.saveStreamedText(agent.id);
+    this.#mailboxSync.reconcilePersistedMailboxMessages(agent);
+  }
+
+  readonly readMetadataFor = Effect.fn("ConversationReader.readMetadataFor")(function* (
+    this: ConversationReader,
+    agentId: string,
+    memberId: string,
+    options: ConversationMarkerExclusions,
+  ) {
+    const agent = yield* this.#existingAgent(agentId);
+    return yield* readerStep(() => {
+      this.#preparePage(agent);
+      return {
+        ...this.#store.database.readConversationMetadata(agentId, agent.threadId, options),
+        readState: this.#reads.readStateForThread(memberId, agent.threadId, options),
+      };
+    });
+  }, Effect.uninterruptible);
+
   readonly readPageFor = Effect.fn("ConversationReader.readPageFor")(function* (
     this: ConversationReader,
     agentId: string,
     memberId: string,
     anchor: ConversationPageAnchor = { type: "latest" },
     limit = 50,
-    options: ConversationMarkerExclusions = {},
+    options: ConversationPageOptions = {},
   ) {
-    const agent = yield* this.#store.existing(agentId).pipe(toConversationReadFailed);
+    const agent = yield* this.#existingAgent(agentId);
     return yield* readerStep(() => {
-      this.#mailboxSync.reconcilePersistedMailboxMessages(agent);
+      this.#preparePage(agent);
       const page = this.#store.database.readConversationPage(agentId, agent.threadId, anchor, limit, options);
+      this.#mailboxSync.refreshPage(page);
       return {
         ...page,
         readState: this.#reads.readStateForThread(memberId, agent.threadId, options),
@@ -95,34 +114,36 @@ export class ConversationReader {
     });
   }, Effect.uninterruptible);
 
-  search(
+  searchFiles(
     query: string,
-    agentId?: string,
     cursor?: string,
-    limit = 100,
-    includeSideThreads = false,
-  ): ConversationSearchPage {
-    return this.#store.database.searchConversationMessages(query, agentId, cursor, limit, includeSideThreads);
+    limit = 50,
+    excludedAgentIds: ReadonlySet<string> = new Set(),
+  ): ConversationFileSearchPage {
+    return this.#store.database.searchConversationFiles(query, cursor, limit, excludedAgentIds);
   }
 
-  searchFiles(query: string, cursor?: string, limit = 50): ConversationFileSearchPage {
-    return this.#store.database.searchConversationFiles(query, cursor, limit);
-  }
-
-  listReads(memberId: string, options: ConversationMarkerExclusions = {}): Record<string, ConversationReadState> {
-    return this.#reads.listStates(memberId, this.#hooks.listAgents(), options);
+  listReads(
+    memberId: string,
+    options: ConversationMarkerExclusions = {},
+    agentIds?: ReadonlySet<string>,
+  ): Record<string, ConversationReadState> {
+    const agents = this.#hooks.listAgents();
+    return this.#reads.listStates(
+      memberId,
+      agentIds ? agents.filter((agent) => agentIds.has(agent.id)) : agents,
+      options,
+    );
   }
 
   adoptReads(sourceMemberId: string, targetMemberId: string): void {
     this.#reads.adoptMemberState(sourceMemberId, targetMemberId);
   }
 
-  /** The member's read mark of a side thread, by the thread's own id. */
   readThread(memberId: string, threadId: string, options: ConversationMarkerExclusions = {}) {
     return this.#reads.readStateForThread(memberId, threadId, options);
   }
 
-  /** Moves the member's read mark of a side thread. The mark never moves back. */
   markThreadRead(
     memberId: string,
     threadId: string,
@@ -139,18 +160,19 @@ export class ConversationReader {
     throughMessageId: string | null,
     options: ConversationMarkerExclusions = {},
   ) {
-    const agent = yield* this.#store.existing(agentId).pipe(toConversationReadFailed);
+    const agent = yield* this.#existingAgent(agentId);
     return yield* readerStep(() => {
       const previous = this.#reads.readStateForThread(memberId, agent.threadId, options).throughMessageId;
       const state = this.#reads.markReadForThread(memberId, agent.threadId, throughMessageId, options);
       if (state.throughMessageId !== previous) {
-        // Read cursors are shared by a member's devices, not by every team member.
-        // Invalidate without broadcasting a reader's cursor; each client reloads its own state.
-        this.#hooks.emit({
-          type: "conversation-invalidated",
-          agentId,
-          revision: this.#store.database.readConversationRevision(agentId, agent.threadId),
-        });
+        this.#hooks.emit(
+          {
+            type: "conversation-invalidated",
+            agentId,
+            revision: this.#store.database.readConversationRevision(agentId, agent.threadId),
+          },
+          memberId,
+        );
       }
       return state;
     });
@@ -161,15 +183,19 @@ export class ConversationReader {
     agentId: string,
     memberId: string,
     fromMessageId: string | null = null,
+    options: ConversationMarkerExclusions = {},
   ) {
-    const agent = yield* this.#store.existing(agentId).pipe(toConversationReadFailed);
+    const agent = yield* this.#existingAgent(agentId);
     return yield* readerStep(() => {
-      const state = this.#reads.markUnreadForThread(memberId, agent.threadId, fromMessageId);
-      this.#hooks.emit({
-        type: "conversation-invalidated",
-        agentId,
-        revision: this.#store.database.readConversationRevision(agentId, agent.threadId),
-      });
+      const state = this.#reads.markUnreadForThread(memberId, agent.threadId, fromMessageId, options);
+      this.#hooks.emit(
+        {
+          type: "conversation-invalidated",
+          agentId,
+          revision: this.#store.database.readConversationRevision(agentId, agent.threadId),
+        },
+        memberId,
+      );
       return state;
     });
   }, Effect.uninterruptible);

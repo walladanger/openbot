@@ -2,10 +2,38 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/agent";
 
 export const messages = {
+  "error.agent.followUpsChange":
+    "Die Proaktivität konnte nicht geändert werden. Prüfe deinen Zugriff und versuche es erneut.",
+  "error.agent.followUpsStale": "Die Liste wurde auf einem anderen Gerät geändert. Lade sie erneut.",
+  "error.agent.followUpsRead": "Die Proaktivität konnte nicht geladen werden.",
   "error.agent.historyUnavailable":
     "Der Verlauf ist für diese Anfrage nicht verfügbar. Lies den aktuellen Verlauf erneut oder verwende channel_history für Arbeit in Kanälen.",
+  "error.agent.historyArgumentsInvalid":
+    "Ungültige Verlaufsargumente: {detail} Korrigiere die Argumente und versuche es erneut. openbot.tool_describe liefert das Schema.",
   "error.agent.toolRequestInvalid":
     "Ungültige Argumente für die Werkzeugsuche. Verwende das deklarierte Schema und einen originalen qualifizierten Werkzeugnamen.",
+  "error.agent.mcpTaskToolsOff":
+    "Das Werkzeug wurde nicht ausgeführt. OpenBot-Werkzeuge sind in einer Aufgabe ausgeschaltet, die ein anderer Server oder eine App gesendet hat. Nur die Delegation läuft, wenn der Zugriff des Absenders sie erlaubt. Versuche in dieser Aufgabe keine anderen OpenBot-Werkzeuge. Gib deine Antwort als Text. Wenn ein Werkzeug des Servers, der die Aufgabe gesendet hat, Dateien annimmt, kannst du damit Dateien senden.",
+  "error.agent.toolCallArgumentsNotObject":
+    "Das Werkzeug wurde nicht ausgeführt. In tool_call muss arguments ein JSON-Objekt sein, kein Text. Sende den Aufruf erneut mit arguments als Objekt.",
+  "error.agent.toolCallDiscoveryTool":
+    "Das Werkzeug wurde nicht ausgeführt. tool_call kann openbot.tool_search und openbot.tool_describe nicht ausführen. Rufe sie direkt mit denselben Argumenten auf.",
+  "error.agent.toolCallEnvelopeKeys":
+    "Das Werkzeug wurde nicht ausgeführt. tool_call nimmt nur name und arguments an. Gib die Argumente des Werkzeugs in arguments als Objekt an und sende den Aufruf erneut.",
+  "error.agent.toolCallMissingName":
+    "Das Werkzeug wurde nicht ausgeführt. Der tool_call hat keinen name. Gib in name den qualifizierten Namen aus tool_search an, zum Beispiel openbot.history_read, und sende den Aufruf erneut.",
+  "error.agent.toolCallUnknownTool":
+    "Das Werkzeug wurde nicht ausgeführt. tool_call hat kein Werkzeug mit diesem Namen gefunden. Verwende den genauen qualifizierten Namen aus tool_search, zum Beispiel openbot_browser.snapshot.",
+  "error.agent.toolCallUnknownToolSuggest":
+    "Das Werkzeug wurde nicht ausgeführt. tool_call hat kein Werkzeug mit diesem Namen gefunden. Der qualifizierte Name ist möglicherweise {name}. Wenn ja, sende den Aufruf mit diesem Namen erneut.",
+  "error.agent.toolCallNullValue":
+    "Das Werkzeug wurde nicht ausgeführt. {name} braucht bei {paths} ein Objekt oder eine Liste, aber jedes dieser Listenelemente kam als null an. Sende den Aufruf erneut und gib jedes dieser Elemente als Zeichenkette mit seinem JSON an.",
+  "error.agent.toolDescribeUnknownNames":
+    "tool_describe hat kein OpenBot-Werkzeug mit dem Namen {names} gefunden. Es beschreibt nur die OpenBot- und Browser-Werkzeuge, die openbot.tool_search auflistet, keine MCP-Werkzeuge.",
+  "error.agent.toolDescribeDiscoveryNames":
+    "Rufe {names} direkt auf. tool_describe beschreibt die Suchwerkzeuge nicht.",
+  "error.agent.routineScheduleArgumentsInvalid":
+    "Der Zeitplan der Routine ist ungültig: {detail} Korrigiere den Zeitplan und versuche es erneut. openbot.tool_describe liefert das Schema.",
   "error.agent.approvalWhileDeleting": "Während der Agent gelöscht wird, kann keine Genehmigung erteilt werden.",
   "error.agent.accessLocalOnly":
     "Der Agentenzugriff kann nur auf dem Computer geändert werden, auf dem der Agent läuft.",
@@ -20,6 +48,9 @@ export const messages = {
   "error.agent.joinedServerUpdate":
     "Ein Agent auf einem Server, dem du beigetreten bist, kann hier nicht aktualisiert werden.",
   "error.agent.searchQueryRequired": "Eine Suchanfrage ist erforderlich.",
+  "error.agent.searchTimedOut":
+    "Die Suche hat zu lange gedauert. Verwende genauere Wörter und versuche es noch einmal.",
+  "error.agent.searchBusy": "Gerade laufen zu viele Suchen. Versuche es gleich noch einmal.",
   "error.agent.messageTooLong": "Die Nachricht ist zu lang.",
   "error.agent.messageOrAttachmentRequired": "Eine Nachricht oder ein Anhang ist erforderlich.",
   "error.agent.promptAnswersTooLong": "Die Antworten auf die Fragen sind zu lang.",
@@ -40,6 +71,16 @@ export const messages = {
   "error.agent.modelUnavailable": "Das gewählte Agentenmodell ist nicht verfügbar.",
   "error.agent.modelProviderNotConnected":
     "Das gewählte Agentenmodell „{model}“ ist nicht verfügbar: {provider} ist nicht verbunden.",
+  "error.agent.modelProviderFailed":
+    "Das gewählte Agentenmodell „{model}“ ist nicht verfügbar. {provider} hat einen Fehler: {detail}",
+  "error.agent.modelProviderFailedCheck":
+    "Das gewählte Agentenmodell „{model}“ ist nicht verfügbar. Prüfe {provider} unter Servereinstellungen > Anbieter und versuche es dann noch einmal. Letzter Fehler: {detail}",
+  "error.agent.modelProviderSignInRequired":
+    "Das gewählte Agentenmodell „{model}“ ist nicht verfügbar: {provider} braucht eine Anmeldung. Melde dich bei {provider} an und versuche es erneut.",
+  "error.agent.modelProviderNotInstalled":
+    "Das gewählte Agentenmodell „{model}“ ist nicht verfügbar: {provider} ist nicht installiert.",
+  "error.agent.modelProviderOutdated":
+    "Das gewählte Agentenmodell „{model}“ ist nicht verfügbar: {provider} braucht ein Update.",
   "error.agent.modelListEmpty":
     "Das gewählte Agentenmodell „{model}“ ist nicht verfügbar: {provider} hat keine Modelle aufgeführt. Letzter Fehler: {detail}",
   "error.agent.modelListEmptyNoError":
@@ -52,8 +93,17 @@ export const messages = {
   "error.agent.modelNotListed": "Das Modell „{model}“ ist nicht verfügbar. Verfügbare Modelle: {models}.",
   "error.agent.providerNotListed":
     "Derzeit ist kein Modell von {provider} verfügbar. Rufe list_models auf, um die verfügbaren Modelle zu sehen.",
+  "error.agent.providerNotReady":
+    "{provider} kann gerade nicht laufen: {reason} Der Nutzer behebt das unter {settings}.",
+  "error.agent.providerOff": "{provider} ist ausgeschaltet. Der Nutzer schaltet es unter {settings} ein.",
+  "error.agent.creatorModelNotListed":
+    "Dein Modell „{model}“ ist gerade nicht in der Modellliste, daher kann der neue Agent nicht damit starten. Versuche es in ein paar Sekunden erneut, oder setze provider und model auf ein Modell, das list_models zeigt.",
   "error.agent.reasoningEffortUnsupported":
     "Das Modell „{model}“ unterstützt den Denkaufwand „{effort}“ nicht. Unterstützte Stufen: {efforts}.",
+  "error.agent.reasoningEffortNotConfigurable":
+    "Das Modell „{model}“ hat keine Einstellung für den Denkaufwand. Du kannst ihn deshalb nicht ändern.",
+  "error.agent.providerNotConnected":
+    "{provider} ist nicht verbunden. Verbinde es unter Servereinstellungen → Anbieter.",
   "error.agent.noStartingModelInSettings":
     "{provider} hat kein verfügbares Modell, und kein anderer angemeldeter Anbieter hat eines. Melde dich bei einem Anbieter an oder ändere den Standardanbieter unter Servereinstellungen → Anbieter.",
   "error.agent.noStartingModel":
@@ -66,6 +116,8 @@ export const messages = {
     "Warte, bis der aktive Durchlauf und die Warteschlange abgeschlossen sind, bevor du einen neuen Chat beginnst.",
   "error.agent.waitBeforeCompactContext":
     "Warte, bis der aktive Durchlauf und die Warteschlange fertig sind, bevor du den Kontext komprimierst.",
+  "error.agent.waitBeforeDeleteHistory":
+    "Warte, bis der aktive Durchlauf und die Warteschlange abgeschlossen sind, bevor du den Verlauf löschst.",
   "error.agent.compactContextUnavailable": "Dieser Agent kann seinen Kontext jetzt nicht komprimieren.",
   "error.agent.unknown": "Unbekannter Agent: {id}",
   "error.agent.onlyUserWidensSettings":
@@ -85,6 +137,28 @@ export const messages = {
     "Der von diesem Agenten verwendete Endpunkt wurde entfernt. Wähle ein anderes Modell für ihn.",
   "error.agent.turnStalled":
     "{provider} reagiert nicht mehr, daher hat OpenBot diesen Durchlauf beendet. Sende die Nachricht erneut oder wähle ein anderes Modell.",
+  "error.agent.stepStalled":
+    "Der Schritt „{detail}“ kam lange nicht weiter, daher hat OpenBot diesen Durchlauf beendet. Sende die Nachricht erneut.",
+  "error.agent.promptCancelled":
+    "{provider} hat diese Nachricht abgebrochen, bevor sie begann. Sende die Nachricht erneut.",
+  "error.agent.toolLoopStopped":
+    "{provider} hat einen fehlgeschlagenen Schritt viele Male wiederholt, daher hat OpenBot diesen Durchgang beendet. Sende die Nachricht erneut oder wähle ein anderes Modell.",
+  "error.agent.repeatedStepStopped":
+    "{provider} hat denselben Schritt viele Male wiederholt, daher hat OpenBot diesen Durchgang beendet. Sende die Nachricht erneut oder wähle ein anderes Modell.",
+  "error.agent.repetitionStopped":
+    "{provider} hat denselben Text immer wieder geschrieben, daher hat OpenBot diesen Durchgang beendet. Sende die Nachricht erneut oder wähle ein anderes Modell.",
+  "error.agent.answerCutOff":
+    "Der Agent hat angehalten, bevor er seine Antwort beendet hat, daher ist die Antwort nicht vollständig. Sende die Nachricht erneut.",
+  "error.agent.compactionConnectionLost":
+    "Die Verbindung brach ab, während der Agent seinen Kontext komprimierte. Daher wurde die Aufgabe angehalten. Prüfe deine Internetverbindung und sende dann eine Nachricht, um fortzufahren.",
+  "error.agent.compactionConnectionLostAddress":
+    "Die Verbindung brach ab, während der Agent seinen Kontext komprimierte. Daher wurde die Aufgabe angehalten. Prüfe deine Internetverbindung und ob {variable} unter Variablen in den {provider}-Einstellungen die API-Adresse deines Modelldienstes ist (oft mit /v1 am Ende). Sende dann eine Nachricht.",
+  "error.agent.compactionLoopStopped":
+    "{provider} hat den Kontext immer wieder komprimiert, und jedes Mal blieb er zu voll, um weiterzumachen. Daher hat OpenBot diesen Durchlauf angehalten. Wähle ein Modell mit einem größeren Kontextfenster. Wenn du oder der Agent geändert habt, wann {provider} komprimiert, mach diese Änderung rückgängig.",
+  "error.agent.compactionLoopFreshSession":
+    "{provider} hat den Kontext immer wieder komprimiert, und jedes Mal blieb er zu voll, um weiterzumachen. Daher hat OpenBot diesen Durchlauf angehalten. Deine nächste Nachricht startet in diesem Chat eine neue {provider}-Sitzung. Der Agent kann Details seiner bisherigen Arbeit vergessen, also wiederhole, was wichtig ist.",
+  "error.agent.compactionRepeatStopped":
+    "{provider} musste diesen Chat in einem Durchlauf immer wieder kürzen, weil eine Datei oder ein Werkzeugergebnis nicht in das Kontextfenster des Modells passt. OpenBot hat diesen Durchlauf angehalten. Bitte den Agenten, einen kleineren Teil der Datei zu lesen, oder wähle ein Modell mit einem größeren Kontextfenster.",
   "error.agent.selectedGone": "Der gewählte Agent existiert nicht mehr.",
   "error.agent.profileEndpointsChanged":
     "Die benutzerdefinierten Endpunkte wurden während der Erstellung geändert. Versuche es erneut.",
@@ -102,8 +176,22 @@ export const messages = {
   "error.agent.deletionBusy": "Der Agent wird bereits gelöscht.",
   "error.agent.stopBeforeDelete":
     "Stoppe den Agenten und storniere seine Nachrichten in der Warteschlange, bevor du ihn löschst.",
+  "error.agent.setupGuideProtected":
+    "Du kannst den OpenBot-Agenten ausblenden oder verschieben. Du kannst ihn nicht löschen.",
   "error.agent.deleteIncomplete":
     "Die Agentendaten konnten nicht vollständig entfernt werden. Versuche erneut, den Agenten zu löschen.",
+  "error.agent.deleteDataDamaged":
+    "Die OpenBot-Daten auf dem Computer, auf dem dieser Agent läuft, sind beschädigt. Deshalb konnte der Agent nicht gelöscht werden. Ein neuer Versuch hilft nicht. Einige Dateien dieses Agenten sind vielleicht schon entfernt. Bewahre eine Kopie des OpenBot-Datenordners auf diesem Computer auf.",
+  "error.agent.deleteRepairLater":
+    "Die OpenBot-Daten auf dem Computer, auf dem dieser Agent läuft, sind beschädigt, und OpenBot konnte sie jetzt nicht reparieren. Der Agent wurde nicht gelöscht, aber einige seiner Dateien sind vielleicht schon entfernt. Stelle sicher, dass der Computer freien Speicherplatz hat und nicht ausgelastet ist, und lösche den Agenten später erneut.",
+  "error.agent.deleteFolderInUse":
+    "Die Arbeit eines anderen Agenten nutzt noch den Ordner dieses Agenten. Lösche den Agenten erneut, wenn diese Arbeit endet, oder nach einem Neustart von OpenBot.",
+  "error.agent.deleteFolderLocked":
+    "Ein anderes Programm nutzt noch den Ordner dieses Agenten, zum Beispiel ein Programm, das der Agent gestartet hat. Schließe dieses Programm oder starte den Computer neu, auf dem dieser Agent läuft, und lösche den Agenten dann erneut.",
+  "error.agent.deleteFolderNoPermission":
+    "OpenBot hat keine Berechtigung, einige Dateien im Ordner dieses Agenten zu entfernen. Bitte den Administrator des Computers, auf dem dieser Agent läuft, sie zu entfernen, und lösche den Agenten dann erneut.",
+  "error.agent.deleteWhenFolderFree":
+    "Andere Arbeit in OpenBot nutzt noch den Ordner dieses Agenten. OpenBot löscht diesen Agenten, wenn diese Arbeit endet. Wenn OpenBot vorher beendet oder neu gestartet wird, lösche den Agenten erneut.",
   "error.agent.duplicationBusy": "Dieser Agent wird bereits dupliziert.",
   "error.agent.waitBeforeDuplicate":
     "Warte, bis der Agent fertig ist, und leere seine Warteschlange, bevor du ihn duplizierst.",
@@ -123,10 +211,17 @@ export const messages = {
     "Nur der Computer, auf dem der Agent läuft, kann diese Einstellung ändern.",
   "error.agent.sideQuestionBusy": "Es laufen zu viele Nebenfragen. Versuche es gleich noch einmal.",
   "error.agent.sideQuestionFailed": "Der Agent konnte die Nebenfrage nicht beantworten. Versuche es erneut.",
+  "error.agent.webSearchSignIn": "Die Websuche braucht eine Codex-Anmeldung mit einem ChatGPT-Konto.",
+  "error.agent.webSearchBusy": "Es laufen zu viele Suchen und Nebenfragen. Versuche es gleich noch einmal.",
+  "error.agent.webSearchFailed": "Die Websuche wurde nicht abgeschlossen. Versuche es erneut.",
   "error.agent.busyMessageModeLocalOnly":
     "Das Verhalten von Nachrichten während der Arbeit des Agenten kann nur auf dem Computer eingestellt werden, auf dem der Agent läuft.",
   "error.agent.backupModelsLocalOnly":
     "Ersatzmodelle können nur auf dem Computer eingestellt werden, auf dem der Agent läuft.",
+  "error.agent.backupModelsAtLimit":
+    "Kein Ersatzmodell kann jetzt übernehmen: Jedes hat sein Nutzungslimit erreicht oder ist vor Kurzem fehlgeschlagen. Modelle eines Kontos können sich ein Limit teilen. Um jetzt weiterzumachen, füge ein Ersatzmodell eines anderen Anbieters oder Kontos hinzu, oder warte auf das Zurücksetzen.",
+  "error.agent.backupModelsWorkspaceOnly":
+    "Kein Ersatzmodell kann übernehmen: Unter Windows und Linux laufen die Ersatzmodelle dieses Agenten nicht mit „Nur Arbeitsbereich“. Stelle in den Agenteneinstellungen „Zugriff“ auf „Voller Zugriff“, füge ein Ersatzmodell von Claude oder ChatGPT hinzu, oder warte auf das Zurücksetzen.",
   "error.agent.taskLimitLocalOnly":
     "Das Aufgabenlimit lässt sich nur auf dem Computer festlegen, auf dem der Agent läuft.",
   "error.agent.localScriptsOff": "Dieser Agent erlaubt keine lokalen Skripte.",
@@ -144,8 +239,23 @@ export const messages = {
     "Dieser Server hat wenig freien Arbeitsspeicher. Deine Nachricht wartet in der Warteschlange und startet, wenn Speicher frei ist.",
   "error.agent.workspaceOnlyToolMissing":
     "„Nur Arbeitsbereich“ benötigt {tool}, das OpenBot nicht gefunden hat. Installiere es oder wähle „Voller Zugriff“ in den Agenteneinstellungen.",
+  "error.agent.codexSandboxUnavailable":
+    "„Nur Arbeitsbereich“ braucht die Codex-Sandbox, die Codex auf diesem Computer nicht starten kann. Deshalb schlagen die Befehle des Agenten fehl. Wähle „Erst fragen“ oder „Voller Zugriff“ in den Agenteneinstellungen.",
+  "error.agent.codexSandboxFolderRefused":
+    "„Nur Arbeitsbereich“ kann den Ordner „{folder}“ nicht nutzen: Windows ließ Codex ihn nicht schützen. OpenBot hat ihn ausgelassen: Sende deine Nachricht erneut. Damit der Agent dort Dateien ändern kann, wähle „Erst fragen“ oder „Voller Zugriff“ in den Agenteneinstellungen.",
+  "error.agent.codexSandboxFoldersFailed":
+    "„Nur Arbeitsbereich“ konnte die Ordner dieses Agenten nicht vorbereiten. Deshalb schlagen seine Befehle fehl. Entferne in den Agenteneinstellungen Ordner, die nicht auf der Festplatte dieses Computers liegen, oder wähle „Erst fragen“ oder „Voller Zugriff“.",
+  "error.agent.codexSandboxLinkRefused":
+    "„Nur Arbeitsbereich“ kann einen Ordner dieses Agenten nicht nutzen, weil sein Pfad über eine Verknüpfung führt, die ein Agent mit „Nur Arbeitsbereich“ ändern kann. Entferne die Verknüpfung oder wähle „Erst fragen“ oder „Voller Zugriff“ in den Agenteneinstellungen.",
   "error.agent.claudeSandboxUnavailable":
     "„Nur Arbeitsbereich“ braucht die Claude-Sandbox, die Claude auf diesem Computer nicht starten kann: {reason}. Wähle „Voller Zugriff“ oder einen anderen Anbieter in den Agenteneinstellungen.",
+  "error.agent.claudeNoSandbox":
+    "Claude kann auf diesem Computer keine Sandbox nutzen, daher funktioniert „Nur Arbeitsbereich“ damit nicht. Wähle „Voller Zugriff“ oder einen anderen Anbieter in den Agenteneinstellungen.",
+  "error.agent.claudeSandboxBlocked":
+    "„Nur Arbeitsbereich“ braucht die Claude-Sandbox, die Claude auf diesem Computer nicht starten kann. Deshalb schlagen die Befehle des Agenten fehl. Wähle „Voller Zugriff“ oder einen anderen Anbieter in den Agenteneinstellungen.",
+  "error.agent.claudeModelRestricted": "Deine Organisation erlaubt {requested} nicht, daher nutzt Claude {effective}.",
+  "error.agent.claudeSkillsBlocked":
+    "Die Claude-Einstellungen deiner Organisation erlauben diesem Agenten auf diesem Computer keine Fähigkeiten. Der Agent kann weiter chatten und seine anderen Werkzeuge nutzen.",
   "error.agent.screenCaptureOff":
     "Die Bildschirmaufnahme ist für diesen Agenten deaktiviert. Der Benutzer kann die Computersteuerung in den Agenteneinstellungen aktivieren.",
   "error.agent.screenCaptureUnavailable": "Die Bildschirmaufnahme ist auf diesem Computer nicht verfügbar.",
@@ -153,6 +263,11 @@ export const messages = {
     "Die Bildschirmaufnahme funktioniert nicht in einer Slack-, Discord- oder Telegram-Unterhaltung, da andere Personen ihre Dateien erhalten.",
   "error.agent.screenCaptureDeclined":
     "Der Benutzer hat diese Bildschirmaufnahme nicht erlaubt. Es wurde nichts aufgenommen.",
+  "error.agent.creditMediaDeclined":
+    "Der Benutzer hat diese Erstellung nicht erlaubt. Es wurden keine Credits verbraucht.",
+  "error.agent.creditMediaNotSaved": "Die Datei wurde erstellt, aber OpenBot konnte sie nicht im Chat speichern.",
+  "error.agent.mcpToolDeclined":
+    "Der Benutzer hat diesen MCP-Toolaufruf nicht erlaubt. Das Tool wurde nicht ausgeführt.",
   "error.agent.screenCaptureWindowMissing":
     "Dieses Fenster ist gerade nicht geöffnet. Rufe list_capture_sources auf, um die aktuellen Fenster-IDs zu erhalten.",
   "error.agent.screenCaptureDisplayMissing":
@@ -161,7 +276,18 @@ export const messages = {
     "Der Bereich liegt nicht innerhalb eines Bildschirms. Verwende Desktop-Punkte innerhalb der Grenzen eines Bildschirms aus list_capture_sources.",
   "error.agent.screenCapturePermissionMissing":
     "OpenBot hat keine Berechtigung zur Bildschirmaufnahme. Bitte den Benutzer, Systemeinstellungen → Datenschutz & Sicherheit → Bildschirm- & Systemaudioaufnahme zu öffnen, OpenBot zu aktivieren und OpenBot dann zu beenden und neu zu öffnen.",
+  "error.agent.screenCaptureListPermission":
+    "OpenBot hat noch keine Berechtigung zur Bildschirmaufnahme und kann die Fenster daher nicht auflisten. Um einen Bildschirm aufzunehmen, rufe capture_screen mit target screen auf. Der Benutzer erlaubt die Aufnahme zuerst, danach kann macOS den Benutzer um die Berechtigung bitten.",
   "error.agent.screenCaptureEmptyWindows":
     "Windows hat ein leeres Bild geliefert. Bitte den Benutzer, den Computer zu entsperren und geschützte Inhalte zu schließen. Auch eine Richtlinie der Organisation kann die Bildschirmaufnahme verhindern.",
   "error.agent.screenCaptureFailed": "Die Bildschirmaufnahme ist fehlgeschlagen. Versuche es erneut.",
+  "error.agent.screenCaptureDenied":
+    "Dein Desktop hat OpenBot kein Bildschirmfoto erlaubt. Erlaube Bildschirmfotos für OpenBot in den Datenschutzeinstellungen deines Desktops und versuche es dann erneut.",
+  "error.agent.screenCaptureMonitorUnknown":
+    "OpenBot kann nicht erkennen, welchen Monitor das System aufgenommen hat. Hänge stattdessen einen Screenshot an den Chat an.",
+  "error.agent.terminalNoAgent": "Der Ordner dieses Agenten ist nicht auf diesem Computer.",
+  "error.agent.terminalFailed": "Das Terminal konnte nicht starten.",
+  "error.agent.retryUnavailable": "Dieser Durchgang kann jetzt nicht wiederholt werden.",
+  "error.agent.retryModelUnavailable": "Dieses Modell ist für diesen Agenten gerade nicht verfügbar.",
+  "error.agent.memorySourceAccount": "Melde dich zuerst für diesen Agenten bei der Gedächtnis-App an.",
 } as const satisfies PartialTranslation<typeof source>;

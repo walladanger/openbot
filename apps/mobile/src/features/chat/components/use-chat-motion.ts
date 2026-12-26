@@ -1,3 +1,4 @@
+import { useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
 import type { AnchoredEndSpaceConfig, LegendListRef } from "@legendapp/list/react-native";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Keyboard, type LayoutChangeEvent, type NativeScrollEvent } from "react-native";
@@ -13,46 +14,79 @@ import {
   withTiming,
 } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
+import { perfMarks } from "@/features/screen-metrics/perf-marks";
+import { clearChartTooltips } from "@/shared/components/chart-view";
 import { useReducedMotion } from "@/shared/lib/motion";
 import { isAndroid } from "@/shared/lib/platform";
 import { chatContentIsVisible } from "../model/chat-layout";
 
-/** The space under each row of the list. */
 export const CHAT_ROW_GAP = 10;
-/** A message from search opens this far under the header. */
 const FOCUS_GAP = 12;
-/** On Android the chat takes the latest message this many frames after the last row has its size. */
+const FOCUS_PLACE_ATTEMPTS = 6;
+const FOCUS_PLACE_TOLERANCE = 1;
+
+function afterLayout(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+}
 const ANDROID_PLACE_FRAMES = 2;
-/** The longest wait on Android before the chat takes the latest message, also without a measured row. */
 const ANDROID_PLACE_TIMEOUT_MS = 250;
-/** How long the list keeps the latest message in view after the chat has its rows and its latest page. */
 const OPENING_FOLLOW_MS = 600;
+const LANDED_DISTANCE = 2;
+const SCROLL_END_MARGIN = 16;
+const LANDING_FALLBACK_MS = 1000;
+const SEND_SETTLE_FALLBACK_MS = 1000;
+const ARRIVAL_MEASURE_FRAMES = 30;
 
 type AnchorReadyInfo = Parameters<NonNullable<AnchoredEndSpaceConfig["onReady"]>>[0];
+
+function useChatVisibility(initial: boolean) {
+  const [visible, setVisible] = useState(initial);
+  const latest = useRef(initial);
+  const timeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancel = useCallback(() => {
+    if (timeout.current !== null) clearTimeout(timeout.current);
+    timeout.current = null;
+  }, []);
+  useEffect(() => cancel, [cancel]);
+  const update = useCallback(
+    (next: boolean) => {
+      cancel();
+      const commit = () => {
+        timeout.current = null;
+        latest.current = next;
+        setVisible(next);
+      };
+      if (next) commit();
+      else timeout.current = setTimeout(commit, 250);
+    },
+    [cancel],
+  );
+  return { visible, latest, update };
+}
 
 export function useChatMotion(
   header: number,
   keyboardOffset: number,
   ready: boolean,
-  /** The list has rows. Rows that come into an empty list get a new first position. */
   hasRows: boolean,
   lastUserId: string | null,
   requiredInputId: string | null = null,
-  /** The chat opens at a message from search: do not move to the latest message while it loads. */
   holdOpening = false,
-  /** The chat shows the messages that the phone kept, and reads the latest page of the host. */
   catchingUp = false,
 ) {
   const listRef = useRef<LegendListRef>(null);
   const reducedMotion = useReducedMotion();
   const keyboardHeight = useSharedValue(0);
-  // 0 while the keyboard is down, 1 while it is fully up, and every value
-  // between during an interactive dismissal. The composer reads this to size
-  // itself, so a swipe drives the shape change frame by frame.
   const keyboardProgress = useSharedValue(0);
   const keyboardDismissed = useSharedValue(false);
-  // Track opening and interactive frames. Once dismissal starts, finish the
-  // return independently so a missing completion cannot retain keyboard space.
+  const keyboardFreeze = useSharedValue(false);
+  const sendClosesKeyboard = useRef(false);
+  const { scrollMessageToEnd } = useKeyboardScrollToEnd({ freeze: keyboardFreeze, listRef });
+  const releaseSendFreeze = useCallback(() => {
+    if (!sendClosesKeyboard.current) return;
+    sendClosesKeyboard.current = false;
+    keyboardFreeze.set(false);
+  }, [keyboardFreeze]);
   useKeyboardHandler(
     {
       onStart: (event) => {
@@ -61,10 +95,8 @@ export function useChatMotion(
           cancelAnimation(keyboardHeight);
           cancelAnimation(keyboardProgress);
           keyboardDismissed.set(false);
+          if (keyboardFreeze.get()) scheduleOnRN(releaseSendFreeze);
         } else {
-          // Complete the return from the destination event. An interrupted iOS
-          // dismissal can omit its final frame; subsequent drag frames must not
-          // cancel this animation and leave the composer above an absent keyboard.
           keyboardDismissed.set(true);
           const timing = {
             duration: Math.max(0, event.duration),
@@ -99,10 +131,9 @@ export function useChatMotion(
         }
       },
     },
-    [keyboardHeight, keyboardProgress, keyboardDismissed],
+    [keyboardHeight, keyboardProgress, keyboardDismissed, keyboardFreeze, releaseSendFreeze],
   );
   useEffect(() => {
-    // A native picker or interrupted dismissal can omit the controller's final frame.
     const subscription = Keyboard.addListener("keyboardDidHide", () => {
       keyboardDismissed.set(true);
       keyboardHeight.set(0);
@@ -116,72 +147,112 @@ export function useChatMotion(
   const composerHeight = useSharedValue(0);
   const viewport = useSharedValue(0);
   const content = useSharedValue(0);
-  // The list writes its scroll position here on the UI thread, so scrolling runs no JavaScript here.
   const scrollOffset = useSharedValue(0);
+  const dragging = useSharedValue(false);
+  const atEnd = useSharedValue(false);
   const lowestOffset = useSharedValue(0);
   const scrolledUp = useSharedValue(false);
   const firstOffset = useSharedValue(0);
   const firstOpacity = useSharedValue(1);
   const responseOpacity = useSharedValue(1);
   const revealed = useSharedValue(false);
-  const [atLatest, setAtLatest] = useState(false);
-  const atLatestNow = useRef(false);
-  // The opening position is not the user's choice. Until the user drags the
-  // list, the whole chat counts as seen, wherever the list lands.
+  const endSpace = useSharedValue(0);
+  const { visible: atLatest, latest: atLatestNow, update: updateAtLatest } = useChatVisibility(false);
+  const { visible: atScrollEnd, latest: atScrollEndNow, update: reportEnd } = useChatVisibility(true);
+  const [sendLanding, setSendLanding] = useState(false);
+  const landingSend = useRef(0);
+  const landedSend = useRef(0);
   const [userScrolled, setUserScrolled] = useState(false);
   const [historyVisible, setHistoryVisible] = useState(false);
   const [responseVisible, setResponseVisible] = useState(true);
+  const [sendSettling, setSendSettling] = useState(false);
   const pending = useRef<{ baseline: string | null; first: boolean; fromLatest: boolean } | null>(null);
   const followLatest = useRef(true);
   const [keyboardLiftBehavior, setKeyboardLiftBehavior] = useState<"whenAtEnd" | "never">("whenAtEnd");
-  // Counts the returns to the latest messages from a window around a searched message.
   const [latestGeneration, setLatestGeneration] = useState(0);
   const lastRequiredInputId = useRef(requiredInputId);
   const requiredInputFrame = useRef<number | null>(null);
   const sendScrollFrame = useRef<number | null>(null);
+  const arrivalFrame = useRef<number | null>(null);
+  const arrivalScroll = useRef<Promise<void> | null>(null);
   const measurements = useRef({ viewport: 0, content: 0, composer: 0 });
-  // Whether the list had rows when it last finished its first position. Null until it does once.
   const [placedWithRows, setPlacedWithRows] = useState<boolean | null>(null);
-  // Rows that come into an empty list get a new first position, so the list waits for it. An empty
-  // list has no position to wait for, and Legend List calls `onReady` only after it lays out a row.
   const listPlaced = !hasRows || placedWithRows === true;
   const shown = useRef(false);
-  // While the chat opens, the list keeps the latest message in view: older rows come above the
-  // first rows and get their sizes, and the latest page can add messages after the kept ones.
   const [openingFollow, setOpeningFollow] = useState(!holdOpening);
+  const [pinnedToLatest, setPinnedToLatest] = useState(false);
   const heldOpening = useRef(holdOpening);
   const current = useRef({ lastUserId });
   current.current = { lastUserId };
 
   const finishFirstMessage = useCallback(() => setResponseVisible(true), []);
-  const updateAtLatest = useCallback((visible: boolean) => {
-    atLatestNow.current = visible;
-    setAtLatest(visible);
-  }, []);
   const reveal = useCallback(() => {
     if (shown.current) return;
     shown.current = true;
     revealed.set(true);
     setHistoryVisible(true);
   }, [revealed]);
-  /** The list finished the first position of its rows. */
-  const onListReady = useCallback((withRows: boolean) => setPlacedWithRows(withRows), []);
+  const onListReady = useCallback((withRows: boolean) => {
+    perfMarks.stage(withRows ? "list-ready" : "list-empty");
+    setPlacedWithRows(withRows);
+  }, []);
+  useEffect(() => perfMarks.stage("mounted"), []);
+  useEffect(() => {
+    if (ready) perfMarks.stage("ready");
+  }, [ready]);
+  useEffect(() => {
+    if (hasRows) perfMarks.stage("has-rows");
+  }, [hasRows]);
+  const onEndSpaceChange = useCallback((size: number) => endSpace.set(size), [endSpace]);
+  const updateAtScrollEnd = useCallback(
+    (atEnd: boolean) => {
+      reportEnd(atEnd);
+      if (atEnd && landedSend.current === landingSend.current) setSendLanding(false);
+    },
+    [reportEnd],
+  );
 
-  // The list shows once it has its place at the latest message. A message from search shows it itself.
   useLayoutEffect(() => {
-    // The hold stays recorded until the list shows: it can end while the history still loads.
     if (holdOpening) heldOpening.current = true;
     if (shown.current || !listPlaced || !ready || holdOpening) return;
     const held = heldOpening.current;
     heldOpening.current = false;
-    // The message from search did not open the chat, and the list did not take the end while it waited.
-    if (held) void (listRef.current?.scrollToEnd({ animated: false }) ?? Promise.resolve()).then(reveal, reveal);
-    else reveal();
-  }, [listPlaced, ready, holdOpening, reveal]);
-  // Android moves the list to the latest message with a native scroll, and Legend List can wait for
-  // seconds for that scroll to report before it calls `onReady`. Once the last row has its size,
-  // the chat takes the end itself: this ends the wait, and the list calls `onReady`. iOS places the
-  // list without a native scroll, so it keeps the wait.
+    if (held) {
+      void (listRef.current?.scrollToEnd({ animated: false }) ?? Promise.resolve()).then(reveal, reveal);
+      return;
+    }
+    if (!hasRows) {
+      reveal();
+      return;
+    }
+    perfMarks.stage("landing");
+    const started = Date.now();
+    const landed = () => {
+      const state = listRef.current?.getState();
+      return !state || state.distanceFromEnd <= LANDED_DISTANCE || Date.now() - started >= LANDING_FALLBACK_MS;
+    };
+    if (landed()) {
+      reveal();
+      return;
+    }
+    let frame = requestAnimationFrame(function land() {
+      if (shown.current) return;
+      if (landed()) reveal();
+      else frame = requestAnimationFrame(land);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [listPlaced, ready, holdOpening, hasRows, reveal]);
+  useEffect(() => {
+    if (historyVisible && hasRows) perfMarks.historyShown();
+  }, [historyVisible, hasRows]);
+  useEffect(() => {
+    if (!sendSettling) return;
+    const timer = setTimeout(() => {
+      setSendSettling(false);
+      releaseSendFreeze();
+    }, SEND_SETTLE_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [sendSettling, releaseSendFreeze]);
   useEffect(() => {
     if (!isAndroid || shown.current || !hasRows || placedWithRows === true || !ready || holdOpening) return;
     const started = Date.now();
@@ -190,11 +261,8 @@ export function useChatMotion(
       const list = listRef.current;
       const state = list?.getState();
       const last = state ? state.data.length - 1 : -1;
-      // The size of a row is unset until the list has measured it.
       if (state && last >= 0 && state.sizeAtIndex(last) > 0) measuredFrames += 1;
       if (list && (measuredFrames > ANDROID_PLACE_FRAMES || Date.now() - started >= ANDROID_PLACE_TIMEOUT_MS)) {
-        // The list calls `onReady` when this ends its wait. The end of the scroll places the list
-        // also if it had no wait left to end.
         void list.scrollToEnd({ animated: false }).then(() => setPlacedWithRows(true));
         return;
       }
@@ -209,7 +277,6 @@ export function useChatMotion(
   }, [openingFollow, ready, catchingUp]);
   useLayoutEffect(() => {
     if (requiredInputId !== lastRequiredInputId.current && requiredInputId && followLatest.current && shown.current) {
-      // The question row renders in this commit; its size is known from the next frame.
       if (requiredInputFrame.current !== null) cancelAnimationFrame(requiredInputFrame.current);
       requiredInputFrame.current = requestAnimationFrame(() => {
         requiredInputFrame.current = null;
@@ -222,6 +289,7 @@ export function useChatMotion(
     () => () => {
       if (requiredInputFrame.current !== null) cancelAnimationFrame(requiredInputFrame.current);
       if (sendScrollFrame.current !== null) cancelAnimationFrame(sendScrollFrame.current);
+      if (arrivalFrame.current !== null) cancelAnimationFrame(arrivalFrame.current);
     },
     [],
   );
@@ -248,36 +316,44 @@ export function useChatMotion(
     },
     [composerHeight],
   );
-  /**
-   * The rows from the latest user message to the end have their sizes, so the blank space under that
-   * message is known. A sent message now moves to the top of the chat.
-   */
   const onAnchorReady = useCallback(
-    (info: AnchorReadyInfo) => {
+    (info: AnchorReadyInfo, anchorMaxSize?: number) => {
       const send = pending.current;
       const list = listRef.current;
       if (!send || !list || info.anchorKey === undefined || info.anchorKey === send.baseline) return;
       pending.current = null;
+      setSendSettling(false);
       reveal();
-      // From older messages the list jumps: a long animated scroll would render every row on the way.
       const animated = !send.first && send.fromLatest && !reducedMotion;
+      const landing = landingSend.current;
+      const landed = () => {
+        landedSend.current = landing;
+        if (atScrollEndNow.current && landingSend.current === landing) setSendLanding(false);
+      };
       if (sendScrollFrame.current !== null) cancelAnimationFrame(sendScrollFrame.current);
+      const scrollToEnd = (scrollAnimated: boolean) => {
+        const closesKeyboard = sendClosesKeyboard.current;
+        sendClosesKeyboard.current = false;
+        return closesKeyboard
+          ? scrollMessageToEnd({ animated: scrollAnimated, closeKeyboard: true })
+          : (listRef.current?.scrollToEnd({ animated: scrollAnimated }) ?? Promise.resolve());
+      };
       if (animated) {
         sendScrollFrame.current = requestAnimationFrame(() => {
           sendScrollFrame.current = requestAnimationFrame(() => {
             sendScrollFrame.current = null;
-            void listRef.current?.scrollToEnd({ animated: true });
+            void scrollToEnd(true).then(landed);
           });
         });
       } else {
         sendScrollFrame.current = null;
-        void list.scrollToEnd({ animated: false });
+        void scrollToEnd(false).then(landed);
       }
       if (!send.first || info.anchorIndex === undefined) return;
       const m = measurements.current;
       const lift = Math.max(0, keyboardHeight.get() - keyboardOffset);
-      const userHeight = Math.max(0, list.getState().sizeAtIndex(info.anchorIndex) - CHAT_ROW_GAP);
-      // The first message rises from the composer to its place under the header.
+      const rowHeight = list.getState().sizeAtIndex(info.anchorIndex);
+      const userHeight = Math.max(0, Math.min(rowHeight, anchorMaxSize ?? rowHeight) - CHAT_ROW_GAP);
       firstOffset.set(Math.max(0, m.viewport - lift - m.composer - header - userHeight));
       firstOpacity.set(withTiming(1, { duration: 200, reduceMotion: ReduceMotion.System }));
       firstOffset.set(
@@ -289,6 +365,7 @@ export function useChatMotion(
       );
     },
     [
+      atScrollEndNow,
       finishFirstMessage,
       firstOffset,
       firstOpacity,
@@ -298,27 +375,41 @@ export function useChatMotion(
       reducedMotion,
       responseOpacity,
       reveal,
+      scrollMessageToEnd,
     ],
   );
 
+  const composerSpace = () => {
+    "worklet";
+    const height = composerHeight.get();
+    if (keyboardDismissed.get()) return height;
+    const lift = keyboardHeight.get() - keyboardOffset;
+    return lift > 0 ? height + lift : height;
+  };
+  useAnimatedReaction(
+    () => revealed.get() && chatContentIsVisible(content.get(), viewport.get(), scrollOffset.get(), composerSpace()),
+    (visible, previous) => {
+      if (visible !== previous) scheduleOnRN(updateAtLatest, visible);
+    },
+  );
   useAnimatedReaction(
     () =>
-      revealed.get() &&
+      !revealed.get() ||
       chatContentIsVisible(
         content.get(),
         viewport.get(),
         scrollOffset.get(),
-        composerHeight.get() + Math.max(0, keyboardHeight.get() - keyboardOffset),
+        Math.max(endSpace.get(), composerSpace()),
+        SCROLL_END_MARGIN,
       ),
-    (visible, previous) => {
-      if (visible !== previous) scheduleOnRN(updateAtLatest, visible);
+    (atEnd, previous) => {
+      if (atEnd !== previous) scheduleOnRN(updateAtScrollEnd, atEnd);
     },
   );
   useAnimatedReaction(
     () => scrollOffset.get(),
     (y) => {
       if (!revealed.get() || scrolledUp.get()) return;
-      // A status-bar tap or an assistive scroll moves the list up without a drag.
       lowestOffset.set(Math.max(lowestOffset.get(), y));
       if (y >= lowestOffset.get() - 24) return;
       scrolledUp.set(true);
@@ -335,21 +426,33 @@ export function useChatMotion(
   const responseStyle = useAnimatedStyle(() => ({ opacity: responseOpacity.get() }));
 
   const beginSend = useCallback(() => {
-    // A sent message takes its own place in the list.
     setOpeningFollow(false);
+    setPinnedToLatest(false);
     followLatest.current = true;
     setKeyboardLiftBehavior("whenAtEnd");
     const baseline = current.current.lastUserId;
     const first = baseline === null;
     pending.current = { baseline, first, fromLatest: atLatestNow.current };
+    setSendSettling(true);
+    landingSend.current += 1;
+    setSendLanding(true);
     if (first) {
       firstOpacity.set(0);
       responseOpacity.set(0);
       setResponseVisible(false);
     }
-  }, [firstOpacity, responseOpacity]);
+  }, [atLatestNow, firstOpacity, responseOpacity]);
+  const beginSendClosingKeyboard = useCallback(() => {
+    beginSend();
+    if (keyboardHeight.get() <= keyboardOffset || keyboardDismissed.get()) return;
+    sendClosesKeyboard.current = true;
+    keyboardFreeze.set(true);
+  }, [beginSend, keyboardHeight, keyboardOffset, keyboardDismissed, keyboardFreeze]);
   const cancelSend = useCallback(() => {
     pending.current = null;
+    releaseSendFreeze();
+    setSendSettling(false);
+    setSendLanding(false);
     if (sendScrollFrame.current !== null) cancelAnimationFrame(sendScrollFrame.current);
     sendScrollFrame.current = null;
     cancelAnimation(firstOffset);
@@ -357,81 +460,154 @@ export function useChatMotion(
     firstOpacity.set(1);
     responseOpacity.set(1);
     setResponseVisible(true);
-  }, [firstOffset, firstOpacity, responseOpacity]);
-  /** The reader, not the chat, now chooses the position. */
+  }, [firstOffset, firstOpacity, responseOpacity, releaseSendFreeze]);
   const leaveLatest = useCallback(() => {
     setUserScrolled(true);
+    setPinnedToLatest(false);
     followLatest.current = false;
     setKeyboardLiftBehavior("never");
   }, []);
-  const onScrollBeginDrag = useCallback(() => {
-    // A drag is the reader's choice. A move of the list while rows get their sizes is not.
-    setOpeningFollow(false);
-    leaveLatest();
-    reveal();
-    cancelSend();
-  }, [leaveLatest, reveal, cancelSend]);
-  /** Opens the chat with row `index` under the header, instead of at the latest message. */
-  const openAt = useCallback(
-    (index: number): Promise<void> => {
-      leaveLatest();
-      const scrolled = listRef.current?.scrollToIndex({ index, viewOffset: header + FOCUS_GAP, animated: false });
-      return (scrolled ?? Promise.resolve()).then(reveal, reveal);
-    },
-    [leaveLatest, header, reveal],
-  );
-  /** Positions the chat at the latest message again, after the latest page replaces a window around a searched message. */
-  const returnToLatest = useCallback(() => {
-    followLatest.current = true;
-    setKeyboardLiftBehavior("whenAtEnd");
-    setLatestGeneration((generation) => generation + 1);
-  }, []);
-  const onScrollEndDrag = useCallback(
-    (event: { nativeEvent: Pick<NativeScrollEvent, "contentOffset"> }) => {
-      // Only a user scroll can resume following. Keyboard dismissal can make the
-      // reply visible without the user choosing to return to it.
+  const followFrom = useCallback(
+    (scrollY: number) => {
       const m = measurements.current;
       followLatest.current = chatContentIsVisible(
         m.content,
         m.viewport,
-        event.nativeEvent.contentOffset.y,
+        scrollY,
         m.composer + Math.max(0, keyboardHeight.get() - keyboardOffset),
       );
       setKeyboardLiftBehavior(followLatest.current ? "whenAtEnd" : "never");
     },
     [keyboardHeight, keyboardOffset],
   );
+  const drags = useRef(0);
+  const onScrollBeginDrag = useCallback(() => {
+    clearChartTooltips();
+    drags.current += 1;
+    dragging.set(true);
+    setOpeningFollow(false);
+    leaveLatest();
+    reveal();
+    cancelSend();
+  }, [leaveLatest, reveal, cancelSend, dragging]);
+  const openAt = useCallback(
+    async (index: number, unread = false): Promise<void> => {
+      if (unread) followLatest.current = false;
+      else leaveLatest();
+      const startDrags = drags.current;
+      let shown: number | null = null;
+      try {
+        for (let attempt = 0; attempt < FOCUS_PLACE_ATTEMPTS; attempt += 1) {
+          const list = listRef.current;
+          if (!list || drags.current !== startDrags) break;
+          await list.scrollToIndex({ index, viewOffset: header + FOCUS_GAP, animated: false });
+          await afterLayout();
+          const state = listRef.current?.getState();
+          if (!state) break;
+          const next = state.positionAtIndex(index) - state.scroll;
+          if (shown !== null && Math.abs(next - shown) <= FOCUS_PLACE_TOLERANCE) break;
+          shown = next;
+        }
+      } catch {}
+      reveal();
+      const state = unread && drags.current === startDrags ? listRef.current?.getState() : undefined;
+      if (state) followFrom(state.scroll);
+    },
+    [leaveLatest, header, reveal, followFrom],
+  );
+  const returnToLatest = useCallback((pin = false) => {
+    followLatest.current = true;
+    setPinnedToLatest(pin);
+    setKeyboardLiftBehavior("whenAtEnd");
+    setLatestGeneration((generation) => generation + 1);
+  }, []);
+  const onScrollEndDrag = useCallback(
+    (event: { nativeEvent: Pick<NativeScrollEvent, "contentOffset"> }) => {
+      dragging.set(false);
+      followFrom(event.nativeEvent.contentOffset.y);
+    },
+    [followFrom, dragging],
+  );
   const scrollToLatest = useCallback(() => {
     followLatest.current = true;
     setKeyboardLiftBehavior("whenAtEnd");
     void listRef.current?.scrollToEnd({ animated: !reducedMotion });
   }, [reducedMotion]);
+  const pinToLatest = useCallback(() => {
+    setPinnedToLatest(true);
+    scrollToLatest();
+  }, [scrollToLatest]);
+  const followArrival = useCallback(
+    (firstNewId: string, afterOwnMessage: boolean) => {
+      if (arrivalFrame.current !== null) return;
+      const following = atLatestNow.current || arrivalScroll.current !== null;
+      if (!shown.current || pending.current || !followLatest.current || !following) return;
+      const startDrags = drags.current;
+      let frames = 0;
+      arrivalFrame.current = requestAnimationFrame(function place() {
+        arrivalFrame.current = null;
+        const list = listRef.current;
+        const state = list?.getState();
+        if (!list || !state || pending.current || !followLatest.current || drags.current !== startDrags) return;
+        const index = state.indexByKey(firstNewId);
+        if (index === undefined) return;
+        const arrivedSizes = state.data
+          .slice(index)
+          .map((_row, offset): number | undefined => state.sizeAtIndex(index + offset));
+        const measured = arrivedSizes.every((size) => size !== undefined);
+        frames += 1;
+        if (!measured && frames < ARRIVAL_MEASURE_FRAMES) {
+          arrivalFrame.current = requestAnimationFrame(place);
+          return;
+        }
+        const arrived = measured
+          ? arrivedSizes.reduce<number>((total, size) => total + (size ?? 0), 0)
+          : Number.POSITIVE_INFINITY;
+        const m = measurements.current;
+        const room = m.viewport - header - m.composer - Math.max(0, keyboardHeight.get() - keyboardOffset);
+        const animated = !reducedMotion;
+        if (arrived <= room) {
+          const scroll = list.scrollToEnd({ animated });
+          arrivalScroll.current = scroll;
+          const settle = () => {
+            if (arrivalScroll.current === scroll) arrivalScroll.current = null;
+          };
+          void scroll.then(settle, settle);
+        } else if (!afterOwnMessage) void list.scrollToIndex({ index, viewOffset: header + FOCUS_GAP, animated });
+      });
+    },
+    [atLatestNow, header, keyboardHeight, keyboardOffset, reducedMotion],
+  );
 
   return useMemo(
     () => ({
       listRef,
       listPlaced,
-      /** While a message from search opens the chat, the list does not take the latest message. */
       startsAtEnd: !holdOpening,
       atLatest,
+      atBottom: atScrollEnd || ((sendLanding || !userScrolled) && atLatest),
       userScrolled,
       historyVisible,
       responseVisible,
+      sendSettling,
       composerHeight,
       composerStyle,
       keyboardHeight,
       keyboardProgress,
+      keyboardFreeze,
       keyboardLiftBehavior,
-      /**
-       * The list keeps the latest message in view. A question waits for the reader at the end of the
-       * chat while it grows, and an opening chat stays at the latest message until the reader drags.
-       */
-      followsEnd: (requiredInputId !== null && keyboardLiftBehavior === "whenAtEnd") || (openingFollow && !holdOpening),
+      followsEnd:
+        (requiredInputId !== null && keyboardLiftBehavior === "whenAtEnd") ||
+        (openingFollow && !holdOpening) ||
+        pinnedToLatest,
       scrollOffset,
+      dragging,
+      atEnd,
       historyStyle,
       firstMessageStyle,
       responseStyle,
       onListReady,
+      onEndSpaceChange,
       onAnchorReady,
       onViewportLayout,
       onContentSizeChange,
@@ -439,8 +615,11 @@ export function useChatMotion(
       onScrollBeginDrag,
       onScrollEndDrag,
       beginSend,
+      beginSendClosingKeyboard,
       cancelSend,
       scrollToLatest,
+      pinToLatest,
+      followArrival,
       openAt,
       returnToLatest,
       latestGeneration,
@@ -449,21 +628,29 @@ export function useChatMotion(
       listPlaced,
       holdOpening,
       atLatest,
+      atScrollEnd,
+      sendLanding,
       userScrolled,
       historyVisible,
       responseVisible,
+      sendSettling,
       composerHeight,
       composerStyle,
       keyboardHeight,
       keyboardProgress,
+      keyboardFreeze,
       keyboardLiftBehavior,
       requiredInputId,
       openingFollow,
+      pinnedToLatest,
       scrollOffset,
+      dragging,
+      atEnd,
       historyStyle,
       firstMessageStyle,
       responseStyle,
       onListReady,
+      onEndSpaceChange,
       onAnchorReady,
       onViewportLayout,
       onContentSizeChange,
@@ -471,8 +658,11 @@ export function useChatMotion(
       onScrollBeginDrag,
       onScrollEndDrag,
       beginSend,
+      beginSendClosingKeyboard,
       cancelSend,
       scrollToLatest,
+      pinToLatest,
+      followArrival,
       openAt,
       returnToLatest,
       latestGeneration,

@@ -1,22 +1,24 @@
 import type { OpenBotDesktopApi } from "@openbot/contracts/ipc";
+import type { CompanySignInCalls } from "./features/servers/ServerCompanySignInSection";
 
-/**
- * What the app shell and the cross-domain root modules reach in main, plus the shell actions
- * (`openUrl`, `openExternal`) that several domains share.
- */
 export interface AppPort {
   getAppInfo: OpenBotDesktopApi["getAppInfo"];
   getAppAppearancePreference: OpenBotDesktopApi["getAppAppearancePreference"];
   getAppInterfaceSizePreference: OpenBotDesktopApi["getAppInterfaceSizePreference"];
   getAppLanguagePreference: OpenBotDesktopApi["getAppLanguagePreference"];
   getAppLogoColorPreference: OpenBotDesktopApi["getAppLogoColorPreference"];
+  listInstalledFonts: OpenBotDesktopApi["listInstalledFonts"];
   onAppAppearancePreference: OpenBotDesktopApi["onAppAppearancePreference"];
   onAppInterfaceSizePreference: OpenBotDesktopApi["onAppInterfaceSizePreference"];
   onAppLanguagePreference: OpenBotDesktopApi["onAppLanguagePreference"];
   onAppLogoColorPreference: OpenBotDesktopApi["onAppLogoColorPreference"];
   openExternal: OpenBotDesktopApi["openExternal"];
+  getSentMessageStats: OpenBotDesktopApi["getSentMessageStats"];
+  reportRendererTiming: OpenBotDesktopApi["reportRendererTiming"];
   openUrl: OpenBotDesktopApi["openUrl"];
   openChatWindow: OpenBotDesktopApi["openChatWindow"];
+  openEmailWindow: OpenBotDesktopApi["openEmailWindow"];
+  openDashboardWindow: OpenBotDesktopApi["openDashboardWindow"];
   getChatWindows: OpenBotDesktopApi["getChatWindows"];
   onChatWindows: OpenBotDesktopApi["onChatWindows"];
   onQuitShortcutHint: OpenBotDesktopApi["onQuitShortcutHint"];
@@ -26,22 +28,54 @@ export interface AppPort {
   setAppLogoColorPreference: OpenBotDesktopApi["setAppLogoColorPreference"];
   agent: Pick<
     OpenBotDesktopApi["agent"],
-    "readConversationPage" | "searchConversationMessages" | "searchConversationFiles" | "listRoutines" | "listAgents"
+    | "manageOpenBotMcp"
+    | "getMemberMessageStats"
+    | "readConversationPage"
+    | "searchConversationMessages"
+    | "searchConversationFiles"
+    | "listRoutines"
+    | "listAgents"
+    | "getStatus"
+    | "listModels"
+    | "updateAgent"
+    | "onScopedEvent"
   >;
+  providerAdmin: Pick<OpenBotDesktopApi["providerAdmin"], "accounts">;
   agentTemplates: Pick<OpenBotDesktopApi["agentTemplates"], "onOpenLink" | "takePendingLink">;
   acpRegistry: OpenBotDesktopApi["acpRegistry"];
   hostedSites: OpenBotDesktopApi["hostedSites"];
   billing: OpenBotDesktopApi["billing"];
+  credits: OpenBotDesktopApi["credits"];
+  referral: OpenBotDesktopApi["referral"];
   license: OpenBotDesktopApi["license"];
+  auth: CompanySignInCalls &
+    Pick<
+      OpenBotDesktopApi["auth"],
+      | "listOwnerTransfers"
+      | "acceptOwnerTransfer"
+      | "declineOwnerTransfer"
+      | "onOwnerTransfersChanged"
+      | "listExtensionSignInRequests"
+      | "answerExtensionSignInRequest"
+      | "denyExtensionSignInRequest"
+      | "unsnoozeExtensionSignIn"
+      | "onExtensionSignInRequestsChanged"
+    >;
   hostedServers: OpenBotDesktopApi["hostedServers"];
   routineFeed: OpenBotDesktopApi["routineFeed"];
   events: OpenBotDesktopApi["events"];
   plugins: Pick<OpenBotDesktopApi["plugins"], "onOpenListing" | "takePendingListing">;
-  marketplace: Pick<OpenBotDesktopApi["marketplace"], "onOpenListing" | "takePendingListing">;
-  servers: Pick<OpenBotDesktopApi["servers"], "onInvite" | "takePendingInvite">;
+  marketplace: Pick<
+    OpenBotDesktopApi["marketplace"],
+    "onOpenListing" | "takePendingListing" | "onOpenMcpInstall" | "takePendingMcpInstall"
+  >;
+  emailLinks: Pick<OpenBotDesktopApi["emailLinks"], "onOpen" | "takePending" | "openInMainWindow">;
+  servers: Pick<
+    OpenBotDesktopApi["servers"],
+    "onInvite" | "takePendingInvite" | "getOwnerTransfer" | "startOwnerTransfer" | "cancelOwnerTransfer"
+  >;
 }
 
-/** Read on each call: tests and stories replace `window.openbot` per case. */
 export function appPort(): AppPort {
   return window.openbot;
 }

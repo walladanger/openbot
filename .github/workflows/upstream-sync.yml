@@ -1,0 +1,105 @@
+name: upstream-sync
+
+# Rebuilds this repo from upstream OpenBot (nightly-labs/openbot) and opens a
+# pull request into main for you to review. Upstream rewrites its git history,
+# so this repo is rebuilt from a fresh copy each time rather than merged; see
+# .fork/sync-upstream.mjs and FORK.md. Nothing reaches main until you merge.
+#
+# Start it by hand from the Actions tab (Run workflow), or let the daily
+# schedule run it. Forks and new repos may need scheduled workflows turned on
+# in the Actions tab first.
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream branch, tag or commit to sync to
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository_owner == 'walladanger'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BASE: main
+      SYNC: upstream-sync
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$SYNC" "origin/$BASE"
+
+      - name: Rebuild from upstream
+        id: sync
+        env:
+          REF: ${{ inputs.ref || 'main' }}
+        run: node .fork/sync-upstream.mjs --ref "$REF"
+
+      - name: Check the result
+        id: check
+        if: steps.sync.outputs.changed != '0'
+        continue-on-error: true
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          check=$(node -e 'console.log(require("./.fork/config.json").check ?? "")')
+          if [ -n "$check" ]; then bash -c "$check"; fi
+
+      - name: Push and open the pull request
+        if: steps.sync.outputs.changed != '0'
+        env:
+          short: ${{ steps.sync.outputs.short }}
+          version: ${{ steps.sync.outputs.version }}
+          check_outcome: ${{ steps.check.outcome }}
+        run: |
+          git commit -q -m "chore: sync upstream OpenBot ${version} (${short})"
+          git push --force origin "HEAD:refs/heads/$SYNC"
+          if [ "$check_outcome" = "success" ]; then
+            result="Install and the check in .fork/config.json passed."
+          else
+            result="**The install or the check in .fork/config.json failed.** See the run log before merging."
+          fi
+          body="Rebuilds this repo from nightly-labs/openbot \`${short}\` (version ${version}).
+
+          ${result}
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Merge with **Create a merge commit** (not squash), so your edits branch can merge main afterwards."
+          if gh pr list --repo "$GITHUB_REPOSITORY" --head "$SYNC" --base "$BASE" --state open --json number --jq '.[0].number' | grep -q .; then
+            gh pr edit "$SYNC" --repo "$GITHUB_REPOSITORY" --title "chore: sync upstream OpenBot ${version} (${short})" --body "$body"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$SYNC" \
+              --title "chore: sync upstream OpenBot ${version} (${short})" --body "$body"
+          fi
+
+      - name: Nothing to do
+        if: steps.sync.outputs.changed == '0'
+        env:
+          short: ${{ steps.sync.outputs.short }}
+        run: echo "Already matches upstream $short."

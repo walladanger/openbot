@@ -1,7 +1,7 @@
 import MaskedView from "@react-native-masked-view/masked-view";
 import { Typography } from "heroui-native";
 import { useEffect, useState } from "react";
-import { type ColorValue, StyleSheet, View } from "react-native";
+import { type ColorValue, type StyleProp, StyleSheet, type TextStyle, View } from "react-native";
 import Animated, {
   cancelAnimation,
   Easing,
@@ -15,11 +15,6 @@ import Animated, {
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { isAndroid } from "@/shared/lib/platform";
 
-/**
- * Text in the foreground colour with a muted band that moves across it, as the desktop activity
- * label does. The text is ordinary content and sets the size. The band is drawn above it, only where
- * the text is, so the text stays visible when the band cannot draw.
- */
 export function ThinkingTextGradient({
   text,
   enabled,
@@ -27,14 +22,17 @@ export function ThinkingTextGradient({
   muted,
   type = "body-sm",
   numberOfLines,
+  className,
+  textStyle,
 }: {
   text: string;
   enabled: boolean;
   foreground: ColorValue;
   muted: ColorValue;
   type?: "body" | "body-sm";
-  /** The most lines the text shows; the last shown line ends with an ellipsis. */
   numberOfLines?: number;
+  className?: string;
+  textStyle?: StyleProp<TextStyle>;
 }) {
   const [width, setWidth] = useState(0);
   const progress = useSharedValue(0);
@@ -58,7 +56,12 @@ export function ThinkingTextGradient({
     transform: [{ translateX: -2 * width * (1 - interpolate(progress.get(), [0, 0.18, 0.82, 1], [0, 0, 1, 1])) }],
   }));
   const copy = (color: ColorValue) => (
-    <Typography.Paragraph type={type} numberOfLines={numberOfLines} style={{ color }}>
+    <Typography.Paragraph
+      type={type}
+      numberOfLines={numberOfLines}
+      className={className}
+      style={[textStyle, { color }]}
+    >
       {text}
     </Typography.Paragraph>
   );
@@ -86,10 +89,6 @@ export function ThinkingTextGradient({
     >
       {copy(foreground)}
       {enabled && width > 0 ? (
-        // iOS masks with a layer, so a moving mask costs nothing. Android draws the mask into a new
-        // bitmap each time a view in it changes, so there the band moves under a still text mask.
-        // Android also gives the masked view its layer only when it first draws, so that frame masks
-        // the screen itself and shows black. A layer from the props exists before that frame.
         <MaskedView
           pointerEvents="none"
           style={StyleSheet.absoluteFill}

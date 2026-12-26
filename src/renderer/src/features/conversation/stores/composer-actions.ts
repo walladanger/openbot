@@ -1,4 +1,4 @@
-import { rasterImageMimeType } from "@openbot/contracts/attachment-files";
+import { agentSteersTurns } from "@openbot/contracts/agent-providers";
 import {
   attachmentReferenceIds,
   expandAttachmentReferences,
@@ -20,7 +20,10 @@ import {
   type ComposerPasteResult,
   type ComposerSelection,
   expandComposerMentions,
+  insertAtSelection,
+  insertPastedText,
 } from "@openbot/ui/features/conversation/ComposerEditor";
+import { composerFilePreview } from "@openbot/ui/features/conversation/composer-file-preview";
 import { currentText } from "@openbot/ui/text";
 import { playActionSound } from "../../../action-sounds";
 import { claimDictatedSend, forgetDictatedMessage } from "../../speech/speech-replies";
@@ -28,81 +31,50 @@ import { rememberAttachmentKinds } from "../attachment-analytics";
 import { type PastedComposerCopy, rememberComposerFile } from "../composer-clipboard";
 import {
   copyComposerDraft,
+  draftAfterEndedEdit,
   EMPTY_DRAFT,
-  insertAtSelection,
   QUEUE_EDIT_STORAGE_KEY,
+  queueEditChanged,
   type StoredQueueEdit,
 } from "../composer-draft";
 import { composerDraftKey } from "../conversation-keys";
-import { conversationRuntime } from "../conversation-runtime";
+import { conversationRuntime, discardDraft } from "../conversation-runtime";
 import type { ComposerDraft, ConversationProps, ConversationTarget } from "../conversation-types";
 import { conversationOwnerId } from "./composer-store";
 import type { PendingSend, PendingSendStore } from "./pending-send-store";
 
-// Each member reads the interface language when it is called.
 const { t, errorMessage } = currentText();
 
-/** A message that a voice conversation sends. */
+export type ComposerContextHold = "uploading" | "upload-failed" | "voice" | "agent" | "key" | "sending" | "too-long";
+
 export interface VoiceSend {
-  /** What the user said, as a draft of this computer. Only the local server keeps it. */
   recordingDraftId: string | undefined;
-  /** Called each time the send fails, so the conversation can listen again. */
   onFailed: () => void;
 }
 
-/** A pasted image that is still importing. The composer shows it until the import ends. */
 export interface PastePreview {
   id: string;
   draftKey: string;
   name: string;
-  /** A `data:` URL: the desktop CSP allows no `blob:` image. */
-  url: string;
-}
-
-/** A paste that imports faster than this shows no preview, so the row does not flash. */
-const PASTE_PREVIEW_DELAY_MS = 150;
-
-/** The local previews of the raster images in `files`. A file that cannot be read gets none. */
-async function readPastePreviews(files: readonly File[], draftKey: string): Promise<PastePreview[]> {
-  const previews = await Promise.all(
-    files.map(async (file) => {
-      const type = rasterImageMimeType(file.name);
-      if (!type) return null;
-      const url = await new Promise<string | null>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
-        reader.onerror = () => resolve(null);
-        reader.readAsDataURL(new Blob([file], { type }));
-      });
-      return url ? { id: crypto.randomUUID(), draftKey, name: file.name, url } : null;
-    }),
-  );
-  return previews.filter((preview) => preview !== null);
+  preview: Promise<string | null>;
 }
 
 type SetPastePreviews = (update: (current: readonly PastePreview[]) => readonly PastePreview[]) => void;
 
-/**
- * Shows the local previews of a paste that imports for longer than `PASTE_PREVIEW_DELAY_MS`.
- * `onAccepted` starts it when the files pass the limits; `stop` removes the previews.
- */
 export function pastePreviewTracker(draftKey: string, setPastePreviews: SetPastePreviews) {
-  let importing = true;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   const ids = new Set<string>();
   return {
     onAccepted(files: readonly File[]): void {
-      timer = setTimeout(() => {
-        void readPastePreviews(files, draftKey).then((ready) => {
-          if (!importing || ready.length === 0) return;
-          for (const preview of ready) ids.add(preview.id);
-          setPastePreviews((current) => [...current, ...ready]);
-        });
-      }, PASTE_PREVIEW_DELAY_MS);
+      const previews = files.flatMap((file) => {
+        const preview = composerFilePreview(file);
+        if (!preview) return [];
+        const id = crypto.randomUUID();
+        ids.add(id);
+        return [{ id, draftKey, name: file.name, preview }];
+      });
+      if (previews.length) setPastePreviews((current) => [...current, ...previews]);
     },
     stop(): void {
-      importing = false;
-      clearTimeout(timer);
       if (ids.size) setPastePreviews((current) => current.filter((preview) => !ids.has(preview.id)));
     },
   };
@@ -111,12 +83,11 @@ export function pastePreviewTracker(draftKey: string, setPastePreviews: SetPaste
 export interface ComposerActionsDeps {
   props: ConversationProps;
   agentReady: () => boolean;
-  /** True while a file import for the chat, the current one by default, waits. */
   attachmentBusy: (target?: ConversationTarget) => boolean;
-  /** Reads the chats that wait for an import again from `attachmentImports`. */
+  uploadFailed: () => boolean;
   syncAttachmentImports: () => void;
   setPastePreviews: SetPastePreviews;
-  attachmentImports: Map<string, ConversationTarget>;
+  attachmentImports: Pick<Map<string, ConversationTarget>, "set" | "delete">;
   drafts: () => Record<string, ComposerDraft>;
   setDrafts: (update: (current: Record<string, ComposerDraft>) => Record<string, ComposerDraft>) => void;
   editingAgentId: () => string | null;
@@ -136,9 +107,9 @@ export interface ComposerActionsDeps {
   submitting: () => boolean;
   setSubmitting: (submitting: boolean) => void;
   voicePhase: () => string;
-  /** The side thread that the recording is for. Undefined for the agent's own chat. */
+  voiceDownloading: () => boolean;
+  dropVoiceStart: () => void;
   voiceThreadKey: () => string | undefined;
-  /** `cause` is the failure behind `error`. The banner shows its code. */
   setComposerError: (error: string | null, targetOverride?: ConversationTarget, cause?: unknown) => void;
   setComposerFocusRequest: (update: (current: number) => number) => void;
   setShowComposerActions: (show: boolean) => void;
@@ -168,19 +139,14 @@ export interface ComposerActionsDeps {
   clearConversationError: (target: ConversationTarget) => void;
   clearSubmittedDraft: (target: ConversationTarget, submitted: ComposerDraft) => void;
   setConversationError: (target: ConversationTarget, message: string) => void;
-  setStickToLatest: (value: boolean) => void;
+  followSentMessage: () => void;
   pendingSends: PendingSendStore;
   attachmentPicker: () => HTMLInputElement | undefined;
-  /** False in a chat window (#2964): the stored queue edit is one slot, and the main window owns it. */
   persistQueueEdit: boolean;
-  /** The open question form of this conversation, which takes the composer text as its answer. */
   promptComposerAnswer: () => QuestionPromptComposerAnswer | undefined;
+  holdForUnsavedKey: (resend: () => void) => boolean;
 }
 
-/**
- * Reads pasted files and imports them as draft attachments. Throws when the draft, which has
- * `attached()` files when the files are ready, cannot take them.
- */
 export async function importPastedFiles(
   files: ReadonlyArray<File | Promise<File>>,
   attached: () => number,
@@ -190,7 +156,6 @@ export async function importPastedFiles(
   const originals = await Promise.all(files);
   if (originals.length + attached() > INPUT_LIMITS.attachments)
     throw new Error(t("composer.error.attachmentLimit", { limit: INPUT_LIMITS.attachments }));
-  // Check the sizes before the bytes come into memory, as the path import does.
   if (originals.some((file) => file.size > ATTACHMENT_LIMITS.fileBytes))
     throw new Error(t("error.attachment.fileTooLarge"));
   if (originals.reduce((total, file) => total + file.size, 0) > ATTACHMENT_LIMITS.totalBytes)
@@ -200,7 +165,6 @@ export async function importPastedFiles(
     originals.map(async (file) => ({
       name: file.name,
       mimeType: file.type,
-      // A pasted folder has no bytes to read.
       bytes: new Uint8Array(
         await file.arrayBuffer().catch(() => {
           throw new Error(t("error.attachment.unavailable"));
@@ -214,6 +178,22 @@ export async function importPastedFiles(
     if (file) rememberComposerFile(attachment, file);
   });
   return imported;
+}
+
+type ClipboardSource = Pick<PastedComposerCopy, "sourceIds" | "text">;
+
+function pastedReferences(attachments: readonly DraftAttachment[], source?: ClipboardSource): string {
+  if (!source) return attachments.map(({ id, name }) => serializeAttachmentReference(name, id)).join(" ");
+  const bySource = new Map<string, { attachmentId: string; name: string }>();
+  for (const [index, attachment] of attachments.entries()) {
+    const original = source.sourceIds[index];
+    if (original !== undefined) bySource.set(original, { attachmentId: attachment.id, name: attachment.name });
+  }
+  return rewriteAttachmentReferences(source.text, ({ attachmentId }) => bySource.get(attachmentId));
+}
+
+function attachmentSlots(draft: ComposerDraft): number {
+  return Math.max(INPUT_LIMITS.attachments - draft.attachments.length, 0);
 }
 
 export function createComposerActions(deps: ComposerActionsDeps) {
@@ -242,8 +222,15 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     deps.stopComposerTyping();
   }
 
-  async function addAttachments(selected: DraftAttachment[], target = deps.currentTarget()) {
-    if (!target) return [];
+  async function addAttachments(
+    selected: DraftAttachment[],
+    target = deps.currentTarget(),
+  ): Promise<DraftAttachment[]> {
+    const accepted: DraftAttachment[] = [];
+    if (!target) return accepted;
+    const discard = (list: readonly DraftAttachment[]) => {
+      for (const item of list) discardDraft(conversationRuntime(deps.props).agent, item.id, target.serverId);
+    };
     const pendingSave = deps.editingPendingSave();
     if (
       pendingSave &&
@@ -252,19 +239,15 @@ export function createComposerActions(deps: ComposerActionsDeps) {
       pendingSave.deliveryId === deps.editingDeliveryId() &&
       pendingSave.editId === deps.editingEditId()
     ) {
-      for (const attachment of selected)
-        void conversationRuntime(deps.props).agent.discardDraftAttachment(attachment.id, target.serverId);
+      discard(selected);
       deps.setComposerError(t("composer.error.saveUnconfirmed"), target);
-      return [];
+      return accepted;
     }
     deps.clearConversationError(target);
     const key = composerDraftKey(target);
-    const draft = deps.drafts()[key] ?? EMPTY_DRAFT;
-    const available = Math.max(0, INPUT_LIMITS.attachments - draft.attachments.length);
-    const accepted = selected.slice(0, available);
-    for (const attachment of selected.slice(available)) {
-      void conversationRuntime(deps.props).agent.discardDraftAttachment(attachment.id, target.serverId);
-    }
+    const available = attachmentSlots(deps.drafts()[key] ?? EMPTY_DRAFT);
+    accepted.push(...selected.slice(0, available));
+    discard(selected.slice(available));
     const editId = deps.editingEditId();
     const deliveryId = deps.editingDeliveryId();
     if (
@@ -287,16 +270,13 @@ export function createComposerActions(deps: ComposerActionsDeps) {
         );
         if (deps.editingEditId() !== editId) throw new Error(t("composer.error.editEnded"));
       } catch (error) {
-        for (const item of accepted)
-          void conversationRuntime(deps.props).agent.discardDraftAttachment(item.id, target.serverId);
+        discard(accepted.splice(0));
         deps.setConversationError(target, errorMessage(error, t("composer.error.keepAttachments")));
-        return [];
+        return accepted;
       }
     }
     const currentDraft = deps.drafts()[key] ?? EMPTY_DRAFT;
-    const remaining = Math.max(0, INPUT_LIMITS.attachments - currentDraft.attachments.length);
-    for (const item of accepted.splice(remaining))
-      void conversationRuntime(deps.props).agent.discardDraftAttachment(item.id, target.serverId);
+    discard(accepted.splice(attachmentSlots(currentDraft)));
     deps.setDrafts((current) => ({
       ...current,
       [key]: {
@@ -304,74 +284,65 @@ export function createComposerActions(deps: ComposerActionsDeps) {
         attachments: [...currentDraft.attachments, ...accepted],
       },
     }));
-    if (selected.length > accepted.length)
-      deps.setComposerError(t("composer.error.attachmentLimit", { limit: INPUT_LIMITS.attachments }), target);
+    if (accepted.length < selected.length) {
+      const exceeded = t("composer.error.attachmentLimit", { limit: INPUT_LIMITS.attachments });
+      deps.setComposerError(exceeded, target);
+    }
     deps.setShowComposerActions(false);
     return accepted;
   }
 
   async function pasteFiles(
-    files: ReadonlyArray<File | Promise<File>>,
+    files: readonly (File | Promise<File>)[],
     selection: ComposerSelection,
-    copy?: Pick<PastedComposerCopy, "text" | "sourceIds">,
+    copy?: ClipboardSource,
+    text?: string,
   ): Promise<ComposerPasteResult | undefined> {
     const target = deps.currentTarget();
-    if (!target || deps.submitting()) return;
-    const before = deps.currentDraft().text;
+    if (deps.submitting() || !target) return;
+    const at = { before: deps.currentDraft().text, selection };
     const key = composerDraftKey(target);
-    // Puts `text` at the selection. A view can unmount during import, so newer edits stay and the
-    // text goes at the end. Returns undefined when the message would be too long.
-    const insert = (text: string): ComposerPasteResult | undefined => {
-      const result = insertAtSelection((deps.drafts()[key] ?? EMPTY_DRAFT).text, text, { before, selection });
-      if (result.value.length > INPUT_LIMITS.messageText) return;
+    const draft = () => deps.drafts()[key] ?? EMPTY_DRAFT;
+    function write(value: string, truncate = false) {
+      const insert = truncate ? insertPastedText : insertAtSelection;
+      const result = insert(draft().text, value, at);
+      if (!result || result.value.length > INPUT_LIMITS.messageText) return;
       deps.setDrafts((drafts) => ({ ...drafts, [key]: { ...(drafts[key] ?? EMPTY_DRAFT), text: result.value } }));
       return result;
-    };
-    const requestId = crypto.randomUUID();
-    const runtime = conversationRuntime(deps.props);
-    deps.attachmentImports.set(requestId, target);
-    deps.syncAttachmentImports();
-    deps.clearConversationError(target);
+    }
+    function fallback() {
+      if (copy?.text) return write(expandAttachmentReferences(copy.text));
+      if (text !== undefined) return write(text, true);
+    }
+    const { agent } = conversationRuntime(deps.props);
+    const request = crypto.randomUUID();
     const previews = pastePreviewTracker(key, deps.setPastePreviews);
+    deps.attachmentImports.set(request, target);
+    deps.syncAttachmentImports();
     try {
+      deps.clearConversationError(target);
       const imported = await importPastedFiles(
         files,
-        () => (deps.drafts()[key] ?? EMPTY_DRAFT).attachments.length,
-        (data) => runtime.agent.importAttachmentData(data, target.serverId),
+        () => draft().attachments.length,
+        (data) => agent.importAttachmentData(data, target.serverId),
         previews.onAccepted,
       );
-      const accepted = await addAttachments(imported, target);
-      // The draft refused the files and shows why. The text of a copy still comes, with their names.
-      if (!accepted.length) return copy?.text ? insert(expandAttachmentReferences(copy.text)) : undefined;
-      const replacements = new Map((copy?.sourceIds ?? []).map((id, index) => [id, accepted[index]]));
-      // Each file goes in the text where it was pasted. An image also shows in the thumbnail row.
-      const text =
-        copy === undefined
-          ? accepted.map((attachment) => serializeAttachmentReference(attachment.name, attachment.id)).join(" ")
-          : rewriteAttachmentReferences(copy.text, (reference) => {
-              const attachment = replacements.get(reference.attachmentId);
-              return attachment ? { attachmentId: attachment.id, name: attachment.name } : null;
-            });
-      const result = insert(text);
-      // The files stay in the row, so a paste that does not fit loses no file.
-      if (!result) throw new Error(t("error.agent.messageTooLong"));
-      return result;
-    } catch (error) {
-      deps.setConversationError(target, errorMessage(error, t("composer.error.keepAttachments")));
-      // When the files of a copy cannot come, its text comes with their names, as in another app.
-      return copy?.text ? insert(expandAttachmentReferences(copy.text)) : undefined;
+      const retained = await addAttachments(imported, target);
+      if (retained.length === 0) return fallback();
+      const result = write(pastedReferences(retained, copy));
+      if (result) return result;
+      deps.setConversationError(target, t("error.agent.messageTooLong"));
+      if (text === undefined) return fallback();
+    } catch (cause) {
+      deps.setConversationError(target, errorMessage(cause, t("composer.error.keepAttachments")));
+      return fallback();
     } finally {
       previews.stop();
-      deps.attachmentImports.delete(requestId);
+      deps.attachmentImports.delete(request);
       deps.syncAttachmentImports();
     }
   }
 
-  /**
-   * A cut moves its files with the text. The draft drops each one that `remaining` no longer names, and
-   * discards it after the copy has read its bytes. A file that the copy could not read comes back. A
-   * pending Save keeps its attachments, as in removal.
-   */
   function releaseCutAttachments(
     attachments: readonly DraftAttachment[],
     remaining: string,
@@ -387,7 +358,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     )
       return;
     const key = composerDraftKey(target);
-    // The draft can still hold the text from before the cut: Solid batches the write.
     const referenced = attachmentReferenceIds(remaining);
     const released = new Set(attachments.map((attachment) => attachment.id).filter((id) => !referenced.has(id)));
     if (!released.size) return;
@@ -400,7 +370,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     });
     const runtime = conversationRuntime(deps.props);
     void copied.then((read) => {
-      // A file that the copy could not read goes back to the draft, so the cut loses no file.
       const unread = attachments.filter((attachment) => released.has(attachment.id) && !read.has(attachment.id));
       if (unread.length)
         deps.setDrafts((drafts) => {
@@ -409,8 +378,7 @@ export function createComposerActions(deps: ComposerActionsDeps) {
           const restored = unread.filter((attachment) => !present.has(attachment.id));
           return { ...drafts, [key]: { ...draft, attachments: [...draft.attachments, ...restored] } };
         });
-      for (const id of released)
-        if (read.has(id)) void runtime.agent.discardDraftAttachment(id, target.serverId).catch(() => {});
+      for (const id of released) if (read.has(id)) discardDraft(runtime.agent, id, target.serverId);
     });
   }
 
@@ -427,10 +395,10 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     const agentId = deps.props.agent?.id;
     const serverId = deps.props.server?.id ?? "local";
     if (!agentId || delivery.status !== "queued" || deps.submitting()) return;
-    // A pending Save owns the outcome: keep it for retry instead of replacing it.
     if (deps.editingPendingSave()) return;
     if (deps.editingDeliveryId() && !(await cancelQueuedMessageEdit())) return;
-    if (deps.props.agent?.id !== agentId || (deps.props.server?.id ?? "local") !== serverId) return;
+    const currentServer = deps.props.server?.id ?? LOCAL_SERVER_ID;
+    if (currentServer !== serverId || agentId !== deps.props.agent?.id) return;
     const backup = copyComposerDraft(deps.currentDraft());
     const supportsHold =
       deps.props.server?.kind !== "remote" ||
@@ -469,7 +437,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
             replyToMessageId: delivery.replyToMessageId,
           },
         });
-      // Record ownership before the request: a lost response must not free this editor slot.
       setEditingDraft(delivery);
       if (editId) {
         const held = await conversationRuntime(deps.props).agent.editQueuedMessage(
@@ -479,8 +446,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
         const original = held.deliveries.find((item) => item.id === delivery.id);
         if (!original) throw new Error(t("composer.error.queuedUnavailable"));
         if (backup.attachments.length) {
-          // Keep the same recovery identity if retention fails. Save retries retention;
-          // Cancel uses the normal confirmed-release path.
           await conversationRuntime(deps.props).agent.editQueuedMessage(
             {
               agentId,
@@ -550,13 +515,58 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     ]);
     for (const attachment of draft.attachments) {
       if (!preservedAttachmentIds.has(attachment.id)) {
-        void conversationRuntime(deps.props).agent.discardDraftAttachment(attachment.id, serverId);
+        discardDraft(conversationRuntime(deps.props).agent, attachment.id, serverId);
       }
     }
     if (target) {
       deps.setDrafts((current) => ({ ...current, [composerDraftKey(target)]: backup ?? EMPTY_DRAFT }));
       deps.setComposerError(null, target);
     }
+    clearQueueEditState();
+    return true;
+  }
+
+  function endQueuedMessageEdit(ended: QueueDelivery | null): void {
+    const agentId = deps.editingAgentId();
+    const serverId = deps.editingServerId();
+    if (!agentId || !serverId || (ended && deps.editingDeliveryId() !== ended.id)) return;
+    const target = { agentId, serverId };
+    const draft = deps.drafts()[composerDraftKey(target)] ?? EMPTY_DRAFT;
+    const gone = new Set(deps.editingPendingSave()?.attachmentDraftIds ?? []);
+    const changed =
+      !ended ||
+      queueEditChanged(
+        draft,
+        ended.text,
+        ended.attachments.map((attachment) => attachment.id),
+      );
+    const { next, dropped } = draftAfterEndedEdit(
+      { ...draft, attachments: draft.attachments.filter((attachment) => !gone.has(attachment.id)) },
+      deps.editingDraftBackup() ?? EMPTY_DRAFT,
+      deps.editingOriginalAttachmentIds(),
+      changed,
+    );
+    for (const attachment of dropped) discardDraft(conversationRuntime(deps.props).agent, attachment.id, serverId);
+    deps.setDrafts((current) => ({ ...current, [composerDraftKey(target)]: next }));
+    clearQueueEditState();
+    const deleted = ended?.status === "cancelled";
+    if (deleted && !changed) deps.setComposerError(null, target);
+    else
+      deps.setComposerError(
+        t(
+          !ended
+            ? "composer.queueEdit.endedKept"
+            : deleted
+              ? "composer.queueEdit.deletedKept"
+              : changed
+                ? "composer.queueEdit.receivedKept"
+                : "composer.queueEdit.received",
+        ),
+        target,
+      );
+  }
+
+  function clearQueueEditState(): void {
     deps.setEditingAgentId(null);
     deps.setEditingServerId(null);
     deps.setEditingDeliveryId(null);
@@ -565,7 +575,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     clearStoredQueueEdit();
     deps.setEditingDraftBackup(null);
     deps.setEditingOriginalAttachmentIds([]);
-    return true;
   }
 
   async function saveQueuedMessageEdit(
@@ -587,8 +596,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
       deps.setComposerError(t("composer.error.queuedUnavailable"), { agentId, serverId });
       return false;
     }
-    // A lost Save response leaves the exact request durable. Retry it instead of
-    // rebuilding from the draft, so a changed text cannot fail the host check.
     const storedPending = deps.editingPendingSave();
     const hasPending =
       Boolean(editId) &&
@@ -619,10 +626,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     stopTeamTyping();
     deps.setSubmitting(true);
     deps.setComposerError(null, { agentId, serverId });
-    // A Begin that never reached the host leaves an identity with no hold. Saving it
-    // would be rejected and then lock the editor behind pendingSave with no recovery,
-    // so confirm the hold with the same identity first. Retries skip this: the host
-    // answers the stored request from its finished-save record without needing Begin.
     if (editId && !hasPending) {
       try {
         const held = await conversationRuntime(deps.props).agent.editQueuedMessage(
@@ -640,6 +643,10 @@ export function createComposerActions(deps: ComposerActionsDeps) {
         }
       } catch (error) {
         deps.setSubmitting(false);
+        if (isQueueEditRejected(error) && deps.editingDeliveryId() === deliveryId) {
+          endQueuedMessageEdit(null);
+          return false;
+        }
         deps.setComposerError(
           errorMessage(error, t("composer.error.holdQueued")),
           {
@@ -658,7 +665,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
         keepAttachmentIds,
         attachmentDraftIds,
       };
-      // Persist the exact request before sending: a lost response must stay retryable.
       deps.setEditingPendingSave(pendingSave);
       try {
         storeQueueEdit({
@@ -694,14 +700,16 @@ export function createComposerActions(deps: ComposerActionsDeps) {
         });
       }
     } catch (error) {
-      deps.setComposerError(
-        errorMessage(error, t("composer.error.updateQueued")),
-        {
-          agentId,
-          serverId,
-        },
-        error,
-      );
+      if (editId && isQueueEditRejected(error) && deps.editingDeliveryId() === deliveryId) endQueuedMessageEdit(null);
+      else
+        deps.setComposerError(
+          errorMessage(error, t("composer.error.updateQueued")),
+          {
+            agentId,
+            serverId,
+          },
+          error,
+        );
     } finally {
       deps.setSubmitting(false);
     }
@@ -715,19 +723,10 @@ export function createComposerActions(deps: ComposerActionsDeps) {
       deps.editingServerId() === serverId &&
       deps.editingDeliveryId() === deliveryId
     ) {
-      // Save consumes the edited draft and abandons its composer backup. Explicitly
-      // discard those files: a backup restored by an earlier Cancel survives restart.
       for (const attachment of deps.editingDraftBackup()?.attachments ?? []) {
-        void conversationRuntime(deps.props).agent.discardDraftAttachment(attachment.id, serverId);
+        discardDraft(conversationRuntime(deps.props).agent, attachment.id, serverId);
       }
-      deps.setEditingAgentId(null);
-      deps.setEditingServerId(null);
-      deps.setEditingDeliveryId(null);
-      deps.setEditingEditId(null);
-      deps.setEditingPendingSave(null);
-      clearStoredQueueEdit();
-      deps.setEditingDraftBackup(null);
-      deps.setEditingOriginalAttachmentIds([]);
+      clearQueueEditState();
     }
     return true;
   }
@@ -752,11 +751,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     );
   }
 
-  /**
-   * While the agent asks a question, the composer text answers it and does not steer the turn. Files,
-   * a reply to a message and a queued message edit still go as a message. A channel message is for
-   * the whole channel, so it does not answer one agent.
-   */
   function promptAnswerFor(
     draft: ComposerDraft,
     target: ConversationTarget | undefined,
@@ -769,18 +763,22 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     return answer;
   }
 
-  /** Whether a send from the composer now answers the open question. */
-  function composerAnswersPrompt(): boolean {
-    return !deps.currentEditingDeliveryId() && Boolean(promptAnswerFor(deps.currentDraft(), deps.currentTarget()));
+  function composerAnswerStep(): { current: number; total: number } | undefined {
+    if (deps.currentEditingDeliveryId()) return undefined;
+    return promptAnswerFor(deps.currentDraft(), deps.currentTarget())?.step();
   }
 
-  /** `voice` is set when a voice conversation sends the draft. `steer` takes it into the running turn. */
+  function composerAnswersPrompt(): boolean {
+    return composerAnswerStep() !== undefined;
+  }
+
   async function submitMessage(
     draftOverride?: ComposerDraft,
     targetOverride?: ConversationTarget,
     submittedSnapshot?: ComposerDraft,
     voice?: VoiceSend,
     steer = false,
+    keyChoiceMade = false,
   ): Promise<boolean> {
     if (deps.attachmentBusy(targetOverride)) return false;
     if (!draftOverride && deps.currentEditingDeliveryId()) {
@@ -793,19 +791,22 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     const promptAnswer = promptAnswerFor(draft, target);
     if (promptAnswer && target) {
       if (deps.submitting() || !promptAnswer.answer(text)) return false;
-      // An answer is not a message, so no spoken reply or voice recording belongs to it.
       if (claimDictatedSend(target)) forgetDictatedMessage(target);
       if (voice?.recordingDraftId)
-        void conversationRuntime(deps.props)
-          .agent.discardDraftAttachment(voice.recordingDraftId, LOCAL_SERVER_ID)
-          .catch(() => {});
+        discardDraft(conversationRuntime(deps.props).agent, voice.recordingDraftId, target.serverId);
       stopTeamTyping();
       deps.setComposerError(null, target);
       deps.clearConversationError(target);
       deps.clearSubmittedDraft(target, submittedSnapshot ?? draft);
       return true;
     }
-    if (!agentId || !target || deps.submitting() || (!text.trim() && draft.attachments.length === 0)) return false;
+    if (
+      !agentId ||
+      !target ||
+      deps.submitting() ||
+      (!text.trim() && draft.attachments.length === 0 && !voice?.recordingDraftId)
+    )
+      return false;
     const provider =
       deps.props.agent?.id === agentId
         ? deps.props.agent.provider
@@ -813,6 +814,17 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     if (
       target.serverId === (deps.props.server?.id ?? LOCAL_SERVER_ID) &&
       deps.props.agentStatus.providers?.some((status) => status.id === provider && status.state === "outdated")
+    )
+      return false;
+    if (draft.attachments.length > INPUT_LIMITS.attachments) {
+      deps.setComposerError(t("composer.error.attachmentLimit", { limit: INPUT_LIMITS.attachments }), target);
+      return false;
+    }
+    if (
+      !keyChoiceMade &&
+      !voice &&
+      targetShown(target) &&
+      deps.holdForUnsavedKey(() => void submitMessage(undefined, undefined, undefined, undefined, steer, true))
     )
       return false;
     stopTeamTyping();
@@ -823,10 +835,33 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     return true;
   }
 
-  /**
-   * Shows a message at once and sends it after the earlier sends of its chat, so the host stores the
-   * chat's messages in the order the user sent them. `draft` is what Edit puts back in the composer.
-   */
+  function targetShown(target: ConversationTarget): boolean {
+    const activeTarget = deps.currentTarget();
+    return activeTarget?.agentId === target.agentId && activeTarget.serverId === target.serverId;
+  }
+
+  function welcomeRuns(target: ConversationTarget): boolean {
+    const queue = deps.props.queue;
+    return (
+      targetShown(target) &&
+      Boolean(deps.props.activeTurnId) &&
+      queue?.welcome === true &&
+      queue.agentId === target.agentId
+    );
+  }
+
+  function sendWaits(target: ConversationTarget): boolean {
+    return (
+      targetShown(target) &&
+      !deps.props.channel &&
+      !welcomeRuns(target) &&
+      !hostSteers() &&
+      (Boolean(deps.props.activeTurnId) ||
+        deps.orderedQueuedDeliveries().length > 0 ||
+        deps.pendingSends.list(target).some((send) => send.state !== "failed"))
+    );
+  }
+
   function queueSend(
     target: ConversationTarget,
     draft: ComposerDraft,
@@ -834,25 +869,13 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     voice?: VoiceSend,
     steer = false,
   ): void {
-    const onScreen = () => {
-      const activeTarget = deps.currentTarget();
-      return activeTarget?.agentId === target.agentId && activeTarget.serverId === target.serverId;
-    };
-    if (onScreen()) deps.setStickToLatest(true);
-    // A message to a working agent waits behind its turn or its queue. A channel has no such queue.
-    // An earlier send that has not failed is about to start a turn, so this one waits behind it.
-    const queued =
-      onScreen() &&
-      !deps.props.channel &&
-      (Boolean(deps.props.activeTurnId) ||
-        deps.orderedQueuedDeliveries().length > 0 ||
-        deps.pendingSends.list(target).some((send) => send.state !== "failed"));
-    // Read the send functions now: the send outlives this view when the user switches server.
+    const onScreen = () => targetShown(target);
+    if (onScreen()) deps.followSentMessage();
+    const queued = sendWaits(target);
+    const sentDuringWelcome = welcomeRuns(target);
     const send = deps.props.onSendMessage;
-    const steerQueued = deps.props.onSteerQueuedMessage;
+    const steerQueued = agentSteers() ? deps.props.onSteerQueuedMessage : deps.props.onSendQueuedMessageNow;
     const server = deps.props.server;
-    // A deferred voice send can name a server that is no longer on screen. Its capabilities are not
-    // known here, so only the local host, which always drops a repeat, is safe to retry then.
     const retrySafe =
       target.serverId === LOCAL_SERVER_ID ||
       (server?.id === target.serverId &&
@@ -860,7 +883,9 @@ export function createComposerActions(deps: ComposerActionsDeps) {
           Boolean(server.compatibility?.capabilities.includes(TEAM_MESSAGE_CLIENT_ID_CAPABILITY))));
     const voiceRecordingDraftId = voice?.recordingDraftId ?? null;
     const dictatedSent = claimDictatedSend(target);
-    deps.pendingSends.add(target, { draft, text, retrySafe, voiceRecordingDraftId, queued }, async (pending) => {
+    const spoken = voice !== undefined;
+    const input = { draft, text, retrySafe, voiceRecordingDraftId, spoken, queued, sentDuringWelcome };
+    deps.pendingSends.add(target, input, async (pending) => {
       rememberAttachmentKinds(pending.draft.attachments);
       const result = await send(
         pending.text,
@@ -869,14 +894,14 @@ export function createComposerActions(deps: ComposerActionsDeps) {
         target,
         pending.clientMessageId,
         pending.voiceRecordingDraftId ?? undefined,
+        pending.spoken,
       );
-      if ("error" in result) {
+      if ("messageId" in result) {
+        dictatedSent?.(result.messageId);
+        if (steer && onScreen()) steerQueued?.(result.messageId);
+      } else {
         playActionSound("error");
         voice?.onFailed();
-      } else {
-        dictatedSent?.(result.messageId);
-        // The id is the delivery's. Steer acts on the chat on screen, so not after a switch.
-        if (steer && onScreen()) steerQueued(result.messageId);
       }
       return result;
     });
@@ -887,7 +912,6 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     if (target) deps.pendingSends.retry(target, clientMessageId);
   }
 
-  /** Puts a failed message back in the composer. The composer must be empty, so nothing is lost. */
   function editPendingSend(clientMessageId: string): void {
     const target = deps.currentTarget();
     if (!target || deps.currentEditingDeliveryId()) return;
@@ -895,7 +919,7 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     if (current.text.trim() || current.attachments.length > 0) return;
     const removed = deps.pendingSends.remove(target, clientMessageId);
     if (!removed) return;
-    discardVoiceRecording(removed);
+    discardVoiceRecording(removed, target.serverId);
     deps.setDrafts((drafts) => ({ ...drafts, [composerDraftKey(target)]: removed.draft }));
     deps.setComposerFocusRequest((value) => value + 1);
   }
@@ -904,24 +928,19 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     const target = deps.currentTarget();
     if (!target) return;
     const removed = deps.pendingSends.remove(target, clientMessageId);
-    // A send whose answer was lost may have stored the files already; the host ignores those ids.
     for (const attachment of removed?.draft.attachments ?? [])
-      void conversationRuntime(deps.props).agent.discardDraftAttachment(attachment.id, target.serverId);
-    if (removed) discardVoiceRecording(removed);
+      discardDraft(conversationRuntime(deps.props).agent, attachment.id, target.serverId);
+    if (removed) discardVoiceRecording(removed, target.serverId);
   }
 
-  /** A voice recording is always a draft of this computer, whichever server the message was for. */
-  function discardVoiceRecording(send: PendingSend): void {
+  function discardVoiceRecording(send: PendingSend, serverId: string): void {
     if (send.voiceRecordingDraftId)
-      void conversationRuntime(deps.props)
-        .agent.discardDraftAttachment(send.voiceRecordingDraftId, LOCAL_SERVER_ID)
-        .catch(() => {});
+      discardDraft(conversationRuntime(deps.props).agent, send.voiceRecordingDraftId, serverId);
   }
 
   function submitComposer(): void {
-    if (deps.attachmentBusy()) return;
+    if (deps.attachmentBusy() || deps.uploadFailed()) return;
     const phase = deps.voicePhase();
-    // A recording for a side thread sends to that thread, not to this message box.
     if (phase === "recording" && deps.voiceThreadKey() === undefined) {
       const agentId = deps.voice.agentId;
       const serverId = deps.voice.serverId;
@@ -955,36 +974,104 @@ export function createComposerActions(deps: ComposerActionsDeps) {
       deps.stopVoiceRecording();
       return;
     }
-    // The editor stays open while the agent starts, but a send waits until it is ready.
-    if (phase !== "idle" || !deps.agentReady()) return;
+    if (voiceHoldsSend() || !deps.agentReady()) return;
+    dropVoiceStartBeforeSend(deps.currentDraft());
     void submitMessage();
   }
 
-  /**
-   * Sends the draft into the running turn: Send, then Steer on its queue row, in one key. An agent
-   * that steers each message sent while it works does that itself, so a second steer is not asked.
-   */
-  function steerComposer(): void {
-    if (deps.attachmentBusy() || deps.voicePhase() !== "idle" || !deps.agentReady()) return;
-    const hostSteers = (deps.props.agent?.busyMessageMode ?? deps.props.defaultBusyMessageMode) === "steer";
-    void submitMessage(undefined, undefined, undefined, undefined, !hostSteers);
+  function voiceHoldsSend(): boolean {
+    return deps.voicePhase() !== "idle" && !deps.voiceDownloading();
   }
 
-  /** An instruction about selected text is a reply to that message. A failure shows on its row. */
+  function dropVoiceStartBeforeSend(draft: ComposerDraft): void {
+    const hasContent = draft.text.trim().length > 0 || draft.attachments.length > 0;
+    if (hasContent && deps.voiceDownloading() && deps.voiceThreadKey() === undefined) deps.dropVoiceStart();
+  }
+
+  function contextSendHold() {
+    if (deps.attachmentBusy()) return "uploading";
+    if (deps.uploadFailed()) return "upload-failed";
+    if (voiceHoldsSend()) return "voice";
+    if (!deps.agentReady()) return "agent";
+    if (deps.submitting()) return "sending";
+    return undefined;
+  }
+
+  function submitComposerWithContext(
+    context: string,
+    onSent: () => void,
+    onHeld: (hold: ComposerContextHold) => void,
+    keyChoiceMade = false,
+  ): boolean {
+    if (deps.currentEditingDeliveryId() || composerAnswersPrompt()) return false;
+    const hold = contextSendHold();
+    if (hold) {
+      onHeld(hold);
+      return true;
+    }
+    if (!keyChoiceMade && deps.holdForUnsavedKey(() => void submitComposerWithContext(context, onSent, onHeld, true))) {
+      onHeld("key");
+      return true;
+    }
+    const draft = copyComposerDraft(deps.currentDraft());
+    const text = draft.text.trim() ? `${draft.text.trimEnd()}\n\n${context}` : context;
+    if (expandComposerMentions(text).length > INPUT_LIMITS.messageText) {
+      deps.setComposerError(t("error.agent.messageTooLong"), deps.currentTarget());
+      onHeld("too-long");
+      return true;
+    }
+    dropVoiceStartBeforeSend({ ...draft, text });
+    void submitMessage({ ...draft, text }, undefined, draft, undefined, false, true).then((sent) => {
+      if (sent) onSent();
+      else onHeld("sending");
+    });
+    return true;
+  }
+
+  function agentSteers(): boolean {
+    return !deps.props.agent || agentSteersTurns(deps.props.agent, deps.props.modelOptions);
+  }
+
+  function hostSteers(): boolean {
+    return agentSteers() && (deps.props.agent?.busyMessageMode ?? deps.props.defaultBusyMessageMode) === "steer";
+  }
+
+  function steerComposer(): void {
+    if (deps.attachmentBusy() || deps.uploadFailed() || voiceHoldsSend() || !deps.agentReady()) return;
+    dropVoiceStartBeforeSend(deps.currentDraft());
+    void submitMessage(undefined, undefined, undefined, undefined, !hostSteers());
+  }
+
   async function sendSelectionInstruction(messageId: string, body: string): Promise<boolean> {
     const target = deps.currentTarget();
     if (!target || deps.submitting() || !deps.agentReady()) return false;
-    // A file passage is in the body as a quote tag; only a message passage makes a reply.
     const replyToMessageId = fileQuoteTarget(messageId) ? null : messageId;
     queueSend(target, { text: body, attachments: [], replyToMessageId }, body);
     return true;
   }
 
-  /** A message that a card in the chat sends for the user, such as Continue after a sign-in. */
-  function sendCardMessage(body: string): boolean {
-    const target = deps.currentTarget();
+  function sendCardMessage(body: string, target = deps.currentTarget()): boolean {
     if (!target || deps.submitting() || !deps.agentReady()) return false;
     queueSend(target, { text: body, attachments: [], replyToMessageId: null }, body);
+    return true;
+  }
+
+  function sendCardReplyNow(body: string, target = deps.currentTarget()): boolean {
+    if (!target || !targetShown(target) || sendWaits(target)) return false;
+    return sendCardMessage(body, target);
+  }
+
+  async function sendCardFile(body: string, file: File): Promise<boolean> {
+    const target = deps.currentTarget();
+    if (!target || deps.submitting() || !deps.agentReady()) return false;
+    const runtime = conversationRuntime(deps.props);
+    const attachments = await importPastedFiles(
+      [file],
+      () => 0,
+      (data) => runtime.agent.importAttachmentData(data, target.serverId),
+    ).catch(() => []);
+    if (attachments.length === 0) return false;
+    queueSend(target, { text: body, attachments, replyToMessageId: null }, body);
     return true;
   }
 
@@ -997,14 +1084,19 @@ export function createComposerActions(deps: ComposerActionsDeps) {
     openAttachmentPicker,
     editQueuedMessage,
     cancelQueuedMessageEdit,
+    endQueuedMessageEdit,
     saveQueuedMessageEdit,
     reorderPresentedQueue,
     submitMessage,
     submitComposer,
+    submitComposerWithContext,
     steerComposer,
     composerAnswersPrompt,
+    composerAnswerStep,
     sendSelectionInstruction,
     sendCardMessage,
+    sendCardReplyNow,
+    sendCardFile,
     retryPendingSend,
     editPendingSend,
     dismissPendingSend,

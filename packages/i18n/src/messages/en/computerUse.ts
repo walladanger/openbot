@@ -1,12 +1,15 @@
 import { defineMessages } from "../../message";
 
 export const messages = defineMessages("computerUse", {
-  // Computer Use settings, the permission help window, and the window highlight.
   "computerUse.permission.screenRecording.title": "Screen Recording",
   "computerUse.permission.screenRecording.description": "Lets OpenBot see app windows.",
+  "computerUse.permission.screenRecording.stillMissing":
+    "If the switch is already on, remove OpenBot from Screen & System Audio Recording with − and add it again. Then restart OpenBot.",
   "computerUse.permission.screenRecording.pane": "Screen & System Audio Recording",
   "computerUse.permission.accessibility.title": "Accessibility",
   "computerUse.permission.accessibility.description": "Lets OpenBot click and type.",
+  "computerUse.permission.accessibility.stillMissing":
+    "If the switch is already on, remove OpenBot from Accessibility with − and add it again.",
   "computerUse.permission.accessibility.pane": "Accessibility",
   "computerUse.error.check": "OpenBot could not check Computer Use.",
   "computerUse.error.openSettings": "OpenBot could not open System Settings.",
@@ -16,10 +19,18 @@ export const messages = defineMessages("computerUse", {
   "computerUse.unavailable.title": "Computer Use isn’t available yet",
   "computerUse.permissions.title": "System permissions",
   "computerUse.permissions.description": "Permissions are managed by macOS.",
+  "computerUse.browserProfileAccess.title": "Use signed-in browser profiles",
+  "computerUse.browserProfileAccess.description":
+    "All agents with Computer Use on this computer can use remote debugging to access your accounts in Chrome and other supported browsers. Changing this setting restarts Computer Use.",
   "computerUse.ready.title": "Computer Use is ready",
   "computerUse.ready.description":
     "OpenBot can see and interact with apps on this computer. This system asks for no extra permission.",
+  "computerUse.limited.title": "Computer Use is limited on this desktop",
   "computerUse.openSettingsFailed.title": "Couldn’t open System Settings",
+  "computerUse.restartRequired.title": "Restart needed",
+  "computerUse.restartRequired.description":
+    "macOS still blocks clicks and typing. If this comes back after a restart, remove OpenBot from Accessibility and add it again.",
+  "computerUse.restartRequired.action": "Restart OpenBot",
   "computerUse.compact.title": "Enable Computer Use",
   "computerUse.compact.description": "Let OpenBot see and interact with apps on this computer.",
   "computerUse.granted": "Granted",
@@ -29,12 +40,12 @@ export const messages = defineMessages("computerUse", {
   "computerUse.manageLabel": "Manage {permission}",
   "computerUse.grantLabel": "Grant {permission}",
   "computerUse.help.title": "Turn on {permission}",
-  "computerUse.help.paneOpen": "System Settings is open at {pane}.",
+  "computerUse.help.enabled": "{permission} is on",
+  "computerUse.help.enableApp": "Turn on the switch next to {name}.",
+  "computerUse.help.ifMissing": "If it’s missing, drag the app into the list.",
+  "computerUse.help.select": "Press {shortcut} to select an area.",
+  "computerUse.help.reopen": "If macOS asks, quit and reopen {name}.",
   "computerUse.help.dragLabel": "Drag {name} into System Settings, or press to show it in Finder",
-  "computerUse.help.dragToAdd": "Drag to add",
-  "computerUse.help.findInList": "Find {name} in the list.",
-  "computerUse.help.dragIntoList": "Drag {name}.app into the list.",
-  "computerUse.help.turnOn": "Turn the switch on.",
   "computerUse.help.showInFinder": "Show in Finder",
   "computerUse.help.revealFailed": "The application could not be shown in Finder.",
   "computerUse.help.dragFailed": "The application could not be dragged.",

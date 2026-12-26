@@ -9,6 +9,7 @@ import type {
   SkillConversationEvent,
   UninstallSkillInput,
 } from "@openbot/contracts/ipc";
+import { GITHUB_SKILL_ID_MAX_LENGTH } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect } from "effect";
 import { z } from "zod";
@@ -17,8 +18,8 @@ import { ToolOperationFailed, toolStep } from "./tool-operation";
 const sourcePath = z.string().min(1).max(INPUT_LIMITS.path);
 const skillId = z.string().regex(/^local-skill-[\da-f-]{36}$/u);
 const revision = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-export const createSkillSchema = z.object({ sourcePath }).strict();
-export const reviseSkillSchema = z.object({ skillId, expectedRevision: revision, sourcePath }).strict();
+const createSkillSchema = z.object({ sourcePath }).strict();
+const reviseSkillSchema = z.object({ skillId, expectedRevision: revision, sourcePath }).strict();
 export const readSkillSchema = z.object({ skillId, revision: revision.optional() }).strict();
 const targetAgentId = z
   .string()
@@ -27,23 +28,36 @@ const targetAgentId = z
   .max(INPUT_LIMITS.identifier)
   .describe("Stable id of the agent to change, from list_agents. Omit it to change your own agent.")
   .optional();
-// An installed skill can come from the marketplace too, so its id is not always a local skill id.
-const installedSkillId = z.string().trim().min(1).max(INPUT_LIMITS.identifier);
+const installedSkillId = z.string().trim().min(1).max(GITHUB_SKILL_ID_MAX_LENGTH);
 export const installLocalSkillSchema = z.object({ agentId: targetAgentId, skillId, revision }).strict();
 const setSkillEnabledSchema = z
   .object({ agentId: targetAgentId, skillId: installedSkillId, enabled: z.boolean() })
   .strict();
 const uninstallSkillSchema = z.object({ agentId: targetAgentId, skillId: installedSkillId }).strict();
 
+export interface UnreadableLocalSkill {
+  skillId: string;
+  error: string;
+}
+
+export interface LocalSkillListing {
+  skills: MarketplaceSkillDetail[];
+  unreadable: UnreadableLocalSkill[];
+}
+
+interface SkillToolCaller {
+  callerId?: string;
+}
+
 export interface LocalSkillTools {
-  create(input: CreateLocalSkillInput): Effect.Effect<MarketplaceSkillDetail, ToolOperationFailed>;
-  revise(input: ReviseLocalSkillInput): Effect.Effect<MarketplaceSkillDetail, ToolOperationFailed>;
-  list(): Effect.Effect<MarketplaceSkillDetail[], ToolOperationFailed>;
+  create(input: CreateLocalSkillInput & SkillToolCaller): Effect.Effect<MarketplaceSkillDetail, ToolOperationFailed>;
+  revise(input: ReviseLocalSkillInput & SkillToolCaller): Effect.Effect<MarketplaceSkillDetail, ToolOperationFailed>;
+  list(): Effect.Effect<LocalSkillListing, ToolOperationFailed>;
   get(
-    input: LocalSkillRevisionInput,
+    input: LocalSkillRevisionInput & SkillToolCaller,
   ): Effect.Effect<MarketplaceSkillDetail & { archivePath: string }, ToolOperationFailed>;
   install(
-    input: LocalSkillRevisionInput & { agentId: string; revision: number },
+    input: LocalSkillRevisionInput & SkillToolCaller & { agentId: string; revision: number },
   ): Effect.Effect<InstalledSkill, ToolOperationFailed>;
   listInstalled(agentId: string): Effect.Effect<InstalledSkill[], ToolOperationFailed>;
   setEnabled(input: SetEnabledSkillInput): Effect.Effect<InstalledSkill, ToolOperationFailed>;
@@ -60,7 +74,7 @@ export const LOCAL_SKILL_TOOL_DEFINITIONS = [
   {
     name: "revise_skill",
     description:
-      "Publish a new local skill revision from a workspace folder when the user asks to revise it. Read first and supply expectedRevision. Installed copies stay unchanged until explicitly updated.",
+      "Publish a local skill revision from a workspace folder when asked. expectedRevision is the version you read. Installs for you only. Never edit installed copies: it blocks updates.",
     shape: reviseSkillSchema.shape,
   },
   {
@@ -113,10 +127,6 @@ function skillToolDetail(skill: MarketplaceSkillDetail) {
   };
 }
 
-/**
- * `agentId` is the calling agent: it owns the skills it creates and revises. `targetAgent` resolves
- * the agent that an install, enable, or uninstall changes, which is the caller when `agentId` is omitted.
- */
 export const runLocalSkillTool = Effect.fn("SkillTools.run")(function* (
   api: LocalSkillTools,
   agentId: string,
@@ -128,19 +138,20 @@ export const runLocalSkillTool = Effect.fn("SkillTools.run")(function* (
   switch (tool) {
     case "create_skill": {
       const input = yield* toolStep(() => createSkillSchema.parse(args));
-      const skill = yield* api.create({ agentId, ...input });
+      const skill = yield* api.create({ agentId, callerId: agentId, ...input });
       onChanged?.({ action: "created", skillId: skill.id, revision: skill.version, skillName: skill.name });
       return skillToolDetail(skill);
     }
     case "revise_skill": {
       const input = yield* toolStep(() => reviseSkillSchema.parse(args));
-      const skill = yield* api.revise({ agentId, ...input });
+      const skill = yield* api.revise({ agentId, callerId: agentId, ...input });
       onChanged?.({ action: "revised", skillId: skill.id, revision: skill.version, skillName: skill.name });
       return skillToolDetail(skill);
     }
     case "read_local_skill": {
       const input = yield* toolStep(() => readSkillSchema.parse(args));
       const skill = yield* api.get({
+        callerId: agentId,
         skillId: input.skillId,
         ...(input.revision === undefined ? {} : { revision: input.revision }),
       });
@@ -149,7 +160,7 @@ export const runLocalSkillTool = Effect.fn("SkillTools.run")(function* (
     case "install_local_skill": {
       const input = yield* toolStep(() => installLocalSkillSchema.parse(args));
       const target = yield* toolStep(() => targetAgent(input.agentId));
-      const skill = yield* api.install({ ...input, agentId: target });
+      const skill = yield* api.install({ ...input, agentId: target, callerId: agentId });
       onChanged?.({
         action: "installed",
         skillId: skill.skillId,
@@ -158,8 +169,11 @@ export const runLocalSkillTool = Effect.fn("SkillTools.run")(function* (
       });
       return skill;
     }
-    case "list_local_skills":
-      return (yield* api.list()).map(skillToolSummary);
+    case "list_local_skills": {
+      const { skills, unreadable } = yield* api.list();
+      const listed = skills.map(skillToolSummary);
+      return unreadable.length ? { skills: listed, unreadable } : listed;
+    }
     case "set_skill_enabled": {
       const input = yield* toolStep(() => setSkillEnabledSchema.parse(args));
       const target = yield* toolStep(() => targetAgent(input.agentId));
@@ -168,12 +182,10 @@ export const runLocalSkillTool = Effect.fn("SkillTools.run")(function* (
     case "uninstall_skill": {
       const input = yield* toolStep(() => uninstallSkillSchema.parse(args));
       const target = yield* toolStep(() => targetAgent(input.agentId));
-      // The service ignores an id that is not in the lock file, and workspace folder skills are never in it.
       const installed = yield* api.listInstalled(target);
       if (!installed.some((skill) => skill.skillId === input.skillId && skill.origin !== "workspace")) {
         return yield* new ToolOperationFailed({ cause: new Error(sourceText("error.skill.notFound")) });
       }
-      // Never `removeModified`: files the user changed are theirs to remove.
       yield* api.uninstall({ agentId: target, skillId: input.skillId });
       return { agentId: target, skillId: input.skillId, removed: true };
     }

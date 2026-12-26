@@ -1,5 +1,11 @@
-import type { AppBehaviorPreference, AppBehaviorPreferenceChange } from "@openbot/contracts/ipc";
-import { isDynamicRecord } from "@openbot/contracts/runtime-values";
+import {
+  type AppBehaviorPreference,
+  type AppBehaviorPreferenceChange,
+  DEFAULT_QUIT_GUARD,
+  QUIT_GUARDS,
+  type QuitGuard,
+} from "@openbot/contracts/ipc";
+import { isDynamicRecord, isOneOf } from "@openbot/contracts/runtime-values";
 import { createOpenBotLogger, toLogValue } from "@openbot/logging";
 import { Effect, Result, Semaphore } from "effect";
 import { isMissingFileError } from "../backend/file-errors";
@@ -8,34 +14,27 @@ import { type PreferenceFileFailure, readPreferenceFile, writePreferenceFile } f
 
 const logger = createOpenBotLogger("app-behavior");
 
-/**
- * How OpenBot starts and stops on this computer, and if it keeps the computer awake.
- *
- * The keep-running choice is stored here, because main reads it each time the main window closes.
- * On macOS it is the menu bar choice, stored as `menuBar`, and it is on unless the user turned it
- * off. Older versions wrote `keepRunningInBackground: false` on macOS when they saved a keep-awake
- * choice, but they did not offer the switch there, so that value is not a choice of the user.
- * The keep-awake choices are stored in the same file, and each write keeps all of them. The launch-at-login
- * choice is not stored: the operating system holds it, and the user can change it there.
- *
- * A file that is missing or unreadable as JSON reads as the defaults, and so does a switch that it
- * does not have: all off, except the menu bar on macOS. Writes of the file
- * and of the login item are chained for the reason `update-preference-store.ts` chains its own: on
- * Linux, a removal of the autostart entry must not finish before an earlier write of it.
- */
+export const APP_BEHAVIOR_PREFERENCE_FILE = "openbot-app-behavior-preference-v1.json";
+
+export function gpuTurnedOff(parsed: unknown): boolean {
+  return isDynamicRecord(parsed) && parsed.version === 1 && parsed.useGpu === false;
+}
+
 export class AppBehaviorService {
   readonly #path: string;
-  /** Null where this run cannot open itself at login. */
   readonly #loginItem: LoginItem | null;
-  /** False on a server, which has no window to close. */
   readonly #offersBackground: boolean;
-  /** On macOS the keep-running choice shows OpenBot in the menu bar. */
   readonly #menuBar: boolean;
-  /** False on Linux, where Electron does not report a change of the power source, and on a server. */
   readonly #offersKeepAwake: boolean;
+  readonly #offersQuitGuard: boolean;
+  readonly #offersGpuChoice: boolean;
+  readonly #useGpuAtStart: () => boolean;
   #keepRunningInBackground = false;
+  #showInDock = true;
   #keepAwake = false;
   #keepAwakeOnBattery = false;
+  #quitGuard: QuitGuard = DEFAULT_QUIT_GUARD;
+  #useGpu = true;
   #writes = Semaphore.makeUnsafe(1);
   readonly #listeners = new Set<() => void>();
 
@@ -45,6 +44,9 @@ export class AppBehaviorService {
     offersBackground: boolean;
     menuBar: boolean;
     offersKeepAwake: boolean;
+    offersQuitGuard: boolean;
+    offersGpuChoice: boolean;
+    useGpuAtStart: () => boolean;
   }) {
     this.#path = input.path;
     this.#loginItem = input.loginItem;
@@ -52,6 +54,9 @@ export class AppBehaviorService {
     this.#menuBar = input.menuBar;
     this.#keepRunningInBackground = input.menuBar;
     this.#offersKeepAwake = input.offersKeepAwake;
+    this.#offersQuitGuard = input.offersQuitGuard;
+    this.#offersGpuChoice = input.offersGpuChoice;
+    this.#useGpuAtStart = input.useGpuAtStart;
   }
 
   load(): Effect.Effect<void, PreferenceFileFailure> {
@@ -63,8 +68,11 @@ export class AppBehaviorService {
                 keepRunningInBackground: this.#menuBar
                   ? parsed.menuBar !== false
                   : parsed.keepRunningInBackground === true,
+                showInDock: parsed.showInDock !== false,
                 keepAwake: parsed.keepAwake === true,
                 keepAwakeOnBattery: parsed.keepAwakeOnBattery === true,
+                quitGuard: isOneOf(QUIT_GUARDS, parsed.quitGuard) ? parsed.quitGuard : DEFAULT_QUIT_GUARD,
+                useGpu: parsed.useGpu !== false,
               }
             : null,
         ),
@@ -72,43 +80,55 @@ export class AppBehaviorService {
       if (Result.isSuccess(loaded)) {
         if (loaded.success !== null) {
           this.#keepRunningInBackground = loaded.success.keepRunningInBackground;
+          this.#showInDock = loaded.success.showInDock;
           this.#keepAwake = loaded.success.keepAwake;
           this.#keepAwakeOnBattery = loaded.success.keepAwakeOnBattery;
+          this.#quitGuard = loaded.success.quitGuard;
+          this.#useGpu = loaded.success.useGpu;
         }
       } else if (!isMissingFileError(loaded.failure.cause) && !(loaded.failure.cause instanceof SyntaxError))
         return yield* loaded.failure;
     });
   }
 
-  /** Read on each close of the main window. */
   get keepRunningInBackground(): boolean {
     return this.#offersBackground && this.#keepRunningInBackground;
   }
 
-  /** The user chose to keep this computer awake while it is on its power adapter. */
+  get hidesDockWithoutWindow(): boolean {
+    return this.#offersDockChoice() && this.#keepRunningInBackground && !this.#showInDock;
+  }
+
+  #offersDockChoice(): boolean {
+    return this.#offersBackground && this.#menuBar;
+  }
+
   get keepAwake(): boolean {
     return this.#offersKeepAwake && this.#keepAwake;
   }
 
-  /** The user chose to keep this computer awake on battery power too. */
   get keepAwakeOnBattery(): boolean {
     return this.#offersKeepAwake && this.#keepAwakeOnBattery;
+  }
+
+  get quitGuard(): QuitGuard {
+    return this.#offersQuitGuard ? this.#quitGuard : DEFAULT_QUIT_GUARD;
   }
 
   readonly get = Effect.fn("AppBehavior.get")(function* (this: AppBehaviorService) {
     const preference: AppBehaviorPreference = {
       launchAtLogin: yield* this.#readLoginItem(),
       keepRunningInBackground: this.#offersBackground ? this.#keepRunningInBackground : null,
+      showInDock: this.#offersDockChoice() ? this.#showInDock : null,
       keepAwake: this.#offersKeepAwake ? this.#keepAwake : null,
       keepAwakeOnBattery: this.#offersKeepAwake ? this.#keepAwakeOnBattery : null,
+      quitGuard: this.#offersQuitGuard ? this.#quitGuard : null,
+      useGpu: this.#offersGpuChoice ? this.#useGpu : null,
+      useGpuAtStart: this.#offersGpuChoice ? this.#useGpuAtStart() : null,
     };
     return preference;
   });
 
-  /**
-   * A login item that cannot be read is not offered, as in a development run. The keep-running
-   * switch does not depend on it, so its failure must not hide that switch or fail a save of it.
-   */
   #readLoginItem(): Effect.Effect<boolean | null> {
     if (!this.#loginItem) return Effect.succeed(null);
     return this.#loginItem.read().pipe(
@@ -130,27 +150,43 @@ export class AppBehaviorService {
     if (launchAtLogin !== undefined && loginItem)
       yield* this.#writes.withPermit(Effect.uninterruptible(loginItem.write(launchAtLogin)));
     const keepRunningInBackground = this.#offersBackground ? change.keepRunningInBackground : undefined;
+    const showInDock = this.#offersDockChoice() ? change.showInDock : undefined;
     const keepAwake = this.#offersKeepAwake ? change.keepAwake : undefined;
     const keepAwakeOnBattery = this.#offersKeepAwake ? change.keepAwakeOnBattery : undefined;
-    if (keepRunningInBackground !== undefined || keepAwake !== undefined || keepAwakeOnBattery !== undefined) {
+    const quitGuard = this.#offersQuitGuard ? change.quitGuard : undefined;
+    const useGpu = this.#offersGpuChoice ? change.useGpu : undefined;
+    if (
+      keepRunningInBackground !== undefined ||
+      showInDock !== undefined ||
+      keepAwake !== undefined ||
+      keepAwakeOnBattery !== undefined ||
+      quitGuard !== undefined ||
+      useGpu !== undefined
+    ) {
       yield* this.#writes.withPermit(
         Effect.uninterruptible(
           Effect.suspend(() => {
             const next = {
               keepRunningInBackground: keepRunningInBackground ?? this.#keepRunningInBackground,
+              showInDock: showInDock ?? this.#showInDock,
               keepAwake: keepAwake ?? this.#keepAwake,
               keepAwakeOnBattery: keepAwakeOnBattery ?? this.#keepAwakeOnBattery,
+              quitGuard: quitGuard ?? this.#quitGuard,
+              useGpu: useGpu ?? this.#useGpu,
             };
-            const { keepRunningInBackground: running, ...awake } = next;
+            const { keepRunningInBackground: running, ...others } = next;
             const file = this.#menuBar
-              ? { menuBar: running, ...awake }
-              : { keepRunningInBackground: running, ...awake };
+              ? { menuBar: running, ...others }
+              : { keepRunningInBackground: running, ...others };
             return writePreferenceFile(this.#path, { version: 1, ...file }).pipe(
               Effect.tap(() =>
                 Effect.sync(() => {
                   this.#keepRunningInBackground = next.keepRunningInBackground;
+                  this.#showInDock = next.showInDock;
                   this.#keepAwake = next.keepAwake;
                   this.#keepAwakeOnBattery = next.keepAwakeOnBattery;
+                  this.#quitGuard = next.quitGuard;
+                  this.#useGpu = next.useGpu;
                 }),
               ),
             );
@@ -162,12 +198,10 @@ export class AppBehaviorService {
     return yield* this.get();
   });
 
-  /** Points an existing login item at the running copy, which an update can move on Linux. */
   refreshLoginItem(): Effect.Effect<void, LoginItemFailure> {
     return this.#loginItem ? this.#writes.withPermit(Effect.uninterruptible(this.#loginItem.refresh())) : Effect.void;
   }
 
-  /** Called when the keep-running or a keep-awake choice is saved. */
   subscribe(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => {

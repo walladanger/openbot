@@ -6,6 +6,8 @@ export const messages = {
   "error.kind.timeout": "La requête a pris trop de temps. Vérifiez si l’action a abouti avant de réessayer.",
   "error.kind.storage":
     "L’espace de stockage est insuffisant. Libérez de l’espace sur l’ordinateur qui exécute OpenBot, puis réessayez.",
+  "error.kind.databaseBusy":
+    "OpenBot n’a pas pu enregistrer, car sa base de données est occupée. Patientez un instant, puis réessayez. Un autre programme sur l’ordinateur qui exécute OpenBot peut en être la cause.",
   "error.kind.filePermission":
     "OpenBot n’a pas l’autorisation d’effectuer cette action. Vérifiez les autorisations du fichier ou du dossier, puis réessayez.",
   "error.kind.notFound":
@@ -17,4 +19,7 @@ export const messages = {
   "error.kind.permission": "Vous n’avez pas l’autorisation d’effectuer cette action. Demandez l’accès au propriétaire.",
   "error.kind.rateLimit": "Trop de requêtes. Patientez un instant, puis réessayez.",
   "error.kind.service": "Le service est indisponible. Patientez un instant, puis réessayez.",
+  "error.kind.clock":
+    "La connexion sécurisée a échoué, car la date ou l’heure de l’ordinateur qui exécute OpenBot est probablement incorrecte. Corrigez la date et l’heure, puis réessayez.",
+  "error.kind.interrupted": "La connexion s’est fermée avant la fin de la réponse. Renvoyez votre message.",
 } as const satisfies PartialTranslation<typeof source>;

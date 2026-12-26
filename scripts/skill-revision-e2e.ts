@@ -1,0 +1,464 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { AgentSummary, SkillConversationEvent } from "@openbot/contracts/ipc";
+import { Effect, Exit, Schema } from "effect";
+import { zipSync } from "fflate";
+import { runLocalSkillTool } from "../src/backend/agent/skill-tools";
+import { AgentLifecycleFailed } from "../src/backend/agent-service";
+import { isMissingFileError } from "../src/backend/file-errors";
+import { localSkillLearner } from "../src/main/local-skill-learner";
+import { LocalSkillLibrary } from "../src/main/local-skill-library";
+import { localSkillTools } from "../src/main/local-skill-tools";
+import { SkillMarketplaceService } from "../src/main/skill-marketplace-service";
+
+interface CaseReport {
+  name: string;
+  status: "pass" | "fail";
+  reason?: string;
+}
+
+const report: {
+  status: "running" | "pass" | "fail";
+  cases: CaseReport[];
+  events: SkillConversationEvent[];
+} = { status: "running", cases: [], events: [] };
+
+const decodeLock = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      skills: Schema.Record(
+        Schema.String,
+        Schema.Struct({ version: Schema.Number, files: Schema.Record(Schema.String, Schema.String) }),
+      ),
+    }),
+  ),
+);
+
+const SLUG = "report-format";
+const ROOTS = [".agents/skills", ".claude/skills"];
+const skillFile = (body: string) =>
+  `---\nname: ${SLUG}\ndescription: Write the weekly report in the user's format.\n---\n${body}\n`;
+const V1 = skillFile("1. Collect the numbers.\n2. Write a long summary.");
+const V2 = skillFile("1. Collect the numbers.\n2. Write three bullets, no summary.");
+const V3 = skillFile("1. Collect the numbers from the CSV column `total_eur`.\n2. Write three bullets, no summary.");
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function agent(id: string, workspacePath: string): AgentSummary {
+  return {
+    id,
+    name: id,
+    title: "",
+    description: "",
+    notifications: false,
+    provider: "codex",
+    model: "gpt-5",
+    reasoningEffort: "medium",
+    threadId: null,
+    workspacePath,
+    preview: "",
+    updatedAt: null,
+    avatarSeed: id,
+    avatarHue: null,
+    avatarUrl: null,
+  };
+}
+
+async function writeSkill(workspace: string, folder: string, text: string): Promise<void> {
+  const path = join(workspace, folder, "SKILL.md");
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, text);
+}
+
+async function installed(workspace: string): Promise<{ version: number; texts: string[] } | null> {
+  const lock = decodeLock(await readFile(join(workspace, ".openbot/skills-lock.json"), "utf8"));
+  const entry = Object.values(lock.skills)[0];
+  if (!entry) return null;
+  const texts = await Promise.all(ROOTS.map((root) => readFile(join(workspace, root, SLUG, "SKILL.md"), "utf8")));
+  return { version: entry.version, texts };
+}
+
+async function main(): Promise<void> {
+  const base = await mkdtemp(join(tmpdir(), "openbot-skill-revision-"));
+  const callerWorkspace = join(base, "caller");
+  const otherWorkspace = join(base, "other");
+  const learnerWorkspace = join(base, "learner");
+  await mkdir(callerWorkspace);
+  await mkdir(otherWorkspace);
+  await mkdir(learnerWorkspace);
+  const agents = [agent("caller", callerWorkspace), agent("other", otherWorkspace), agent("learner", learnerWorkspace)];
+  const library = new LocalSkillLibrary(join(base, "library"), () => agents);
+  const network = () => Effect.die(new Error("A local skill must not use the marketplace."));
+  const service = new SkillMarketplaceService(
+    { requestAuthorized: network, downloadAuthorized: network, resolveApiUrl: (value) => value },
+    () => agents,
+    () => Effect.void,
+    library,
+  );
+  const tools = localSkillTools(service);
+  const refreshFails = new SkillMarketplaceService(
+    { requestAuthorized: network, downloadAuthorized: network, resolveApiUrl: (value) => value },
+    () => agents,
+    () =>
+      Effect.fail(new AgentLifecycleFailed({ operation: "refresh", cause: new Error("The agent did not refresh.") })),
+    library,
+  );
+  const learner = localSkillLearner(refreshFails);
+  const learnerLock = async () =>
+    decodeLock(await readFile(join(learnerWorkspace, ".openbot/skills-lock.json"), "utf8")).skills;
+  const run = (agentId: string, tool: string, args: unknown) =>
+    Effect.runPromiseExit(
+      runLocalSkillTool(
+        tools,
+        agentId,
+        tool,
+        args,
+        (target) => target ?? agentId,
+        (event) => report.events.push(event),
+      ),
+    );
+  let skillId = "";
+
+  async function scenario(name: string, check: () => Promise<void>): Promise<void> {
+    try {
+      await check();
+      report.cases.push({ name, status: "pass" });
+    } catch (error) {
+      const reason = error instanceof assert.AssertionError ? "Assertion failed." : "An operation failed.";
+      report.cases.push({ name, status: "fail", reason });
+    }
+  }
+
+  try {
+    await scenario("create installs revision 1 for the caller", async () => {
+      await writeSkill(callerWorkspace, "drafts/v1", V1);
+      const created = await run("caller", "create_skill", { sourcePath: "drafts/v1" });
+      assert.ok(Exit.isSuccess(created));
+      skillId = report.events.at(-1)?.skillId ?? "";
+      assert.match(skillId, /^local-skill-/u);
+      assert.deepEqual(await installed(callerWorkspace), { version: 1, texts: [V1, V1] });
+      assert.ok(Exit.isSuccess(await run("caller", "install_local_skill", { agentId: "other", skillId, revision: 1 })));
+      assert.deepEqual(await installed(otherWorkspace), { version: 1, texts: [V1, V1] });
+    });
+
+    await scenario("revise installs the new revision for the caller only", async () => {
+      await writeSkill(callerWorkspace, "drafts/v2", V2);
+      const before = report.events.length;
+      const revised = await run("caller", "revise_skill", { skillId, expectedRevision: 1, sourcePath: "drafts/v2" });
+      assert.ok(Exit.isSuccess(revised));
+      assert.deepEqual(
+        report.events.slice(before).map((event) => [event.action, event.revision]),
+        [["revised", 2]],
+      );
+      assert.deepEqual(await installed(callerWorkspace), { version: 2, texts: [V2, V2] });
+      assert.deepEqual(await installed(otherWorkspace), { version: 1, texts: [V1, V1] });
+    });
+
+    await scenario("revise from the agent's edited installed copy", async () => {
+      await writeFile(join(callerWorkspace, ".agents/skills", SLUG, "SKILL.md"), V3);
+      const revised = await run("caller", "revise_skill", {
+        skillId,
+        expectedRevision: 2,
+        sourcePath: `.agents/skills/${SLUG}`,
+      });
+      assert.ok(Exit.isSuccess(revised));
+      assert.deepEqual(await installed(callerWorkspace), { version: 3, texts: [V3, V3] });
+    });
+
+    await scenario("a user's edit of the installed copy is kept", async () => {
+      const edited = `${V3}\nMy own note.\n`;
+      await writeFile(join(callerWorkspace, ".claude/skills", SLUG, "SKILL.md"), edited);
+      await writeSkill(callerWorkspace, "drafts/v4", V2);
+      const revised = await run("caller", "revise_skill", { skillId, expectedRevision: 3, sourcePath: "drafts/v4" });
+      assert.ok(Exit.isFailure(revised));
+      assert.ok(String(revised.cause).includes("was saved as revision 4"));
+      assert.equal((await Effect.runPromise(library.get(skillId))).version, 4);
+      assert.equal(await readFile(join(callerWorkspace, ".claude/skills", SLUG, "SKILL.md"), "utf8"), edited);
+      assert.equal(hash(await readFile(join(callerWorkspace, ".agents/skills", SLUG, "SKILL.md"), "utf8")), hash(V3));
+    });
+
+    await scenario("create quotes an unquoted colon in the frontmatter", async () => {
+      const description = "Use when: the user asks for the monthly report";
+      const draft = `---\nname: monthly-report\ndescription: ${description}\n---\nWrite it.\n`;
+      await writeSkill(otherWorkspace, "drafts/colon", draft);
+      const created = await run("other", "create_skill", { sourcePath: "drafts/colon" });
+      assert.ok(Exit.isSuccess(created));
+      const saved = await Effect.runPromise(library.get(report.events.at(-1)?.skillId ?? ""));
+      assert.equal(saved.description, description);
+      assert.equal(saved.instructions, "Write it.");
+      assert.equal(await readFile(join(otherWorkspace, "drafts/colon/SKILL.md"), "utf8"), draft);
+    });
+
+    await scenario("a stored revision with an unquoted colon can be listed, read, revised and installed", async () => {
+      const legacyId = "local-skill-00000000-0000-4000-8000-000000000032";
+      const description = "Audit the docs against an open pull request: check each changed page";
+      const legacy = `---\nname: docs-audit\ndescription: ${description}\n---\nCheck the docs.\n`;
+      const stored = zipSync({ "SKILL.md": new TextEncoder().encode(legacy) });
+      await mkdir(join(base, "library", legacyId, "1"), { recursive: true });
+      await writeFile(join(base, "library", legacyId, "1", "bundle.zip"), stored);
+
+      const listed = await run("caller", "list_local_skills", {});
+      assert.ok(Exit.isSuccess(listed));
+      assert.ok(Array.isArray(listed.value));
+      assert.ok(listed.value.some((skill: { id: string }) => skill.id === legacyId));
+
+      const read = await run("caller", "read_local_skill", { skillId: legacyId });
+      assert.ok(Exit.isSuccess(read));
+      const detail = await Effect.runPromise(library.get(legacyId, 1));
+      assert.equal(detail.description, description);
+      assert.equal(detail.instructions, "Check the docs.");
+      assert.equal(detail.bundleSha256, createHash("sha256").update(stored).digest("hex"));
+
+      const installedOld = await run("other", "install_local_skill", { skillId: legacyId, revision: 1 });
+      assert.ok(Exit.isSuccess(installedOld));
+      for (const root of ROOTS) {
+        const text = await readFile(join(otherWorkspace, root, "docs-audit/SKILL.md"), "utf8");
+        assert.ok(text.includes(`description: ${JSON.stringify(description)}`));
+      }
+      const states = await Effect.runPromise(service.listInstalled("other"));
+      assert.equal(states.find((skill) => skill.skillId === legacyId)?.state, "installed");
+
+      await writeSkill(callerWorkspace, "drafts/docs-audit", legacy.replace("Check the docs.", "Check every page."));
+      const revised = await run("caller", "revise_skill", {
+        skillId: legacyId,
+        expectedRevision: 1,
+        sourcePath: "drafts/docs-audit",
+      });
+      assert.ok(Exit.isSuccess(revised));
+      const installedLegacy = await run("other", "install_local_skill", { skillId: legacyId, revision: 2 });
+      assert.ok(Exit.isSuccess(installedLegacy));
+      const installedText = await readFile(join(otherWorkspace, ".agents/skills/docs-audit/SKILL.md"), "utf8");
+      assert.ok(installedText.includes(`description: ${JSON.stringify(description)}`));
+      assert.deepEqual(
+        new Uint8Array(await readFile(join(base, "library", legacyId, "1", "bundle.zip"))),
+        new Uint8Array(stored),
+      );
+    });
+
+    await scenario("a learned update revises a stored revision with an unquoted colon", async () => {
+      const legacyId = "local-skill-00000000-0000-4000-8000-000000000033";
+      const legacy = "---\nname: release-check\ndescription: Check the release: tags and notes\n---\nCheck the tag.\n";
+      const stored = zipSync({ "SKILL.md": new TextEncoder().encode(legacy) });
+      await mkdir(join(base, "library", legacyId, "1"), { recursive: true });
+      await writeFile(join(base, "library", legacyId, "1", "bundle.zip"), stored);
+
+      const description = "Check the release: tags, notes and assets";
+      const learned = await Effect.runPromiseExit(
+        localSkillLearner(service).save(
+          "caller",
+          {
+            action: "update",
+            skillId: legacyId,
+            expectedRevision: 1,
+            description,
+            instructions: "Check the tag and the assets.",
+          },
+          "automatic",
+        ),
+      );
+      assert.ok(Exit.isSuccess(learned));
+      assert.equal(learned.value.revision, 2);
+      const saved = await Effect.runPromise(library.get(legacyId, 2));
+      assert.equal(saved.name, "release-check");
+      assert.equal(saved.description, description);
+      assert.equal(saved.instructions, "Check the tag and the assets.");
+      assert.deepEqual(
+        new Uint8Array(await readFile(join(base, "library", legacyId, "1", "bundle.zip"))),
+        new Uint8Array(stored),
+      );
+    });
+
+    await scenario("create saves a name with no Latin letter", async () => {
+      const name = "月次レポート";
+      await writeSkill(
+        otherWorkspace,
+        "drafts/japanese",
+        `---\nname: ${name}\ndescription: 月次レポートを書く\n---\n書く。\n`,
+      );
+      const created = await run("other", "create_skill", { sourcePath: "drafts/japanese" });
+      assert.ok(Exit.isSuccess(created));
+      const saved = await Effect.runPromise(library.get(report.events.at(-1)?.skillId ?? ""));
+      assert.equal(saved.name, name);
+    });
+
+    await scenario(
+      "a learned skill stays in the library when its install is written but the refresh fails",
+      async () => {
+        const created = await Effect.runPromiseExit(
+          learner.save(
+            "learner",
+            {
+              action: "create",
+              name: "deploy-steps",
+              description: "Deploy the site.",
+              instructions: "1. Build.\n2. Upload.",
+            },
+            "manual",
+          ),
+        );
+        assert.ok(Exit.isFailure(created));
+        const [learnedId, entry] = Object.entries(await learnerLock())[0] ?? [];
+        assert.ok(learnedId && entry);
+        assert.equal(entry.version, 1);
+        assert.equal((await Effect.runPromise(library.get(learnedId))).version, 1);
+        assert.ok(await Effect.runPromise(refreshFails.inLocalLibrary(learnedId)));
+
+        const revised = await Effect.runPromiseExit(
+          learner.save(
+            "learner",
+            {
+              action: "update",
+              skillId: learnedId,
+              expectedRevision: 1,
+              description: "Deploy the site.",
+              instructions: "1. Build.\n2. Test.\n3. Upload.",
+            },
+            "manual",
+          ),
+        );
+        assert.ok(Exit.isFailure(revised));
+        assert.equal((await learnerLock())[learnedId]?.version, 2);
+        assert.equal((await Effect.runPromise(library.get(learnedId))).version, 2);
+      },
+    );
+
+    await scenario("a skill missing from the library gives recovery steps that work", async () => {
+      const recovered = async (workspace: string, agentId: string, savesDraftFirst: boolean) => {
+        const name = `${agentId}-lost`;
+        const text = `---\nname: ${name}\ndescription: Lost skill.\n---\nKeep this text.\n`;
+        await writeSkill(workspace, `drafts/${name}`, text);
+        assert.ok(Exit.isSuccess(await run(agentId, "create_skill", { sourcePath: `drafts/${name}` })));
+        const lostId = report.events.at(-1)?.skillId ?? "";
+        await rm(join(base, "library", lostId), { recursive: true });
+
+        const steps = `Copy .agents/skills/${name} to another folder in the workspace, remove ${lostId} with uninstall_skill`;
+        const refused = [
+          await run(agentId, "read_local_skill", { skillId: lostId }),
+          await run(agentId, "revise_skill", { skillId: lostId, expectedRevision: 1, sourcePath: `drafts/${name}` }),
+          await run(agentId, "install_local_skill", { skillId: lostId, revision: 1 }),
+        ];
+        for (const result of refused) {
+          assert.ok(Exit.isFailure(result));
+          assert.ok(String(result.cause).includes(`${steps}, then use create_skill with the copy.`));
+        }
+
+        const helper = agentId === "caller" ? "other" : "caller";
+        const forOther = await run(helper, "install_local_skill", { agentId, skillId: lostId, revision: 1 });
+        assert.ok(Exit.isFailure(forOther));
+        assert.ok(String(forOther.cause).includes("This local skill does not exist."));
+
+        let savedId = "";
+        if (savesDraftFirst) {
+          const blocked = await run(agentId, "create_skill", { sourcePath: `drafts/${name}` });
+          assert.ok(Exit.isFailure(blocked));
+          savedId = (await Effect.runPromise(library.list())).find((skill) => skill.slug === name)?.id ?? "";
+          const expected = `${steps}, then install skill ${savedId} revision 1 with install_local_skill.`;
+          const reread = await run(agentId, "read_local_skill", { skillId: lostId });
+          assert.ok(Exit.isFailure(reread));
+          for (const result of [blocked, reread]) assert.ok(String(result.cause).includes(expected));
+          const fromScreen = await Effect.runPromiseExit(tools.install({ agentId, skillId: savedId, revision: 1 }));
+          const fromHelper = await run(helper, "install_local_skill", { agentId, skillId: savedId, revision: 1 });
+          for (const result of [fromScreen, fromHelper]) {
+            assert.ok(Exit.isFailure(result));
+            assert.ok(String(result.cause).includes("Another installed skill uses this folder name."));
+            assert.ok(!String(result.cause).includes("uninstall_skill"));
+          }
+        }
+
+        const copied = await readFile(join(workspace, ".agents/skills", name, "SKILL.md"), "utf8");
+        await writeSkill(workspace, `drafts/${name}-copy`, copied);
+        assert.ok(Exit.isSuccess(await run(agentId, "uninstall_skill", { skillId: lostId })));
+        if (savesDraftFirst)
+          assert.ok(Exit.isSuccess(await run(agentId, "install_local_skill", { skillId: savedId, revision: 1 })));
+        else {
+          assert.ok(Exit.isSuccess(await run(agentId, "create_skill", { sourcePath: `drafts/${name}-copy` })));
+          savedId = report.events.at(-1)?.skillId ?? "";
+        }
+        assert.ok(Exit.isSuccess(await run(agentId, "read_local_skill", { skillId: savedId })));
+        const revision = { skillId: savedId, expectedRevision: 1, sourcePath: `drafts/${name}-copy` };
+        assert.ok(Exit.isSuccess(await run(agentId, "revise_skill", revision)));
+        assert.equal(await readFile(join(workspace, ".agents/skills", name, "SKILL.md"), "utf8"), text);
+      };
+      await recovered(callerWorkspace, "caller", false);
+      await recovered(otherWorkspace, "other", true);
+
+      const unknown = await run("caller", "read_local_skill", {
+        skillId: "local-skill-00000000-0000-4000-8000-000000000098",
+      });
+      assert.ok(Exit.isFailure(unknown));
+      assert.ok(String(unknown.cause).includes("This local skill does not exist."));
+    });
+
+    await scenario("a lost skill keeps its text when another agent saved a different skill with its name", async () => {
+      const skill = (name: string, text: string) => `---\nname: ${name}\ndescription: Deploy.\n---\n${text}\n`;
+      await writeSkill(callerWorkspace, "drafts/deploy", skill("deploy", "Deploy the shop."));
+      assert.ok(Exit.isSuccess(await run("caller", "create_skill", { sourcePath: "drafts/deploy" })));
+      const lostId = report.events.at(-1)?.skillId ?? "";
+      await rm(join(base, "library", lostId), { recursive: true });
+      await writeSkill(otherWorkspace, "drafts/deploy", skill("deploy", "Deploy the blog."));
+      assert.ok(Exit.isSuccess(await run("other", "create_skill", { sourcePath: "drafts/deploy" })));
+      const otherId = report.events.at(-1)?.skillId ?? "";
+
+      const attempts = [
+        await run("caller", "read_local_skill", { skillId: lostId }),
+        await run("caller", "revise_skill", { skillId: lostId, expectedRevision: 1, sourcePath: "drafts/deploy" }),
+        await run("caller", "install_local_skill", { skillId: lostId, revision: 1 }),
+      ];
+      for (const result of attempts) {
+        assert.ok(Exit.isFailure(result));
+        const steps = String(result.cause);
+        assert.ok(steps.includes("change the name in the SKILL.md of the copy and use create_skill with it."));
+        assert.ok(!steps.includes(otherId));
+      }
+
+      await writeSkill(callerWorkspace, "drafts/shop-deploy", skill("shop-deploy", "Deploy the shop."));
+      assert.ok(Exit.isSuccess(await run("caller", "uninstall_skill", { skillId: lostId })));
+      assert.ok(Exit.isSuccess(await run("caller", "create_skill", { sourcePath: "drafts/shop-deploy" })));
+      const kept = await readFile(join(callerWorkspace, ".agents/skills/shop-deploy/SKILL.md"), "utf8");
+      assert.ok(kept.includes("Deploy the shop."));
+      assert.equal((await Effect.runPromise(library.get(otherId))).instructions, "Deploy the blog.");
+    });
+
+    await scenario("a learned skill that could not be installed is withdrawn from the library", async () => {
+      await writeSkill(
+        learnerWorkspace,
+        ".agents/skills/own-notes",
+        "---\nname: own-notes\ndescription: Mine.\n---\nMine.\n",
+      );
+      const created = await Effect.runPromiseExit(
+        learner.save(
+          "learner",
+          {
+            action: "create",
+            name: "own-notes",
+            description: "Notes.",
+            instructions: "Write notes.",
+          },
+          "manual",
+        ),
+      );
+      assert.ok(Exit.isFailure(created));
+      const listed = await Effect.runPromise(library.list());
+      assert.ok(!listed.some((skill) => skill.slug === "own-notes"));
+      assert.equal(Object.keys(await learnerLock()).length, 1);
+      assert.ok(
+        !(await Effect.runPromise(refreshFails.inLocalLibrary("local-skill-00000000-0000-4000-8000-000000000099"))),
+      );
+    });
+  } finally {
+    await rm(base, { recursive: true, force: true }).catch((error: unknown) => {
+      if (!isMissingFileError(error)) throw error;
+    });
+  }
+  report.status = report.cases.every((item) => item.status === "pass") ? "pass" : "fail";
+}
+
+await main().catch(() => {
+  report.status = "fail";
+});
+await mkdir(".openbot-build", { recursive: true });
+await writeFile(".openbot-build/skill-revision-e2e.json", `${JSON.stringify(report, null, 2)}\n`);
+process.stdout.write(`${JSON.stringify({ status: report.status, cases: report.cases })}\n`);
+process.exitCode = report.status === "pass" ? 0 : 1;

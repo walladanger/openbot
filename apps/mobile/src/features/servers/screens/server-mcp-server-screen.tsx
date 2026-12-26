@@ -2,19 +2,30 @@ import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import type { McpServerConfig, McpTestResult, McpTransport } from "@openbot/contracts/ipc";
 import { matchingSourceKeys } from "@openbot/i18n/source";
 import { router, Stack, useLocalSearchParams } from "expo-router";
-import { usePreventRemove } from "expo-router/react-navigation";
 import { Typography } from "heroui-native";
 import { useEffect, useRef, useState } from "react";
-import { Alert, View } from "react-native";
+import { View } from "react-native";
 import { useUniwind } from "uniwind";
+import { showFailureAlert } from "@/features/analytics/failure-reports";
+import { McpAccessSection } from "@/features/servers/components/mcp-access-section";
 import { ListField, PairField } from "@/features/servers/components/repeatable-fields";
+import { ServerLoadFailedView } from "@/features/servers/components/server-load-failed-view";
+import { ServerUnavailablePage } from "@/features/servers/components/server-unavailable-page";
+import { SignInSteps } from "@/features/servers/components/sign-in-steps";
 import {
   type McpServerDraft,
   mcpServerConfig,
   mcpServerDraft,
   mcpServerDraftChanged,
   mcpServerDraftErrors,
+  mcpServerInstallDraft,
 } from "@/features/servers/model/mcp-server-draft";
+import { useMcpSignInApp } from "@/features/servers/model/use-mcp-sign-in-app";
+import {
+  McpSignInResultError,
+  RELAY_PASTE_PLACEHOLDER,
+  useMcpSignInRelay,
+} from "@/features/servers/model/use-mcp-sign-in-relay";
 import { useServerMcp } from "@/features/servers/model/use-server-mcp";
 import {
   SettingsContent,
@@ -23,76 +34,142 @@ import {
   SettingsSection,
 } from "@/features/settings/components/settings-content";
 import { SettingsPicker, SettingsSwitch } from "@/features/settings/components/settings-controls";
-import { useMobileWorkspaceActions } from "@/features/workspace/context/mobile-workspace-context";
+import { RowIcon } from "@/features/settings/components/settings-row-icon";
+import {
+  useMobileWorkspaceActions,
+  useMobileWorkspaceSelector,
+} from "@/features/workspace/context/mobile-workspace-context";
+import { SaveError } from "@/shared/components/save-error";
 import { SheetFormField } from "@/shared/components/sheet-form-field";
 import { SheetSaveAction } from "@/shared/components/sheet-save-action";
 import { haptics } from "@/shared/lib/haptics";
-import { useText } from "@/shared/lib/text";
+import { showConfirmSheet } from "@/shared/lib/state-feedback";
+import { currentText, useText } from "@/shared/lib/text";
+import { useDiscardGuard } from "@/shared/lib/use-discard-guard";
+import { KeyRound, LogIn, LogOut, PlugZap, Trash2 } from "@/shared/ui/icons";
 
-/** The host answers that the server wants a sign-in. This phone cannot sign in to an MCP server yet. */
 const SIGN_IN_ERRORS = new Set([
   "error.backend.mcpSignInRequired",
   "error.backend.mcpSignInOnHost",
   "error.backend.mcpSignInTimedOut",
+  "error.backend.mcpSignInRefused",
   "error.mcp.signInOnHost",
 ]);
 
-// Code, paths and addresses, the same in each language. The desktop form shows the same examples.
+const SIGN_IN_APP_ERRORS = new Set(["error.backend.mcpSignInAppNeeded", "error.backend.mcpRegistrationUnavailable"]);
+
 const COMMAND_PLACEHOLDER = "openai-dev-mcp";
 const WORKING_DIRECTORY_PLACEHOLDER = "~/code";
 const URL_PLACEHOLDER = "https://mcp.example.com/mcp";
 
 type TestState = { status: "testing" } | { status: "done"; result: McpTestResult };
 
-/**
- * Server sheet > MCP servers > one server, or a new one without `mcpServerId`. The header action
- * saves it. A saved server turns on and off at once, and can be tested, signed out and removed.
- */
+type McpAction = "save" | "toggle" | "signOut" | "remove";
+
+const ACTION_FAILED_TITLES = {
+  toggle: "mobile.server.mcp.toggleFailedTitle",
+  signOut: "mobile.server.mcp.signOutFailedTitle",
+  remove: "mobile.server.mcp.removeFailedTitle",
+} as const satisfies Record<Exclude<McpAction, "save">, string>;
+
+function isSignInError(error: string | null | undefined): boolean {
+  const key = error ? matchingSourceKeys(error)[0] : undefined;
+  return Boolean(key && SIGN_IN_ERRORS.has(key));
+}
+
+function isSignInAppError(error: string | null | undefined): boolean {
+  const key = error ? matchingSourceKeys(error)[0] : undefined;
+  return Boolean(key && SIGN_IN_APP_ERRORS.has(key));
+}
+
+function needsSignInApp(cause: unknown): boolean {
+  return cause instanceof McpSignInResultError && SIGN_IN_APP_ERRORS.has(cause.sourceKey ?? "");
+}
+
+function isRegistrationRefusal(cause: unknown): boolean {
+  return cause instanceof McpSignInResultError && cause.sourceKey === "error.backend.mcpRegistrationRefused";
+}
+
 export function ServerMcpServerScreen() {
   const { t } = useText();
-  const { serverId, mcpServerId } = useLocalSearchParams<{ serverId: string; mcpServerId?: string }>();
+  const { serverId, mcpServerId, signIn, installName, installUrl } = useLocalSearchParams<{
+    serverId: string;
+    mcpServerId?: string;
+    signIn?: string;
+    installName?: string;
+    installUrl?: string;
+  }>();
+  const [install] = useState(() => (mcpServerId ? null : mcpServerInstallDraft(installName, installUrl)));
   const mcp = useServerMcp(serverId);
   const saved = mcpServerId ? mcp.list.data?.find((config) => config.id === mcpServerId) : undefined;
-  if (!mcp.server || !mcp.canManage || (mcpServerId && !saved))
+  if (!mcp.server || !mcp.canManage)
+    return (
+      <ServerUnavailablePage
+        serverId={serverId}
+        permits={(checks) => checks.canManageMcpServers(serverId)}
+        needed="member"
+      />
+    );
+  if (mcpServerId && !saved)
     return (
       <SettingsContent>
-        <SettingsNote>
-          {!mcp.server
-            ? t("mobile.server.unavailable")
-            : !mcp.canManage
-              ? t("mobile.server.mcp.unavailable")
-              : mcp.list.isPending && !mcp.list.isError
-                ? t("mobile.server.mcp.loading")
-                : t("mobile.server.mcp.gone")}
-        </SettingsNote>
+        {mcp.list.isError ? (
+          <ServerLoadFailedView
+            title={t("mobile.server.mcp.loadFailed")}
+            error={mcp.list.error}
+            retrying={mcp.list.isFetching}
+            onRetry={() => void mcp.list.refetch()}
+          />
+        ) : (
+          <SettingsNote>{t(mcp.list.isPending ? "mobile.server.mcp.loading" : "mobile.server.mcp.gone")}</SettingsNote>
+        )}
       </SettingsContent>
     );
-  return <McpServerForm key={saved?.id ?? "new"} serverId={serverId} saved={saved} mcp={mcp} />;
+  return (
+    <McpServerForm
+      key={saved?.id ?? "new"}
+      serverId={serverId}
+      saved={saved}
+      mcp={mcp}
+      signInRequested={signIn === "1"}
+      install={install}
+    />
+  );
 }
 
 function McpServerForm({
   serverId,
   saved,
   mcp,
+  signInRequested,
+  install,
 }: {
   serverId: string;
   saved: McpServerConfig | undefined;
   mcp: ReturnType<typeof useServerMcp>;
+  signInRequested: boolean;
+  install: McpServerDraft | null;
 }) {
   const { t, sourceText, errorMessage } = useText();
   const { theme } = useUniwind();
   const { saveMcpServer, removeMcpServer, setMcpServerEnabled, testMcpServer, signOutMcpServer } =
     useMobileWorkspaceActions();
   const { action, perform, setList, setSignIns } = mcp;
-  const [draft, setDraft] = useState<McpServerDraft>(() => mcpServerDraft(saved));
-  // A new server keeps its switch in the draft. A saved one turns on and off at once.
+  const canRelay = useMobileWorkspaceSelector((workspace) => workspace.canRelayMcpSignIn(serverId));
+  const relay = useMcpSignInRelay(serverId);
+  const { setError: setSignInError } = relay;
+  const signInApp = useMcpSignInApp(serverId, saved?.transport === "http" ? saved.id : undefined);
+  const signInAppChanges = signInApp.loaded.data?.changes ?? 0;
+  const seenSignInAppChanges = useRef(signInAppChanges);
+  const [signInAppNeeded, setSignInAppNeeded] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const [address, setAddress] = useState("");
+  const [draft, setDraft] = useState<McpServerDraft>(() => install ?? mcpServerDraft(saved));
   const [newEnabled, setNewEnabled] = useState(true);
   const [test, setTest] = useState<TestState | null>(null);
-  // Each test and each edit makes the result of an older test stale.
   const testRun = useRef(0);
-  // Navigation runs a render later, once the guard below reads `leaving`.
+  const lastAction = useRef<McpAction>("save");
   const [leaving, setLeaving] = useState(false);
-  // The list without a removed server. It is shown after this page goes, so the page does not say "gone".
   const removedList = useRef<McpServerConfig[] | null>(null);
   const showList = useRef(setList);
   showList.current = setList;
@@ -106,41 +183,76 @@ function McpServerForm({
   const enabled = saved?.enabled ?? newEnabled;
   const config = mcpServerConfig(draft, saved?.id ?? "", enabled);
   const errors = mcpServerDraftErrors(config);
-  const valid = !errors.name && !errors.command && !errors.url;
+  const valid = !errors.name && !errors.command && !errors.url && !errors.headers;
   const dirty = mcpServerDraftChanged(draft, saved);
+  const atSavedAddress = saved?.transport === "http" && config.transport === "http" && config.url === saved.url.trim();
+  const showSignInApp =
+    signInApp.available &&
+    atSavedAddress &&
+    (signInAppNeeded || signInApp.loaded.isError || Boolean(signInApp.loaded.data?.app));
   const signedIn =
     saved?.transport === "http" &&
     Boolean(mcp.signIns.data?.some((state) => state.mcpServerId === saved.id && state.signedIn));
-  const busy = action.isPending || test?.status === "testing";
+  const signInsKnown = mcp.signIns.isSuccess;
+  const testAsksSignIn = test?.status === "done" && isSignInError(test.result.error);
+  const relayShown = signingIn || relay.state.phase !== "idle" || (relay.error !== null && !dirty);
+  const showSignIn =
+    saved?.transport === "http" &&
+    !signedIn &&
+    (relayShown || (canRelay && !dirty && (signInsKnown || signInRequested || testAsksSignIn)));
+  const busy = action.isPending || test?.status === "testing" || signingIn;
+  const requestedSignInStarted = useRef(false);
 
-  // Discard turns prevention off before it repeats the action, so the hook does not warn.
-  const [discarding, setDiscarding] = useState(false);
-  usePreventRemove(!discarding && (dirty || action.isPending) && !leaving, ({ repeat }) => {
-    if (action.isPending) return;
-    void haptics.notification("warning");
-    Alert.alert(t("mobile.agent.discard.title"), t("mobile.agent.discard.body"), [
-      { text: t("mobile.agent.discard.keepEditing"), style: "cancel" },
-      {
-        text: t("mobile.agent.discard.discard"),
-        style: "destructive",
-        onPress: () => {
-          setDiscarding(true);
-          repeat();
-        },
-      },
-    ]);
+  useEffect(() => {
+    if (requestedSignInStarted.current || !signInRequested || !showSignIn || busy) return;
+    if (!signInsKnown || mcp.signIns.isFetching) return;
+    requestedSignInStarted.current = true;
+    startSignIn();
   });
+
+  useEffect(() => {
+    if (seenSignInAppChanges.current === signInAppChanges) return;
+    seenSignInAppChanges.current = signInAppChanges;
+    testRun.current += 1;
+    setTest(null);
+    setSignInAppNeeded(false);
+    setSignInError(null);
+  }, [signInAppChanges, setSignInError]);
+
+  useDiscardGuard((dirty || action.isPending) && !leaving, { busy: () => action.isPending });
 
   function edit(change: Partial<McpServerDraft>) {
     setDraft((current) => ({ ...current, ...change }));
-    // A result describes the settings that were tested.
     testRun.current += 1;
     setTest(null);
     if (action.error) action.reset();
   }
 
+  function act(kind: McpAction, operation: () => Promise<void>): Promise<boolean> {
+    lastAction.current = kind;
+    return perform(
+      async () => {
+        try {
+          await operation();
+        } catch (cause) {
+          if (kind !== "save") {
+            const failed = currentText();
+            showFailureAlert(
+              cause,
+              "settings",
+              failed.t(ACTION_FAILED_TITLES[kind], { name: saved?.name ?? "" }),
+              failed.errorMessage(cause, failed.t("mobile.server.mcp.actionFailed")),
+            );
+          }
+          throw cause;
+        }
+      },
+      { failureSheet: kind !== "save" },
+    );
+  }
+
   function save() {
-    void perform(async () => {
+    void act("save", async () => {
       await setList(await saveMcpServer(config, serverId));
     }).then((done) => {
       if (done) setLeaving(true);
@@ -156,6 +268,7 @@ function McpServerForm({
         if (run !== testRun.current) return;
         void haptics.notification(result.error ? "error" : "success");
         setTest({ status: "done", result });
+        if (atSavedAddress && isSignInAppError(result.error)) setSignInAppNeeded(true);
       })
       .catch((cause: unknown) => {
         if (run !== testRun.current) return;
@@ -167,15 +280,136 @@ function McpServerForm({
       });
   }
 
+  function startSignIn() {
+    if (!saved || busy) return;
+    setSigningIn(true);
+    setAddress("");
+    relay
+      .signIn(saved)
+      .then(async () => {
+        if (!relay.mounted.current) return;
+        void haptics.notification("success");
+        testRun.current += 1;
+        setTest(null);
+        await mcp.signIns.refetch();
+      })
+      .catch((cause: unknown) => {
+        if (!relay.mounted.current) return;
+        void haptics.notification("error");
+        if (needsSignInApp(cause)) {
+          setSignInAppNeeded(true);
+          relay.setError(signInAppMessage());
+          return;
+        }
+        relay.setError(
+          isRegistrationRefusal(cause)
+            ? t("mobile.server.mcp.signInNotOffered")
+            : errorMessage(cause, t("mobile.marketplace.app.connectFailed")),
+        );
+      })
+      .finally(() => {
+        if (relay.mounted.current) setSigningIn(false);
+      });
+  }
+
+  function signInAppMessage(): string {
+    if (!signInApp.available) return t("mobile.server.mcp.signInApp.neededOnComputer");
+    return t(atSavedAddress ? "mobile.server.mcp.signInApp.needed" : "mobile.server.mcp.signInApp.neededSaveFirst");
+  }
+
   function testMessage(state: TestState): string {
     if (state.status === "testing") return t("mobile.server.mcp.testing");
     const { error, toolCount } = state.result;
+    if (!error && toolCount === 0) return t("mobile.server.mcp.noTools");
     if (!error) return t("mobile.server.mcp.connected", { count: toolCount });
-    const key = matchingSourceKeys(error)[0];
-    return key && SIGN_IN_ERRORS.has(key) ? t("mobile.server.mcp.signInOnComputer") : sourceText(error);
+    if (isSignInAppError(error)) return signInAppMessage();
+    if (!isSignInError(error)) return sourceText(error);
+    if (showSignIn) return t("mobile.server.mcp.signInHere");
+    return matchingSourceKeys(error)[0] === "error.backend.mcpSignInRefused"
+      ? sourceText(error)
+      : t("mobile.server.mcp.signInOnComputer");
   }
 
-  const locked = action.isPending;
+  const relayPage = relay.state.phase === "signIn" ? relay.state : null;
+
+  const signInSection = showSignIn ? (
+    <View className="gap-3">
+      {relayPage?.paste && !relayPage.returnsToApp && saved ? (
+        <SettingsSection>
+          <SignInSteps
+            steps={[
+              t("mobile.marketplace.app.stepOpen", { name: saved.name }),
+              t("mobile.marketplace.app.stepAllow"),
+              t("mobile.marketplace.app.stepBlank"),
+              t("mobile.marketplace.app.stepCopy"),
+              t("mobile.marketplace.app.stepPaste"),
+            ]}
+          />
+        </SettingsSection>
+      ) : null}
+      <SettingsSection footer={t("mobile.marketplace.app.signInIntro")}>
+        <SettingsRow
+          disclosure={false}
+          disabled={relayPage ? false : busy}
+          leading={<RowIcon icon={LogIn} tone="accent" />}
+          onPress={relayPage ? relay.reopen : startSignIn}
+        >
+          <Typography.Paragraph className="text-accent">
+            {relayPage
+              ? t("mobile.marketplace.app.openAgain")
+              : signingIn
+                ? t("mobile.marketplace.app.waiting")
+                : t("mobile.server.mcp.signIn")}
+          </Typography.Paragraph>
+        </SettingsRow>
+      </SettingsSection>
+      <SaveError error={relay.error} className="px-4" />
+      {relayPage?.paste ? (
+        <View className="gap-3">
+          <SheetFormField
+            label={t("mobile.marketplace.app.pasteLabel")}
+            placeholder={RELAY_PASTE_PLACEHOLDER}
+            value={address}
+            autoCapitalize="none"
+            autoCorrect={false}
+            inputMode="url"
+            onChangeText={setAddress}
+          />
+          <SettingsSection>
+            <SettingsRow
+              disclosure={false}
+              disabled={!address.trim() || relay.pasting}
+              onPress={() => void relay.paste(address)}
+            >
+              <Typography.Paragraph className="text-accent">
+                {relay.pasting ? t("mobile.marketplace.app.connecting") : t("mobile.marketplace.app.finishSignIn")}
+              </Typography.Paragraph>
+            </SettingsRow>
+          </SettingsSection>
+        </View>
+      ) : null}
+    </View>
+  ) : null;
+
+  const signInAppSection =
+    showSignInApp && saved ? (
+      <SettingsSection footer={t("mobile.server.mcp.signInApp.description")}>
+        <SettingsRow
+          disabled={busy}
+          leading={<RowIcon icon={KeyRound} tone="accent" />}
+          onPress={() =>
+            router.push({
+              pathname: "/server-settings/mcp-sign-in-app",
+              params: { serverId, mcpServerId: saved.id },
+            })
+          }
+        >
+          <Typography.Paragraph>{t("mobile.server.mcp.signInApp.title")}</Typography.Paragraph>
+        </SettingsRow>
+      </SettingsSection>
+    ) : null;
+
+  const locked = action.isPending || signingIn;
   return (
     <SettingsContent>
       <Stack.Screen options={{ title: saved ? saved.name : t("mobile.server.mcp.addTitle") }} />
@@ -186,6 +420,13 @@ function McpServerForm({
         label={saved ? undefined : t("mobile.server.mcp.addConfirm")}
         onSave={save}
       />
+      {signInRequested ? signInSection : null}
+      {signInRequested ? signInAppSection : null}
+      {install ? (
+        <Typography.Paragraph className="px-4 text-grouped-secondary">
+          {t("mobile.server.mcp.fromLink")}
+        </Typography.Paragraph>
+      ) : null}
       <View className="gap-5">
         <SheetFormField
           label={t("mobile.server.mcp.name")}
@@ -320,7 +561,7 @@ function McpServerForm({
           />
           <PairField
             title={t("mobile.server.mcp.headers")}
-            footer={t("mobile.server.mcp.headersHint")}
+            footer={errors.headers ? sourceText(errors.headers) : t("mobile.server.mcp.headersHint")}
             items={draft.headers}
             maxItems={INPUT_LIMITS.mcpHeaders}
             maxKeyLength={INPUT_LIMITS.mcpEnvName}
@@ -348,27 +589,36 @@ function McpServerForm({
                 setNewEnabled(next);
                 return;
               }
-              void perform(async () => {
+              void act("toggle", async () => {
                 await setList(await setMcpServerEnabled(saved.id, next, serverId));
               });
             }}
           />
         </SettingsRow>
       </SettingsSection>
+      {saved ? <McpAccessSection serverId={serverId} mcpServerId={saved.id} name={saved.name} /> : null}
       <SettingsSection footer={test ? testMessage(test) : t("mobile.server.mcp.testDescription")}>
-        <SettingsRow disclosure={false} disabled={busy || !valid} onPress={runTest}>
+        <SettingsRow
+          disclosure={false}
+          disabled={busy || !valid}
+          leading={<RowIcon icon={PlugZap} tone="accent" />}
+          onPress={runTest}
+        >
           <Typography.Paragraph className="text-accent">
             {test?.status === "testing" ? t("mobile.server.mcp.testing") : t("mobile.server.mcp.test")}
           </Typography.Paragraph>
         </SettingsRow>
       </SettingsSection>
+      {signInRequested ? null : signInSection}
+      {signInRequested ? null : signInAppSection}
       {signedIn && saved ? (
         <SettingsSection footer={t("mobile.server.mcp.signedInDescription", { server: mcp.server?.name ?? "" })}>
           <SettingsRow
             disclosure={false}
             disabled={busy}
+            leading={<RowIcon icon={LogOut} tone="accent" />}
             onPress={() =>
-              void perform(async () => {
+              void act("signOut", async () => {
                 setSignIns(await signOutMcpServer(saved.id, serverId));
               })
             }
@@ -377,30 +627,39 @@ function McpServerForm({
           </SettingsRow>
         </SettingsSection>
       ) : null}
-      {action.error ? (
-        <Typography.Paragraph accessibilityRole="alert" type="body-xs" className="-mt-4 px-4 text-danger-text">
-          {errorMessage(action.error, t("mobile.server.mcp.saveFailed"))}
-        </Typography.Paragraph>
-      ) : null}
+      <SaveError
+        error={
+          action.error && lastAction.current === "save"
+            ? errorMessage(action.error, t("mobile.server.mcp.saveFailed"))
+            : null
+        }
+        cause={action.error}
+        className="-mt-4 px-4"
+      />
       {saved ? (
         <SettingsSection>
           <SettingsRow
             disclosure={false}
             disabled={busy}
+            leading={<RowIcon icon={Trash2} tone="danger" />}
             onPress={() =>
-              Alert.alert(t("mobile.server.mcp.removeTitle", { name: saved.name }), t("mobile.server.mcp.removeBody"), [
-                { text: t("common.cancel"), style: "cancel" },
-                {
-                  text: t("mobile.server.mcp.remove"),
-                  style: "destructive",
-                  onPress: () =>
-                    void perform(async () => {
-                      removedList.current = await removeMcpServer(saved.id, serverId);
-                    }).then((removed) => {
-                      if (removed) setLeaving(true);
-                    }),
-                },
-              ])
+              showConfirmSheet(
+                t("mobile.server.mcp.removeTitle", { name: saved.name }),
+                t("mobile.server.mcp.removeBody"),
+                [
+                  { text: t("common.cancel"), style: "cancel" },
+                  {
+                    text: t("mobile.server.mcp.remove"),
+                    style: "destructive",
+                    onPress: () =>
+                      void act("remove", async () => {
+                        removedList.current = await removeMcpServer(saved.id, serverId);
+                      }).then((removed) => {
+                        if (removed) setLeaving(true);
+                      }),
+                  },
+                ],
+              )
             }
           >
             <Typography.Paragraph className="text-danger-text">{t("mobile.server.mcp.remove")}</Typography.Paragraph>

@@ -1,7 +1,7 @@
 import type { MessageReaction } from "@openbot/contracts/ipc";
 import type { AgentMessage } from "@openbot/ui/data";
 import { ChatMessageRow } from "@openbot/ui/features/conversation/ChatMessageRow";
-import { MessageActions, MessageMenu } from "@openbot/ui/features/conversation/MessageRendering";
+import { MessageActions, MessageMenu, MessageMenuItems } from "@openbot/ui/features/conversation/MessageRendering";
 import { createStore } from "solid-js";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
@@ -34,8 +34,8 @@ const onReply = fn();
 const onCopy = fn();
 const onMarkUnread = fn();
 const onBranch = fn();
+const onDelete = fn();
 
-/** A message row with the action row and the right-click menu, as the timeline draws it. */
 function MenuRow(props: { message: AgentMessage; channel?: boolean; busy?: boolean }) {
   const [state, setState] = createStore<{
     reaction: MessageReaction | undefined;
@@ -57,7 +57,6 @@ function MenuRow(props: { message: AgentMessage; channel?: boolean; busy?: boole
     onReply,
     onCopy,
   };
-  /** Only the last answer of a turn in an agent chat branches. */
   const branch = () => (own() || props.channel ? undefined : onBranch);
   const readAloud = () =>
     own()
@@ -83,17 +82,26 @@ function MenuRow(props: { message: AgentMessage; channel?: boolean; busy?: boole
           reactions={!props.channel}
           pickerOpen={state.pickerOpen}
           expandedEmoji={false}
-          copied={false}
           onTogglePicker={() =>
             setState((draft) => {
               draft.pickerOpen = !draft.pickerOpen;
             })
           }
           onExpandEmoji={fn()}
-          readAloud={readAloud()}
-          onBranch={branch()}
-          branchDisabled={props.busy}
-          {...actions}
+          onReact={actions.onReact}
+          onReply={actions.onReply}
+          menu={() => (
+            <MessageMenuItems
+              message={message()}
+              reactions={!props.channel}
+              readAloud={readAloud()}
+              onMarkUnread={own() || props.channel ? undefined : onMarkUnread}
+              onBranch={branch()}
+              branchDisabled={props.busy}
+              onDelete={onDelete}
+              {...actions}
+            />
+          )}
         />
       }
       menu={() => (
@@ -104,6 +112,7 @@ function MenuRow(props: { message: AgentMessage; channel?: boolean; busy?: boole
           onMarkUnread={own() || props.channel ? undefined : onMarkUnread}
           onBranch={branch()}
           branchDisabled={props.busy}
+          onDelete={onDelete}
           {...actions}
         />
       )}
@@ -119,10 +128,6 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/**
- * Right-click a message, or press Shift+F10 in its action row. React opens a submenu. The last
- * answer of a turn also has Branch from here, and an agent message has Mark unread.
- */
 export const AgentChat: Story = {
   render: () => (
     <main class="foundation-story">
@@ -132,7 +137,6 @@ export const AgentChat: Story = {
   ),
 };
 
-/** While a turn runs, Branch shows but is disabled. */
 export const TurnRuns: Story = {
   render: () => (
     <main class="foundation-story">
@@ -141,7 +145,6 @@ export const TurnRuns: Story = {
   ),
 };
 
-/** A channel message has no reactions and no branch, so the menu leaves them out. */
 export const Channel: Story = {
   render: () => (
     <main class="foundation-story">

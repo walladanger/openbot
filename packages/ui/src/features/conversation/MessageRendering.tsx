@@ -1,8 +1,9 @@
 import { fileReferenceName } from "@openbot/brand/file-reference";
+import { attachmentMimeTypeForName, playableMediaKind } from "@openbot/contracts/attachment-files";
 import { removeAttachmentReferences } from "@openbot/contracts/attachment-references";
-import { chatPreviewKind } from "@openbot/contracts/chat-preview";
 import type { AttachmentSummary, InstalledSkill, MessageReaction } from "@openbot/contracts/ipc";
 import { canPreviewAttachment, MESSAGE_REACTIONS, MORE_MESSAGE_REACTIONS } from "@openbot/contracts/ipc";
+import { markdownImageName } from "@openbot/contracts/markdown-preview-text";
 import { parseSelectionInstruction } from "@openbot/contracts/selection-instruction";
 import {
   AudioLines,
@@ -10,10 +11,16 @@ import {
   Button,
   ChevronRight,
   CircleDot,
+  ConfirmDialog,
   ContextMenu,
   DropdownMenu,
+  Hash,
   Info,
   LoaderCircle,
+  Pin,
+  PinOff,
+  Trash2,
+  Wallpaper,
 } from "@openbot/ui";
 import { prefersReducedMotion } from "@openbot/ui/utils";
 import type { JSX } from "@solidjs/web";
@@ -31,51 +38,64 @@ import {
 } from "solid-js";
 import type { AgentMessage, AgentProfile } from "../../data";
 import { useText } from "../../text";
-import { AttachmentCards, type AttachmentMediaSource } from "./AttachmentCards";
-import { CodeBlock } from "./CodeBlock";
-import { CodePreview } from "./CodePreview";
-import { ComparisonTable } from "./ComparisonTable";
-import { BranchIcon, CheckIcon, CopyIcon, PlusIcon, ReactionIcon, ReplyIcon, StopIcon } from "./ConversationIcons";
+import {
+  AttachmentCards,
+  type AttachmentDownloads,
+  type AttachmentMediaSource,
+  thumbnailLimitFor,
+} from "./AttachmentCards";
+import {
+  BranchIcon,
+  CheckIcon,
+  CopyIcon,
+  MoreIcon,
+  PlusIcon,
+  ReactionIcon,
+  ReplyIcon,
+  StopIcon,
+} from "./ConversationIcons";
 import { createSmoothHeightResize } from "./createSmoothHeightResize";
-import { DataTable, type MessageContentBlock, messageContentBlocks, reuseUnchangedBlocks } from "./DataTable";
 import { messageFileReferences } from "./FileReference";
 import { ImageGeneration } from "./ImageGeneration";
-import { ImageGallery, ImageLightbox, type ImageLightboxOpening, isLightboxImage } from "./ImageLightbox";
 import {
-  MarkdownInlineText,
+  type ImageCopies,
+  ImageGallery,
+  ImageLightbox,
+  type ImageLightboxOpening,
+  isLightboxImage,
+} from "./ImageLightbox";
+import { IMAGE_LOAD_RETRY_DELAYS_MS } from "./image-load-retry";
+import {
   MarkdownMessageText,
   type MessageImageFile,
-  markdownImageName,
+  type MessagePages,
   messageImageFiles,
 } from "./MarkdownMessageText";
+import { emptyEndedAnswerLabel } from "./new-message-tally";
 import { ReplyQuote } from "./ReplyQuote";
-import {
-  nextStreamingReveal,
-  type StreamingRevealChunk,
-  StreamingRevealContext,
-  sameStreamingTailOffsets,
-  streamingTrailReach,
-} from "./streamingReveal";
+import { ResultWave } from "./ResultWave";
+import { type MediaStep, mediaTransition } from "./result-waves";
+import { nextStreamingReveal, type StreamingRevealChunk, StreamingRevealContext } from "./streamingReveal";
+import { VideoGeneration } from "./VideoGeneration";
 
-let lastContentBlocks: { body: string; streaming: boolean; blocks: MessageContentBlock[] } | undefined;
+const LONG_MESSAGE_CHARACTERS = 20_000;
+const MEDIA_ARRIVAL_MS = 4000;
+const MESSAGE_PREVIEW_CHARACTERS = 3_000;
+const expandedLongMessages = new Set<string>();
 
-/**
- * The content blocks of a body. The bubble variant and the message body both split the same body
- * for each streamed step, so the last result is kept. Callers do not change the result.
- */
-function sharedContentBlocks(body: string, streaming: boolean): MessageContentBlock[] {
-  if (lastContentBlocks?.body !== body || lastContentBlocks.streaming !== streaming) {
-    lastContentBlocks = { body, streaming, blocks: messageContentBlocks(body, streaming) };
-  }
-  return lastContentBlocks.blocks;
+function messagePreview(text: string): string {
+  const lineEnd = text.lastIndexOf("\n", MESSAGE_PREVIEW_CHARACTERS);
+  let end = lineEnd > MESSAGE_PREVIEW_CHARACTERS / 2 ? lineEnd : MESSAGE_PREVIEW_CHARACTERS;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end).trimEnd();
 }
 
 export function conversationBubbleVariant(message: AgentMessage): BubbleVariant {
   if (message.author === "you") return "secondary";
-  if (message.imageGeneration || (!message.body.trim() && message.attachments?.length)) return "ghost";
-  const contentBlocks = sharedContentBlocks(message.body, message.streaming === true);
-  if (contentBlocks.some((block) => block.type === "table" || block.type === "comparison-table")) return "muted";
-  return contentBlocks.some((block) => block.type !== "text") ? "ghost" : "muted";
+  if (message.imageGeneration || message.videoGeneration || (!message.body.trim() && message.attachments?.length))
+    return "ghost";
+  return "muted";
 }
 
 function cssDurationMs(style: CSSStyleDeclaration, property: string, fallback: number): number {
@@ -86,8 +106,6 @@ function cssDurationMs(style: CSSStyleDeclaration, property: string, fallback: n
   return value.endsWith("s") && !value.endsWith("ms") ? amount * 1000 : amount;
 }
 
-/* Read once per message: the tokens do not change while it streams, and reading computed style
-   on each step forces the browser to recalculate style. */
 function streamingTimings() {
   const style = getComputedStyle(document.documentElement);
   return {
@@ -104,19 +122,13 @@ function createStreamingBody(message: () => AgentMessage, animate?: boolean) {
     !prefersReducedMotion();
   let targetBody = untrack(() => initialMessage.body);
   let targetStreaming = untrack(() => initialMessage.author === "agent" && initialMessage.streaming === true);
-  /* A virtual chat row can show a different message later. The reveal buffer belongs to one
-     message id, so the row does not keep the text of the message it showed first. */
   let shownId = untrack(() => initialMessage.id);
-  /* A plain copy of `body`, because the signal can still hold its earlier value until the
-     next flush. */
   let shownBody = animateInitialText ? "" : targetBody;
   const [buffer, setBuffer] = createSignal({ id: shownId, text: shownBody });
   const [trail, setTrail] = createSignal<StreamingRevealChunk[]>([]);
   const [animateTail, setAnimateTail] = createSignal(false);
   const [smoothHeight, setSmoothHeight] = createSignal(targetStreaming || animateInitialText);
   let smoothingActive = targetStreaming || animateInitialText;
-  /* A plain copy, for the same reason as `shownBody`: true when the height smoothing, tail and
-     trail are all off and no timer will change them. */
   let smoothingSettled = !smoothingActive;
   let timings: ReturnType<typeof streamingTimings> | undefined;
   const timing = () => {
@@ -143,8 +155,6 @@ function createStreamingBody(message: () => AgentMessage, animate?: boolean) {
     setSmoothHeight(true);
   };
   const settleHeightSmoothing = () => {
-    /* Each row that the virtual list mounts comes here. When nothing animated, there is nothing to
-       settle, and reading the timing tokens would force a style recalculation per row. */
     if (smoothingSettled) return;
     if (smoothHeightTimer !== undefined) window.clearTimeout(smoothHeightTimer);
     smoothHeightTimer = window.setTimeout(
@@ -186,7 +196,6 @@ function createStreamingBody(message: () => AgentMessage, animate?: boolean) {
       revealTimer = undefined;
       const advanced = revealStep();
       if (shownBody !== targetBody) {
-        // With no step and no debt, the last word is still incomplete: the next body restarts this.
         if (advanced || revealBudget < 0) scheduleReveal();
       } else if (!targetStreaming) {
         smoothingActive = false;
@@ -232,8 +241,6 @@ function createStreamingBody(message: () => AgentMessage, animate?: boolean) {
     clearRevealTimer();
     if (smoothHeightTimer !== undefined) window.clearTimeout(smoothHeightTimer);
   });
-  /* The effect above runs after the render. Until it does, and if a later update does not reach
-     it, a buffer of another message, or one that is not the start of the body, shows the body. */
   const body = createMemo(() => {
     const current = message();
     const shown = buffer();
@@ -243,33 +250,11 @@ function createStreamingBody(message: () => AgentMessage, animate?: boolean) {
   return { animateTail, body, smoothHeight, revealing, trail };
 }
 
-/**
- * The characters of the body after each text block that the fading steps reach. The search for a
- * block starts after the previous one, and a code block can hold the same text, so an offset can
- * only be too large: that shows words without a fade instead of fading shown words again.
- */
-function textBlockTailOffsets(body: string, blocks: readonly MessageContentBlock[], reach: number) {
-  let cursor = 0;
-  return blocks.map((block) => {
-    if (block.type !== "text") return undefined;
-    const start = body.indexOf(block.text, cursor);
-    if (start < 0) return undefined;
-    cursor = start + block.text.length;
-    const after = body.length - cursor;
-    return after < reach ? after : undefined;
-  });
-}
-
-const comparisonTableContent = (block: MessageContentBlock) => (block.type === "comparison-table" ? block : undefined);
-const dataTableContent = (block: MessageContentBlock) => (block.type === "table" ? block : undefined);
-const codeContent = (block: MessageContentBlock) => (block.type === "code" ? block : undefined);
-const textContent = (block: MessageContentBlock) => (block.type === "text" ? block : undefined);
 const imageFileKeys = (files: readonly MessageImageFile[]) =>
   files.map((file) => `${file.kind}:${file.path}`).join("\n");
 
 const fileImageId = (file: MessageImageFile) => `file:${file.kind}:${file.path}`;
 
-/** A named image file in the shape of an image attachment, so the gallery and the viewer show it. */
 function fileImage(file: MessageImageFile, url: string): AttachmentSummary {
   return {
     id: fileImageId(file),
@@ -286,18 +271,8 @@ export function MessageBody(props: {
   animate?: boolean | undefined;
   message: AgentMessage;
   referencedMessage?: AgentMessage | undefined;
-  /**
-   * Who wrote the quoted message. A chat with several authors has to name the one it quotes, and
-   * an agent chat names another person the reader quotes. Absent, the quote says "You" or "Agent".
-   */
   referencedAuthorName?: string | undefined;
-  /** Opens the quoted message in the chat. Absent, the quote is not a control. */
   onOpenReference?: (() => void) | undefined;
-  /**
-   * `loading` while the chat loads the history around the original. `unavailable` when the chat did
-   * not find it: a note says so. A quote stays open to a new try, because a load can fail for a
-   * time. With no quote, only the note shows.
-   */
   referenceState?: "loading" | "unavailable" | undefined;
   agents: AgentProfile[];
   skills?: InstalledSkill[] | undefined;
@@ -305,26 +280,22 @@ export function MessageBody(props: {
   onOpenLink: (url: string) => void;
   onPreview: (attachment: AttachmentSummary) => void;
   onAttachmentAction: (attachment: AttachmentSummary, action: "open" | "reveal" | "download") => void;
-  onOpenSharedFile?: ((path: string) => void) | undefined;
-  onOpenWorkspaceFile?: ((path: string) => void) | undefined;
-  /** Opens the passage that a quote in the message points to. */
+  onOpenSharedFile?: ((path: string, asWritten?: string, cutPath?: string) => void) | undefined;
+  onOpenWorkspaceFile?: ((path: string, asWritten?: string) => void) | undefined;
   onOpenQuote?: ((messageId: string, text: string) => void) | undefined;
+  onOpenTag?: ((kind: "tab" | "thread" | "dashboard", id: string) => void) | undefined;
   onDownload?: ((attachment: AttachmentSummary) => void) | undefined;
   mediaSource?: AttachmentMediaSource | undefined;
-  /**
-   * Draws the images of the message first, outside `frame`, which wraps the rest: the text, the quote
-   * and the files. `imagesOnly` reads true when the rest is empty. Absent, the images stay in the body.
-   */
+  imageCopies?: ImageCopies | undefined;
+  downloads?: AttachmentDownloads | undefined;
   frame?: ((content: JSX.Element, imagesOnly: () => boolean) => JSX.Element) | undefined;
-  /**
-   * Reads an image file that an agent message names, for a preview under the text. Resolves the
-   * image as a `data:` URL, or `null` when it cannot show. Absent, a named file is only a chip.
-   */
   loadImageFile?: ((file: MessageImageFile) => Promise<string | null>) | undefined;
-  /** Downloads an image file that an agent message names. Absent, its preview has no download. */
   onDownloadImageFile?: ((file: MessageImageFile) => void) | undefined;
-  /** The window draws the macOS window controls over the top start corner. The image viewer leaves room. */
   macWindowControls?: boolean | undefined;
+  showFull?: boolean | undefined;
+  open?: boolean | undefined;
+  remoteContent?: boolean | undefined;
+  pages?: MessagePages | undefined;
 }) {
   const { t } = useText();
   const streamingBody = createStreamingBody(
@@ -332,6 +303,16 @@ export function MessageBody(props: {
     untrack(() => props.animate),
   );
   const streamedBody = streamingBody.body;
+  const generationStep = () => imageGenerationStatus(props.message.streaming, props.message.status);
+  const [mediaLate, setMediaLate] = createSignal(untrack(generationStep) !== "generating");
+  const awaitingMedia = () => generationStep() === "completed" && !props.message.attachments?.length && !mediaLate();
+  createEffect(awaitingMedia, (waiting) => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setMediaLate(true), MEDIA_ARRIVAL_MS);
+    return () => clearTimeout(timer);
+  });
+  const mediaStep = (): MediaStep => (awaitingMedia() ? "generating" : generationStep());
+  const mediaEnterFrom = untrack(() => (props.animate === true ? "generating" : undefined));
   const referenceOpens = () => Boolean(props.onOpenReference);
   const referenceTextId = `message-reply-${createUniqueId()}`;
   const selectionInstruction = createMemo(() =>
@@ -339,7 +320,28 @@ export function MessageBody(props: {
       ? parseSelectionInstruction(props.message.body)
       : null,
   );
-  /* A finished image with no `previewUrl` (the web client) shows as a file card instead. */
+  const fullText = () =>
+    props.message.author === "agent" ? streamedBody() : (selectionInstruction()?.instruction ?? props.message.body);
+  const longMessage = createMemo(
+    () =>
+      props.message.streaming !== true &&
+      !streamingBody.revealing() &&
+      !props.pages?.ids.size &&
+      fullText().length > LONG_MESSAGE_CHARACTERS,
+  );
+  untrack(() => {
+    if (props.message.streaming === true || streamingBody.revealing()) expandedLongMessages.add(props.message.id);
+  });
+  const [expanded, setExpanded] = createSignal(() => {
+    if (props.open === true) expandedLongMessages.add(props.message.id);
+    return expandedLongMessages.has(props.message.id);
+  });
+  const toggleExpanded = () => {
+    const next = !expanded();
+    if (next) expandedLongMessages.add(props.message.id);
+    else expandedLongMessages.delete(props.message.id);
+    setExpanded(next);
+  };
   const generatedImageShown = createMemo(() => {
     if (!props.message.imageGeneration) return false;
     const attachment = props.message.attachments?.[0];
@@ -349,6 +351,18 @@ export function MessageBody(props: {
       imageGenerationStatus(props.message.streaming, props.message.status) !== "completed"
     );
   });
+  const generatedVideoShown = createMemo(() => {
+    if (!props.message.videoGeneration) return false;
+    const attachment = props.message.attachments?.[0];
+    if (
+      !attachment ||
+      attachment.previewUrl ||
+      imageGenerationStatus(props.message.streaming, props.message.status) !== "completed"
+    )
+      return true;
+    const source = props.mediaSource;
+    return Boolean(source && attachment.size <= source.mediaLimit);
+  });
   const referencedAttachmentIds = createMemo(
     () =>
       new Set(
@@ -357,14 +371,28 @@ export function MessageBody(props: {
           .map((reference) => reference.attachment.id),
       ),
   );
-  /* The web client gets no `previewUrl`. An image that the host sent shows full size, as on desktop.
-     Each loaded image keeps one object, so a load elsewhere does not draw it again. */
+  const imageSource = createMemo(() => props.imageCopies?.mediaSource ?? props.mediaSource);
   const mediaImages = new Map<string, AttachmentSummary>();
-  const shownAttachments = createMemo(() =>
-    (props.message.attachments ?? []).map((attachment) => {
+  const sentImages = new Map<string, AttachmentSummary>();
+  const shownAttachments = createMemo<AttachmentSummary[]>((previous = []) =>
+    (props.message.attachments ?? []).map((attachment, index) => {
       if (attachment.previewUrl || attachment.previewKind !== "image") return attachment;
-      const url = props.mediaSource?.url(attachment.id);
-      if (!url) return attachment;
+      const url = imageSource()?.url(attachment.id);
+      if (!url) {
+        const sent = sentImages.get(attachment.id);
+        if (sent) return sent;
+        const before = previous[index];
+        if (
+          !before?.previewUrl ||
+          before.id === attachment.id ||
+          before.name !== attachment.name ||
+          before.size !== attachment.size
+        )
+          return attachment;
+        const shown = { ...attachment, previewUrl: before.previewUrl };
+        sentImages.set(attachment.id, shown);
+        return shown;
+      }
       const key = `${attachment.id}\0${url}`;
       const known = mediaImages.get(key);
       if (known) return known;
@@ -373,20 +401,6 @@ export function MessageBody(props: {
       return shown;
     }),
   );
-  const standaloneAttachments = createMemo(() => {
-    const referencedIds = referencedAttachmentIds();
-    const generatedAttachmentId = generatedImageShown() ? props.message.attachments?.[0]?.id : undefined;
-    // An image that a person's message names inline also shows as a thumbnail, as a picked image does.
-    const showsReferencedImages = props.message.author === "you";
-    return shownAttachments().filter(
-      (attachment) =>
-        (!referencedIds.has(attachment.id) || (showsReferencedImages && attachment.kind === "image")) &&
-        attachment.id !== generatedAttachmentId,
-    );
-  });
-  /* The image files that a finished agent message names show under it like attached images. A
-     file that the message also attaches shows once, as the attachment. An attachment that the text
-     names by path does not show on its own, so its image shows here. */
   const namedImageFiles = createMemo(
     () => {
       if (props.message.author !== "agent" || props.message.streaming || !props.loadImageFile) return [];
@@ -396,14 +410,12 @@ export function MessageBody(props: {
           .filter((attachment) => !referencedIds.has(attachment.id))
           .map((attachment) => attachment.name),
       );
-      const texts = messageContentBlocks(props.message.body, false).flatMap((block) =>
-        block.type === "text" ? [block.text] : [],
-      );
-      return messageImageFiles(texts).filter((file) => !attached.has(fileReferenceName(file.path)));
+      return messageImageFiles(props.message.body).filter((file) => !attached.has(fileReferenceName(file.path)));
     },
     { equals: (previous, next) => imageFileKeys(previous) === imageFileKeys(next) },
   );
   const [fileImages, setFileImages] = createSignal<AttachmentSummary[]>([]);
+  const [settledImageFiles, setSettledImageFiles] = createSignal<readonly MessageImageFile[] | null>(null);
   createEffect(
     () => ({ files: namedImageFiles(), load: untrack(() => props.loadImageFile) }),
     ({ files, load }) => {
@@ -420,39 +432,125 @@ export function MessageBody(props: {
           ),
         ),
       ).then((images) => {
-        if (current) setFileImages(images.filter((image) => image !== null));
+        if (!current) return;
+        setFileImages(images.filter((image) => image !== null));
+        setSettledImageFiles(files);
       });
       return () => {
         current = false;
       };
     },
   );
-  const standaloneImageAttachments = createMemo(() => standaloneAttachments().filter(isLightboxImage));
-  const standaloneFileAttachments = createMemo(() =>
-    standaloneAttachments().filter((attachment) => !isLightboxImage(attachment)),
-  );
-  const contentBlocks = createMemo<MessageContentBlock[]>((previous) =>
-    reuseUnchangedBlocks(
-      previous ?? [],
-      props.message.author === "agent"
-        ? sharedContentBlocks(streamedBody(), streamingBody.revealing())
-        : [{ type: "text", text: selectionInstruction()?.instruction ?? props.message.body }],
-    ),
-  );
-  const textTailAfter = createMemo(
-    () =>
-      streamingBody.animateTail()
-        ? textBlockTailOffsets(streamedBody(), contentBlocks(), streamingTrailReach(streamingBody.trail()))
-        : [],
-    { equals: sameStreamingTailOffsets },
-  );
-  const lastTextBlockIndex = createMemo(() => {
-    const blocks = contentBlocks();
-    for (let index = blocks.length - 1; index >= 0; index -= 1) {
-      if (blocks[index]?.type === "text") return index;
-    }
-    return -1;
+  const namedImageFilesSettled = () => namedImageFiles().length === 0 || settledImageFiles() === namedImageFiles();
+  const isPlayableMedia = (attachment: AttachmentSummary) =>
+    playableMediaKind(attachment.mimeType || attachmentMimeTypeForName(attachment.name)) !== null;
+  const isRevealedAgentImage = (attachment: AttachmentSummary) =>
+    props.message.author === "agent" && referencedAttachmentIds().has(attachment.id) && !isPlayableMedia(attachment);
+  const showsReferencedImage = (attachment: AttachmentSummary) =>
+    attachment.kind === "image" &&
+    (props.message.author === "you" ||
+      (!props.message.streaming &&
+        namedImageFilesSettled() &&
+        !fileImages().some((image) => image.name === attachment.name)));
+  const standaloneAttachments = createMemo(() => {
+    const referencedIds = referencedAttachmentIds();
+    const generatedAttachmentId =
+      generatedImageShown() || generatedVideoShown() ? props.message.attachments?.[0]?.id : undefined;
+    return shownAttachments().filter(
+      (attachment) =>
+        (!referencedIds.has(attachment.id) || showsReferencedImage(attachment) || isPlayableMedia(attachment)) &&
+        attachment.id !== generatedAttachmentId,
+    );
   });
+  const [unloadedImages, setUnloadedImages] = createSignal<ReadonlySet<string>>(new Set());
+  const loadLimit = (attachment: AttachmentSummary) =>
+    props.message.imageGeneration && props.message.attachments?.[0]?.id === attachment.id ? "generated" : "thumbnail";
+  const arrivingImage = (attachment: AttachmentSummary) => {
+    const source = imageSource();
+    return (
+      source !== undefined &&
+      attachment.previewKind === "image" &&
+      !attachment.previewUrl &&
+      attachment.size <=
+        (loadLimit(attachment) === "generated" ? source.generatedImageLimit : thumbnailLimitFor(source, attachment)) &&
+      !unloadedImages().has(attachment.id)
+    );
+  };
+  const standaloneImageAttachments = createMemo(() => {
+    const attachments = standaloneAttachments();
+    const images = attachments.filter(isLightboxImage);
+    const arriving = attachments.filter(arrivingImage);
+    return images.length + arriving.length === 1 ? [...images, ...arriving] : images;
+  });
+  const standaloneFileAttachments = createMemo(() => {
+    const images = new Set(standaloneImageAttachments());
+    return standaloneAttachments().filter((attachment) => !images.has(attachment) && !isRevealedAgentImage(attachment));
+  });
+  const loadedImages = new Set<string>();
+  const loadingImages = new Set<string>();
+  let loadingSource: AttachmentMediaSource | undefined;
+  const loadRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+  onCleanup(() => {
+    for (const timer of loadRetryTimers) clearTimeout(timer);
+    loadRetryTimers.clear();
+  });
+  const loadArrivingImage = (
+    source: AttachmentMediaSource,
+    attachment: AttachmentSummary,
+    limit: ReturnType<typeof loadLimit>,
+    attempt = 0,
+  ): Promise<boolean | null> =>
+    source
+      .load(attachment, limit)
+      .catch(() => false)
+      .then((shown) => {
+        const delay = IMAGE_LOAD_RETRY_DELAYS_MS[attempt];
+        if (shown || delay === undefined) return shown;
+        return new Promise<boolean | null>((resolve) => {
+          const timer = setTimeout(() => {
+            loadRetryTimers.delete(timer);
+            resolve(loadingSource === source ? loadArrivingImage(source, attachment, limit, attempt + 1) : null);
+          }, delay);
+          loadRetryTimers.add(timer);
+        });
+      });
+  createEffect(
+    () => ({
+      source: imageSource(),
+      arriving: standaloneImageAttachments()
+        .filter((attachment) => !attachment.previewUrl)
+        .map((attachment) => ({ attachment, limit: loadLimit(attachment) }) as const),
+    }),
+    ({ source, arriving }) => {
+      if (source !== loadingSource) {
+        loadingImages.clear();
+        loadingSource = source;
+      }
+      const unloaded = (attachment: AttachmentSummary) =>
+        setUnloadedImages((current) => new Set(current).add(attachment.id));
+      for (const { attachment, limit } of arriving) {
+        if (loadedImages.has(attachment.id)) {
+          unloaded(attachment);
+          continue;
+        }
+        if (!source) continue;
+        const loading = `${attachment.id}:${limit}`;
+        if (loadingImages.has(loading)) continue;
+        loadingImages.add(loading);
+        void loadArrivingImage(source, attachment, limit)
+          .then((shown) => {
+            if (shown) loadedImages.add(attachment.id);
+            else if (shown === false) unloaded(attachment);
+          })
+          .finally(() => {
+            if (loadingSource === source) loadingImages.delete(loading);
+          });
+      }
+    },
+  );
+  const cut = () => longMessage() && !expanded() && props.showFull !== true;
+  const shownText = createMemo(() => (cut() ? messagePreview(fullText()) : fullText()));
+  const streamingTailAfter = () => (streamingBody.animateTail() ? 0 : undefined);
   let messageContentResize: HTMLDivElement | undefined;
   let mediaBefore: HTMLDivElement | undefined;
   let messageContent: HTMLDivElement | undefined;
@@ -460,19 +558,19 @@ export function MessageBody(props: {
     container: () => messageContentResize,
     content: () => messageContent,
     enabled: () => props.message.author === "agent" && streamingBody.smoothHeight(),
+    holdMeasuredHeight: true,
   });
-  /* A named image file downloads by its path. A markdown image is a web address, so it has no download. */
   const namedImageFile = (image: AttachmentSummary) => namedImageFiles().find((file) => fileImageId(file) === image.id);
   const downloadImage = (image: AttachmentSummary) => {
     const file = namedImageFile(image);
     if (file) props.onDownloadImageFile?.(file);
     else props.onDownload?.(image);
   };
-  const [lightbox, setLightbox] = createSignal<(ImageLightboxOpening & { markdown?: boolean }) | null>(null);
+  const [lightbox, setLightbox] = createSignal<
+    (ImageLightboxOpening & { markdown?: boolean; copies?: boolean }) | null
+  >(null);
   const lightboxImages = createMemo(() => shownAttachments().filter(isLightboxImage));
-  /* An image opens in the viewer with the other images of its message. A quoted message's image
-     is not one of them, so it opens alone. Other files open in the preview panel. */
-  const openAttachment = (attachment: AttachmentSummary, origin?: HTMLElement) => {
+  const openAttachment = (attachment: AttachmentSummary, origin?: HTMLElement, fromGallery = false) => {
     if (isLightboxImage(attachment)) {
       const named = fileImages().some((image) => image.id === attachment.id);
       const siblings = named ? fileImages() : lightboxImages();
@@ -482,6 +580,7 @@ export function MessageBody(props: {
         index: images.findIndex((image) => image.id === attachment.id),
         origin,
         markdown: named,
+        copies: !named && (fromGallery || props.imageCopies?.mediaSource !== undefined),
       });
     } else if (canPreviewAttachment(attachment)) {
       props.onPreview(attachment);
@@ -489,7 +588,6 @@ export function MessageBody(props: {
       props.onAttachmentAction(attachment, "open");
     }
   };
-  /* A markdown image opens with the other markdown images of its message, in the order they show. */
   let markdownImages = new Map<string, HTMLElement>();
   const openMarkdownImage = (origin: HTMLImageElement) => {
     const pictures = [
@@ -513,7 +611,6 @@ export function MessageBody(props: {
     if (index < 0) return;
     setLightbox({ images, index, origin: origin.parentElement ?? undefined, markdown: true });
   };
-  /* The images, the cards and the text blocks of one message share this parent. */
   const imageThumbnail = (attachment: AttachmentSummary) =>
     markdownImages.get(attachment.id) ??
     messageContentResize?.parentElement?.querySelector<HTMLElement>(
@@ -521,38 +618,28 @@ export function MessageBody(props: {
     ) ??
     mediaBefore?.querySelector<HTMLElement>(`[data-attachment-id="${CSS.escape(attachment.id)}"]`) ??
     undefined;
-  const renderMarkdownInline = (body: string) => (
-    <MarkdownInlineText
-      body={body}
-      agents={props.agents}
-      skills={props.skills}
-      attachments={props.message.attachments}
-      citations={props.message.citations}
-      onSelectAgent={props.onSelectAgent}
-      onOpenLink={props.onOpenLink}
-      onOpenAttachment={openAttachment}
-      onOpenImage={openMarkdownImage}
-      onOpenSharedFile={props.onOpenSharedFile}
-      onOpenWorkspaceFile={props.onOpenWorkspaceFile}
-      onOpenQuote={props.onOpenQuote}
-    />
-  );
-
   const imageBlock = () => (
     <Switch>
       <Match when={standaloneImageAttachments().length > 1}>
-        <ImageGallery images={standaloneImageAttachments()} onOpen={openAttachment} onDownload={props.onDownload} />
+        <ImageGallery
+          images={standaloneImageAttachments()}
+          onOpen={(attachment, origin) => openAttachment(attachment, origin, true)}
+          onDownload={props.onDownload}
+          copies={props.imageCopies}
+        />
       </Match>
       <Match when={standaloneImageAttachments().length === 1}>
         <div class="message-image-attachments">
-          <For each={standaloneImageAttachments()}>
+          <For each={standaloneImageAttachments()} keyed={false}>
             {(attachment) => (
               <ImageGeneration
                 presentation="attachment"
                 status="completed"
-                prompt={attachment.name}
+                prompt={attachment().name}
                 aspectRatio="square"
-                attachment={attachment}
+                attachment={attachment()}
+                copyUrl={props.imageCopies?.copyUrl(attachment())}
+                loading={!attachment().previewUrl}
                 onPreview={openAttachment}
                 onDownload={props.onDownload}
               />
@@ -575,21 +662,19 @@ export function MessageBody(props: {
               : !opening().markdown && Boolean(props.onDownload)
           }
           macWindowControls={props.macWindowControls}
+          copies={opening().copies ? props.imageCopies : undefined}
           onClose={() => setLightbox(null)}
         />
       )}
     </Show>
   );
-  // The images of a person's message can go before the bubble; `withImages` keeps them in it.
   const body = (withImages: boolean) => (
     <>
-      {/*
-       * The generic delivery labels - Queued, Cancelled, Failed, Stopped - were taken off the
-       * bubble on purpose. This one stays, because an error bubble carries no other sign of what
-       * the user did: without it, "Provider is offline." reads as a sentence the agent said.
-       */}
       <Show when={props.message.kind === "error" && props.message.status}>
         {(status) => <p class="message-error-label">{status()}</p>}
+      </Show>
+      <Show when={emptyEndedAnswerLabel(props.message)}>
+        {(label) => <p class="message-ended-label">{t(label())}</p>}
       </Show>
       <Show when={props.referencedMessage}>
         {(referenced) => (
@@ -599,11 +684,6 @@ export function MessageBody(props: {
             data-loading={props.referenceState === "loading" ? "" : undefined}
             data-unavailable={props.referenceState === "unavailable" ? "" : undefined}
           >
-            {/*
-             * The button lies over the quote, not around it: the quote can hold links and mentions,
-             * and a button cannot hold a control. The quote under it is inert, so a click and the
-             * Tab key both reach the button only.
-             */}
             <Show when={referenceOpens()}>
               <Button
                 variant="ghost"
@@ -623,6 +703,8 @@ export function MessageBody(props: {
             <ReplyQuote
               id={referenceTextId}
               body={referenced().body || t("chat.message.attachment")}
+              agentText={referenced().author === "agent"}
+              cut={referenced().streaming}
               agents={props.agents}
               skills={props.skills}
               attachments={referenced().attachments}
@@ -635,7 +717,6 @@ export function MessageBody(props: {
         )}
       </Show>
       <Show when={props.referenceState === "unavailable"}>
-        {/* Only a jump that failed changes the note while the row shows. A row that mounts again must not repeat it. */}
         <p class="message-reply-unavailable" role={props.referencedMessage ? "status" : undefined}>
           <Info class="message-reply-unavailable-icon" aria-hidden="true" />
           {t("chat.reply.originalUnavailable")}
@@ -645,72 +726,44 @@ export function MessageBody(props: {
         <div class="message-content-blocks" ref={(element) => (messageContent = element)}>
           <StreamingRevealContext value={streamingBody.trail}>
             <Show when={props.message.author === "agent" ? streamedBody() : props.message.body}>
-              {/* Unkeyed, so a growing reply keeps each block mounted and updates only the block that grew. */}
-              <For each={contentBlocks()} keyed={false}>
-                {(block, index) => (
-                  <Switch>
-                    <Match when={comparisonTableContent(block())}>
-                      {(table) => <ComparisonTable table={table()} renderCell={renderMarkdownInline} />}
-                    </Match>
-                    <Match when={dataTableContent(block())}>
-                      {(table) => <DataTable table={table()} renderCell={renderMarkdownInline} />}
-                    </Match>
-                    <Match when={codeContent(block())}>
-                      {(code) => (
-                        // The id lets the selection actions open for text selected in the code.
-                        <div
-                          data-selection-message-id={props.message.streaming !== true ? props.message.id : undefined}
-                        >
-                          <Show
-                            when={chatPreviewKind(code().language)}
-                            fallback={
-                              <CodeBlock
-                                block={code()}
-                                streaming={streamingBody.revealing() && index === contentBlocks().length - 1}
-                              />
-                            }
-                          >
-                            {(preview) => (
-                              <CodePreview
-                                block={code()}
-                                kind={preview()}
-                                streaming={streamingBody.revealing() && index === contentBlocks().length - 1}
-                                onOpenLink={props.onOpenLink}
-                              />
-                            )}
-                          </Show>
-                        </div>
-                      )}
-                    </Match>
-                    <Match when={textContent(block())}>
-                      {(text) => (
-                        <div
-                          class={`message-copy message-markdown${streamingBody.animateTail() ? " t-stream" : ""}`}
-                          data-selection-message-id={props.message.streaming !== true ? props.message.id : undefined}
-                        >
-                          <MarkdownMessageText
-                            body={text().text}
-                            agents={props.agents}
-                            skills={props.skills}
-                            attachments={props.message.attachments}
-                            citations={props.message.citations}
-                            onSelectAgent={props.onSelectAgent}
-                            onOpenLink={props.onOpenLink}
-                            onOpenAttachment={openAttachment}
-                            onOpenImage={openMarkdownImage}
-                            onOpenSharedFile={props.onOpenSharedFile}
-                            onOpenWorkspaceFile={props.onOpenWorkspaceFile}
-                            onOpenQuote={props.onOpenQuote}
-                            showCitationFooter={index === lastTextBlockIndex()}
-                            streaming={streamingBody.revealing() && index === contentBlocks().length - 1}
-                            streamingTailAfter={textTailAfter()[index]}
-                          />
-                        </div>
-                      )}
-                    </Match>
-                  </Switch>
-                )}
-              </For>
+              <div
+                class={`message-copy message-markdown${streamingBody.animateTail() ? " t-stream" : ""}`}
+                data-selection-message-id={props.message.streaming !== true ? props.message.id : undefined}
+              >
+                <MarkdownMessageText
+                  body={shownText()}
+                  agentReply={props.message.author === "agent"}
+                  cut={cut()}
+                  agents={props.agents}
+                  skills={props.skills}
+                  attachments={props.message.attachments}
+                  citations={props.message.citations}
+                  onSelectAgent={props.onSelectAgent}
+                  onOpenLink={props.onOpenLink}
+                  onOpenAttachment={openAttachment}
+                  onOpenImage={openMarkdownImage}
+                  onOpenSharedFile={props.onOpenSharedFile}
+                  onOpenWorkspaceFile={props.onOpenWorkspaceFile}
+                  onOpenQuote={props.onOpenQuote}
+                  onOpenTag={props.onOpenTag}
+                  pages={props.pages}
+                  streaming={streamingBody.revealing()}
+                  streamingTailAfter={streamingTailAfter()}
+                  remoteContent={props.remoteContent}
+                />
+              </div>
+              <Show when={longMessage() && props.showFull !== true}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  class="message-show-full"
+                  aria-expanded={expanded() ? "true" : "false"}
+                  onClick={toggleExpanded}
+                >
+                  {expanded() ? t("chat.message.showLess") : t("chat.message.showFull")}
+                </Button>
+              </Show>
               <Show when={selectionInstruction()}>
                 {(selection) => <blockquote class="message-selection-quote">{selection().quote}</blockquote>}
               </Show>
@@ -720,15 +773,47 @@ export function MessageBody(props: {
       </div>
       <Show when={generatedImageShown() && props.message.imageGeneration}>
         {(imageGeneration) => (
-          <ImageGeneration
-            status={imageGenerationStatus(props.message.streaming, props.message.status)}
-            prompt={imageGeneration().prompt}
-            resolution={imageGeneration().resolution}
-            aspectRatio={imageGeneration().aspectRatio}
-            attachment={props.message.attachments?.[0]}
-            error={imageGeneration().error}
-            onPreview={openAttachment}
-            onDownload={props.onDownload}
+          <ResultWave
+            media
+            step={mediaStep()}
+            enterFrom={mediaEnterFrom}
+            transition={mediaTransition}
+            render={(step) => (
+              <ImageGeneration
+                status={step()}
+                prompt={imageGeneration().prompt}
+                resolution={imageGeneration().resolution}
+                aspectRatio={imageGeneration().aspectRatio}
+                attachment={mediaAttachment(step(), props.message.attachments)}
+                error={mediaError(step(), imageGeneration().error)}
+                onPreview={openAttachment}
+                onDownload={props.onDownload}
+              />
+            )}
+          />
+        )}
+      </Show>
+      <Show when={generatedVideoShown() && props.message.videoGeneration}>
+        {(videoGeneration) => (
+          <ResultWave
+            media
+            step={mediaStep()}
+            enterFrom={mediaEnterFrom}
+            transition={mediaTransition}
+            render={(step) => (
+              <VideoGeneration
+                status={step()}
+                prompt={videoGeneration().prompt}
+                aspectRatio={videoGeneration().aspectRatio}
+                durationSeconds={videoGeneration().durationSeconds}
+                resolution={videoGeneration().resolution}
+                attachment={mediaAttachment(step(), props.message.attachments)}
+                error={mediaError(step(), videoGeneration().error)}
+                mediaSource={props.mediaSource}
+                onOpen={(attachment) => openAttachment(attachment)}
+                onDownload={props.onDownload}
+              />
+            )}
           />
         )}
       </Show>
@@ -757,7 +842,8 @@ export function MessageBody(props: {
         <div class="message-attachments-group">
           <AttachmentCards
             attachments={standaloneFileAttachments()}
-            mediaSource={props.mediaSource}
+            mediaSource={imageSource()}
+            downloads={props.downloads}
             onPreview={openAttachment}
             onAction={props.onAttachmentAction}
           />
@@ -765,10 +851,6 @@ export function MessageBody(props: {
       </Show>
     </>
   );
-  /**
-   * The bubble would hold nothing but its images, so a frame shows the images alone. A text that only
-   * names the images that show above it says nothing more.
-   */
   const imagesOnly = () =>
     !standaloneImageAttachments()
       .reduce((body, image) => removeAttachmentReferences(body, image.id), props.message.body)
@@ -796,7 +878,6 @@ export function MessageBody(props: {
               {imageBlock()}
             </div>
           </Show>
-          {/* Built once: a change that the frame reads must not draw the body again. */}
           {untrack(() => frame()(body(false), () => imagesOnly() && standaloneImageAttachments().length > 0))}
           {lightboxBlock()}
         </>
@@ -805,10 +886,15 @@ export function MessageBody(props: {
   );
 }
 
-function imageGenerationStatus(
-  streaming: boolean | undefined,
-  status: string | undefined,
-): "generating" | "completed" | "failed" | "interrupted" {
+function mediaAttachment(step: MediaStep, attachments: readonly AttachmentSummary[] | undefined) {
+  return step === "generating" ? undefined : attachments?.[0];
+}
+
+function mediaError(step: MediaStep, error: string | undefined) {
+  return step === "generating" ? undefined : error;
+}
+
+function imageGenerationStatus(streaming: boolean | undefined, status: string | undefined): MediaStep {
   if (streaming || status === "streaming") return "generating";
   if (status === "Failed" || status === "failed") return "failed";
   if (status === "Stopped" || status === "interrupted") return "interrupted";
@@ -817,50 +903,46 @@ function imageGenerationStatus(
 
 export function MessageActions(props: {
   message: AgentMessage;
-  /** Names the toolbar for a screen reader. A channel has more authors than "Agent". */
   authorName?: string | undefined;
-  /**
-   * Whether the reaction button stands in the toolbar. A channel message has no owner to hold a
-   * reaction yet, so the chats share one toolbar and the channel leaves that button out.
-   */
   reactions?: boolean;
   pickerOpen: boolean;
   expandedEmoji: boolean;
-  copied: boolean;
   onTogglePicker: () => void;
   onExpandEmoji: () => void;
   onReact: (emoji: MessageReaction | null) => void;
   onReply?: (() => void) | undefined;
-  onCopy: () => void;
-  /** Reads the message aloud, or stops it while it is read. Absent where replies cannot be read aloud. */
+  onCopy?: (() => void) | undefined;
+  copied?: boolean | undefined;
   readAloud?: { reading: boolean; onToggle: () => void } | undefined;
-  /**
-   * Copies the thread through this message into a new thread. Only the last agent message of a
-   * finished turn has it.
-   */
   onBranch?: (() => void) | undefined;
-  /** A turn runs in the thread, so Branch shows but does nothing. */
   branchDisabled?: boolean | undefined;
+  menu?: (() => JSX.Element) | undefined;
 }) {
   const { t } = useText();
+  const [menuOpen, setMenuOpen] = createSignal(false);
   const authorName = () => props.authorName ?? t("chat.message.agentFallback");
   return (
     <div
-      class={["message-actions", { "message-actions-open": props.pickerOpen }]}
+      class={["message-actions", { "message-actions-open": props.pickerOpen || menuOpen() }]}
       role="toolbar"
       aria-label={
         props.message.author === "you" ? t("chat.actions.userLabel") : t("chat.actions.label", { name: authorName() })
       }
     >
-      <Button
-        variant="ghost"
-        type="button"
-        class="message-action-button"
-        aria-label={props.copied ? t("common.copied") : t("common.copy")}
-        onClick={props.onCopy}
-      >
-        {props.copied ? <CheckIcon /> : <CopyIcon />}
-      </Button>
+      <Show when={props.onCopy}>
+        {(onCopy) => (
+          <Button
+            variant="ghost"
+            type="button"
+            class="message-action-button"
+            data-copied={props.copied ? "" : undefined}
+            aria-label={props.copied ? t("common.copied") : t("common.copy")}
+            onClick={() => onCopy()()}
+          >
+            {props.copied ? <CheckIcon /> : <CopyIcon />}
+          </Button>
+        )}
+      </Show>
       <Show when={props.readAloud}>
         {(readAloud) => (
           <Button
@@ -886,39 +968,16 @@ export function MessageActions(props: {
             <DropdownMenu.Trigger class="message-action-button" aria-label={t("chat.actions.addReaction")}>
               <ReactionIcon />
             </DropdownMenu.Trigger>
-            <DropdownMenu.Content
-              class="reaction-picker"
-              data-menu-layout="grid"
-              aria-label={t("chat.actions.chooseReaction")}
-              aria-hidden={props.pickerOpen ? undefined : "true"}
-            >
-              <div class="reaction-picker-row">
-                <DropdownMenu.RadioGroup class="reaction-picker-options" value={props.message.reaction ?? ""}>
-                  <For each={MESSAGE_REACTIONS}>
-                    {(emoji) => (
-                      <DropdownMenu.RadioItem
-                        value={emoji}
-                        aria-label={t("chat.actions.react", { emoji })}
-                        onSelect={() => props.onReact(props.message.reaction === emoji ? null : emoji)}
-                      >
-                        {emoji}
-                      </DropdownMenu.RadioItem>
-                    )}
-                  </For>
-                </DropdownMenu.RadioGroup>
-                <DropdownMenu.Item
-                  class="reaction-more-button"
-                  aria-label={t("chat.actions.moreEmoji")}
-                  closeOnSelect={false}
-                  onSelect={props.onExpandEmoji}
-                >
-                  <PlusIcon />
-                </DropdownMenu.Item>
-              </div>
-              <Show when={props.expandedEmoji}>
-                <div class="reaction-picker-row reaction-picker-more">
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                class="reaction-picker"
+                data-menu-layout="grid"
+                aria-label={t("chat.actions.chooseReaction")}
+                aria-hidden={props.pickerOpen ? undefined : "true"}
+              >
+                <div class="reaction-picker-row">
                   <DropdownMenu.RadioGroup class="reaction-picker-options" value={props.message.reaction ?? ""}>
-                    <For each={MORE_MESSAGE_REACTIONS}>
+                    <For each={MESSAGE_REACTIONS}>
                       {(emoji) => (
                         <DropdownMenu.RadioItem
                           value={emoji}
@@ -930,9 +989,34 @@ export function MessageActions(props: {
                       )}
                     </For>
                   </DropdownMenu.RadioGroup>
+                  <DropdownMenu.Item
+                    class="reaction-more-button"
+                    aria-label={t("chat.actions.moreEmoji")}
+                    closeOnSelect={false}
+                    onSelect={props.onExpandEmoji}
+                  >
+                    <PlusIcon />
+                  </DropdownMenu.Item>
                 </div>
-              </Show>
-            </DropdownMenu.Content>
+                <Show when={props.expandedEmoji}>
+                  <div class="reaction-picker-row reaction-picker-more">
+                    <DropdownMenu.RadioGroup class="reaction-picker-options" value={props.message.reaction ?? ""}>
+                      <For each={MORE_MESSAGE_REACTIONS}>
+                        {(emoji) => (
+                          <DropdownMenu.RadioItem
+                            value={emoji}
+                            aria-label={t("chat.actions.react", { emoji })}
+                            onSelect={() => props.onReact(props.message.reaction === emoji ? null : emoji)}
+                          >
+                            {emoji}
+                          </DropdownMenu.RadioItem>
+                        )}
+                      </For>
+                    </DropdownMenu.RadioGroup>
+                  </div>
+                </Show>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
           </DropdownMenu.Root>
         </div>
       </Show>
@@ -965,40 +1049,46 @@ export function MessageActions(props: {
           </Button>
         )}
       </Show>
+      <Show when={props.menu}>
+        {(menu) => (
+          <div class="message-action-popover-anchor">
+            <DropdownMenu.Root open={menuOpen()} onOpenChange={setMenuOpen} placement="bottom-start" gutter={6}>
+              <DropdownMenu.Trigger class="message-action-button" aria-label={t("chat.actions.more")}>
+                <MoreIcon />
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content aria-label={t("chat.actions.more")}>{menu()()}</DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          </div>
+        )}
+      </Show>
     </div>
   );
 }
 
-/**
- * The right-click menu of a message, for `ChatMessageRow`'s `menu` slot. It holds the actions of
- * `MessageActions` with text labels; React opens a submenu with every reaction.
- */
-export function MessageMenu(props: {
+export interface MessageMenuItemsProps {
   message: AgentMessage;
-  /** Names the menu for a screen reader. A channel has more authors than "Agent". */
-  authorName?: string | undefined;
-  /** Whether React stands in the menu. A channel message has no owner to hold a reaction yet. */
   reactions?: boolean;
   onReact: (emoji: MessageReaction | null) => void;
   onReply?: (() => void) | undefined;
   onCopy: () => void;
   readAloud?: { reading: boolean; onToggle: () => void } | undefined;
-  /** Marks this message and the messages after it unread. Without it, the menu has no such item. */
   onMarkUnread?: (() => void) | undefined;
-  /** Copies the thread through this message into a new thread. Without it, the menu has no such item. */
   onBranch?: (() => void) | undefined;
-  /** A turn runs in the thread, so "Branch from here" shows but does nothing. */
   branchDisabled?: boolean | undefined;
-}) {
+  sendToChannel?: { channels: { id: string; name: string }[]; onSend: (channelId: string) => void } | undefined;
+  pin?: { pinned: boolean; onToggle: () => void } | undefined;
+  onUseAsBackdrop?: (() => void) | undefined;
+  onDelete?: (() => void) | undefined;
+}
+
+export function MessageMenuItems(props: MessageMenuItemsProps) {
   const { t } = useText();
-  const authorName = () => props.authorName ?? t("chat.message.agentFallback");
   const react = (emoji: MessageReaction) => props.onReact(props.message.reaction === emoji ? null : emoji);
+  const sendToChannel = () => (props.sendToChannel?.channels.length ? props.sendToChannel : undefined);
   return (
-    <ContextMenu.Content
-      aria-label={
-        props.message.author === "you" ? t("chat.actions.userLabel") : t("chat.actions.label", { name: authorName() })
-      }
-    >
+    <>
       <Show when={props.onReply}>
         {(onReply) => (
           <ContextMenu.Item onSelectAfterClose={onReply()}>
@@ -1056,8 +1146,47 @@ export function MessageMenu(props: {
           </ContextMenu.Item>
         )}
       </Show>
-      <Show when={props.onBranch || props.onMarkUnread}>
+      <Show when={sendToChannel()}>
+        {(sendToChannel) => (
+          <ContextMenu.Sub>
+            <ContextMenu.SubTrigger>
+              <Hash aria-hidden="true" />
+              <span>{t("chat.menu.sendToChannel")}</span>
+              <ChevronRight class="ui-menu-trailing" aria-hidden="true" />
+            </ContextMenu.SubTrigger>
+            <ContextMenu.Portal>
+              <ContextMenu.SubContent class="ui-action-menu" aria-label={t("chat.menu.chooseChannel")}>
+                <For each={sendToChannel().channels}>
+                  {(channel) => (
+                    <ContextMenu.Item onSelectAfterClose={() => sendToChannel().onSend(channel.id)}>
+                      <Hash aria-hidden="true" />
+                      <span>{channel.name}</span>
+                    </ContextMenu.Item>
+                  )}
+                </For>
+              </ContextMenu.SubContent>
+            </ContextMenu.Portal>
+          </ContextMenu.Sub>
+        )}
+      </Show>
+      <Show when={props.onUseAsBackdrop}>
+        {(onUseAsBackdrop) => (
+          <ContextMenu.Item onSelectAfterClose={onUseAsBackdrop()}>
+            <Wallpaper aria-hidden="true" />
+            <span>{t("chat.menu.useAsBackdrop")}</span>
+          </ContextMenu.Item>
+        )}
+      </Show>
+      <Show when={props.onBranch || props.onMarkUnread || props.pin}>
         <ContextMenu.Separator />
+      </Show>
+      <Show when={props.pin}>
+        {(pin) => (
+          <ContextMenu.Item onSelect={() => pin().onToggle()}>
+            {pin().pinned ? <PinOff aria-hidden="true" /> : <Pin aria-hidden="true" />}
+            <span>{pin().pinned ? t("chat.menu.unpin") : t("chat.menu.pin")}</span>
+          </ContextMenu.Item>
+        )}
       </Show>
       <Show when={props.onBranch}>
         {(onBranch) => (
@@ -1075,6 +1204,72 @@ export function MessageMenu(props: {
           </ContextMenu.Item>
         )}
       </Show>
+      <Show when={props.onDelete}>
+        {(onDelete) => (
+          <>
+            <ContextMenu.Separator />
+            <ContextMenu.Item class="ui-action-menu-danger" textValue="" onSelectAfterClose={onDelete()}>
+              <Trash2 aria-hidden="true" />
+              <span>{t("chat.menu.delete")}</span>
+            </ContextMenu.Item>
+          </>
+        )}
+      </Show>
+    </>
+  );
+}
+
+export function MessageMenu(
+  props: MessageMenuItemsProps & {
+    authorName?: string | undefined;
+  },
+) {
+  const { t } = useText();
+  const authorName = () => props.authorName ?? t("chat.message.agentFallback");
+  return (
+    <ContextMenu.Content
+      aria-label={
+        props.message.author === "you" ? t("chat.actions.userLabel") : t("chat.actions.label", { name: authorName() })
+      }
+    >
+      <MessageMenuItems {...props} />
     </ContextMenu.Content>
+  );
+}
+
+export function DeleteMessageDialog(props: {
+  messageId: string | null;
+  onDelete: (messageId: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const { t, errorMessage } = useText();
+  const [error, setError] = createSignal<string | undefined>();
+  const close = () => {
+    setError(undefined);
+    props.onClose();
+  };
+  const confirm = async () => {
+    const messageId = props.messageId;
+    if (messageId === null) return;
+    setError(undefined);
+    try {
+      await props.onDelete(messageId);
+      close();
+    } catch (failure) {
+      setError(errorMessage(failure, t("chat.errorStatus.deleteMessage")));
+    }
+  };
+  return (
+    <ConfirmDialog
+      open={props.messageId !== null}
+      onCancel={close}
+      onConfirm={confirm}
+      title={t("chat.deleteMessage.title")}
+      description={t("chat.deleteMessage.body")}
+      confirmLabel={t("common.delete")}
+      pendingLabel={t("chat.deleteMessage.pending")}
+      error={error()}
+      initialFocus="cancel"
+    />
   );
 }

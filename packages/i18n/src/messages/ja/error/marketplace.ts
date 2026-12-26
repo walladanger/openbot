@@ -2,7 +2,6 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/marketplace";
 
 export const messages = {
-  // Agent marketplace and agent link errors.
   "error.marketplace.timezoneInvalid": "ローカルのタイムゾーンが無効です。",
   "error.marketplace.installedAgentMissing": "インストール済みのエージェントはもう存在しません。",
   "error.marketplace.differentListing":
@@ -35,8 +34,6 @@ export const messages = {
   "error.marketplace.linkInvalid": "エージェントのリンクが無効です。",
   "error.marketplace.changedSinceOpened":
     "このエージェントは開いた後に変更されました。新しいバージョンを確認するには、リンクをもう一度開いてください。",
-  "error.marketplace.skillNameConflict":
-    "「{name}」という名前の別のローカルスキルがすでにあります。名前を変更するか削除してから、このエージェントをもう一度追加してください。",
   "error.marketplace.avatarInvalid": "エージェントのアバターが無効です。",
   "error.marketplace.secretInName": "公開する前に、名前からシークレットまたはメールアドレスを削除してください。",
   "error.marketplace.secretInTitle": "公開する前に、タイトルからシークレットまたはメールアドレスを削除してください。",
@@ -46,6 +43,16 @@ export const messages = {
     "公開する前に、ルーティン「{name}」からシークレットまたはメールアドレスを削除してください。",
   "error.marketplace.secretInSkill":
     "公開する前に、スキル「{name}」からシークレットまたはメールアドレスを削除してください。",
+  "error.marketplace.savedSecretInName":
+    "名前の単語が、OpenBot が保持しているパスワードなどのシークレットと同じか、それを含んでいます。その単語かシークレットを変更してから、もう一度公開してください。",
+  "error.marketplace.savedSecretInTitle":
+    "タイトルの単語が、OpenBot が保持しているパスワードなどのシークレットと同じか、それを含んでいます。その単語かシークレットを変更してから、もう一度公開してください。",
+  "error.marketplace.savedSecretInInstructions":
+    "指示の単語が、OpenBot が保持しているパスワードなどのシークレットと同じか、それを含んでいます。その単語かシークレットを変更してから、もう一度公開してください。",
+  "error.marketplace.savedSecretInRoutine":
+    "ルーティン「{name}」の単語が、OpenBot が保持しているパスワードなどのシークレットと同じか、それを含んでいます。その単語かシークレットを変更してから、もう一度公開してください。",
+  "error.marketplace.savedSecretInSkill":
+    "スキル「{name}」の単語が、OpenBot が保持しているパスワードなどのシークレットと同じか、それを含んでいます。その単語かシークレットを変更してから、もう一度公開してください。",
   "error.marketplace.catalogLoadFailed": "マーケットプレイスを読み込めませんでした。もう一度お試しください。",
   "error.marketplace.templateUnreadable":
     "この共有エージェントを読み取れませんでした。所有者が削除した可能性があります。",

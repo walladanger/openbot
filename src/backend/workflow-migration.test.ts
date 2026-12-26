@@ -1,12 +1,10 @@
 // @vitest-environment node
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { migrateOpenBotDatabase } from "./openbot-database-schema";
+import { CRM_TABLES_AFTER_MIGRATION } from "./crm/crm-schema";
+import { THREAD_EVENT_COMPACTION_TABLES_AFTER_MIGRATION } from "./migrations/0065-thread-event-compaction";
+import { LATEST_SCHEMA_VERSION, migrateOpenBotDatabase } from "./openbot-database-schema";
 
-// Failure modes: the upgrade changes or loses a row of any table; a failed upgrade leaves a table or
-// its marker; a newer or incomplete history is accepted; an edge, trigger, step or delivery can point
-// to nothing; deleting a workflow leaves its rows behind; deleting a node leaves its edges and trigger.
-// These fixtures cover each.
 const databases: DatabaseSync[] = [];
 afterEach(() => {
   for (const db of databases.splice(0)) db.close();
@@ -21,13 +19,33 @@ const WORKFLOW_TABLES = [
   "workflow_output_deliveries",
   "workflow_runs",
   "workflow_steps",
+  "workflow_trigger_queue",
   "workflow_trigger_webhooks",
   "workflow_triggers",
   "workflow_versions",
   "workflow_webhook_receipts",
   "workflows",
 ];
-const EMPTY_WORKFLOW_TABLES = Object.fromEntries(WORKFLOW_TABLES.map((table) => [table, []]));
+const EMPTY_WORKFLOW_TABLES = {
+  ...Object.fromEntries(WORKFLOW_TABLES.map((table) => [table, []])),
+  projection_messaging_allowed_senders: [],
+  projection_deleted_thread_messages: [],
+  browser_proxies: [],
+  browser_profile_proxies: [],
+  agent_usage_skill_loads: [],
+  projection_messaging_pings: [],
+  projection_messaging_history: [],
+  ...CRM_TABLES_AFTER_MIGRATION,
+  ...THREAD_EVENT_COMPACTION_TABLES_AFTER_MIGRATION,
+  thread_file_history: [],
+  proactive_follow_ups: [],
+  proactive_assistance: [],
+  proactive_assistance_accounts: [],
+  projection_pinned_thread_messages: [],
+  sync_message_changes: [],
+
+  projection_mailbox_idempotency: [],
+};
 
 function databaseAt(version: number): DatabaseSync {
   const db = new DatabaseSync(":memory:");
@@ -44,7 +62,6 @@ function migrateUpTo(db: DatabaseSync, version: number): void {
   db.exec("DROP TRIGGER stop_at_version");
 }
 
-/** A Discord connection, the place an output step posts to, from schema 25 on. */
 function seedConnection(db: DatabaseSync): void {
   db.prepare(`INSERT INTO projection_messaging_connections
     (connection_id, platform, workspace_id, workspace_name, enabled, bot_user_id, app_id, orchestrator_agent_id,
@@ -67,15 +84,13 @@ function seed(db: DatabaseSync, version: number): void {
       VALUES ('0123456789abcdef0123456789abcdef', 'Work', 30, '2026-01-02', '2026-01-02')`).run();
 }
 
-/**
- * Every row of every table, by table name. Migration 47 replaces the empty task table with the thread
- * table; `agent-thread-migration.test.ts` checks that move.
- */
-function contents(db: DatabaseSync): Record<string, unknown[]> {
+type Contents = Record<string, Record<string, SQLOutputValue>[]>;
+
+function contents(db: DatabaseSync): Contents {
   const tables = db
     .prepare(
       `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
-       AND name <> 'schema_migrations' AND name NOT LIKE 'agent_memory_search%'
+       AND name <> 'schema_migrations' AND name NOT LIKE 'agent_memory_search%' AND name NOT LIKE 'thread_message_search%'
        AND name NOT IN ('projection_agent_tasks', 'projection_agent_threads') ORDER BY name`,
     )
     .all()
@@ -83,18 +98,44 @@ function contents(db: DatabaseSync): Record<string, unknown[]> {
   return Object.fromEntries(tables.map((table) => [table, db.prepare(`SELECT * FROM "${table}"`).all()]));
 }
 
+function withLaterColumns(before: Contents): Contents {
+  return {
+    ...before,
+    projection_agent_memories: (before.projection_agent_memories ?? []).map((row) => ({
+      ...row,
+      site: null,
+      archived_at: null,
+      last_used_at: null,
+    })),
+    ...(before.workflow_steps && {
+      workflow_steps: before.workflow_steps.map((row) => ({ ...row, settings_json: null, sources_json: null })),
+    }),
+    ...(before.workflows && {
+      workflows: before.workflows.map((row) => ({ ...row, paused: 0, concurrency_mode: "skip", concurrency_limit: 3 })),
+    }),
+    ...(before.projection_messaging_allowed_senders && {
+      projection_messaging_allowed_senders: before.projection_messaging_allowed_senders.map((row) => ({
+        ...row,
+        mode: "reply",
+        every_message: 0,
+      })),
+    }),
+  };
+}
+
 function workflowTables(db: DatabaseSync) {
   return db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'workflow%' ORDER BY name").all();
 }
 
 function expectHealthy(db: DatabaseSync): void {
-  expect(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 50 });
+  expect(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+    version: LATEST_SCHEMA_VERSION,
+  });
   expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
   expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
 }
 
-/** One workflow with a trigger, an agent and an output, one run, and a step of each kind of row. */
 function seedWorkflow(db: DatabaseSync): void {
   db.exec(`
     INSERT INTO workflows (workflow_id, title, created_at, updated_at)
@@ -139,12 +180,11 @@ describe("workflow migration", () => {
     (version) => {
       const db = databaseAt(version);
       seed(db, version);
-      // The earlier migrations run first; the rows after them are what v46 must keep.
       if (version < 45) migrateUpTo(db, 45);
       if (version < 25) seedConnection(db);
       const before = contents(db);
       migrateOpenBotDatabase(db);
-      expect(contents(db)).toEqual({ ...before, ...EMPTY_WORKFLOW_TABLES });
+      expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_WORKFLOW_TABLES });
       expectHealthy(db);
     },
   );
@@ -162,7 +202,7 @@ describe("workflow migration", () => {
     expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     db.exec("DROP TRIGGER fail_marker");
     migrateOpenBotDatabase(db);
-    expect(contents(db)).toEqual({ ...before, ...EMPTY_WORKFLOW_TABLES });
+    expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_WORKFLOW_TABLES });
     expectHealthy(db);
   });
 
@@ -170,9 +210,10 @@ describe("workflow migration", () => {
     const db = databaseAt(45);
     seed(db, 45);
     const before = contents(db);
-    db.exec("INSERT INTO schema_migrations VALUES(51,'now')");
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
     expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
-    db.exec("DELETE FROM schema_migrations WHERE version=51; DELETE FROM schema_migrations WHERE version=20");
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(LATEST_SCHEMA_VERSION + 1);
+    db.exec("DELETE FROM schema_migrations WHERE version = 20");
     expect(() => migrateOpenBotDatabase(db)).toThrow("missing version 20");
     expect(contents(db)).toEqual(before);
     expect(workflowTables(db)).toEqual([]);
@@ -221,7 +262,6 @@ describe("workflow migration", () => {
     seed(db, 45);
     migrateOpenBotDatabase(db);
     seedWorkflow(db);
-    // A copy keeps the node ids, so its keys are the same text as the first workflow's.
     db.exec(`INSERT INTO workflows (workflow_id, title, created_at, updated_at)
       VALUES ('workflow-2', 'Competitor watch copy', '2026-01-04', '2026-01-04')`);
     const run = (workflowId: string, runId: string, number: number) =>
@@ -245,12 +285,28 @@ describe("workflow migration", () => {
   });
 });
 
-// Migration 49 rebuilds the run table to add the GitHub run source, and adds the GitHub tables. Failure
-// modes: the rebuild loses or changes a run, or a step or output delivery loses its run; a failed
-// upgrade leaves the staging table, the GitHub tables or the marker; the old CHECK survives; a GitHub
-// row can point to nothing, or outlive its workflow, run or trigger node.
 const GITHUB_TABLES = ["workflow_github_actions", "workflow_github_deliveries", "workflow_github_runs"];
 const EMPTY_GITHUB_TABLES = Object.fromEntries(GITHUB_TABLES.map((table) => [table, []]));
+const EMPTY_V54_TABLES = {
+  workflow_trigger_queue: [],
+  projection_deleted_thread_messages: [],
+  browser_proxies: [],
+  browser_profile_proxies: [],
+  agent_usage_skill_loads: [],
+  projection_messaging_pings: [],
+  projection_messaging_history: [],
+  ...CRM_TABLES_AFTER_MIGRATION,
+  ...THREAD_EVENT_COMPACTION_TABLES_AFTER_MIGRATION,
+  thread_file_history: [],
+  proactive_follow_ups: [],
+  proactive_assistance: [],
+  proactive_assistance_accounts: [],
+  projection_pinned_thread_messages: [],
+  sync_message_changes: [],
+
+  projection_mailbox_idempotency: [],
+};
+const EMPTY_LATER_TABLES = { projection_messaging_allowed_senders: [], ...EMPTY_V54_TABLES };
 
 function runSourceCheck(db: DatabaseSync): string {
   return String(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='workflow_runs'").get()?.sql);
@@ -263,7 +319,6 @@ function githubRun(runId: string, number: number): string {
       '{"nodes":[],"edges":[],"strokes":[]}', 'done', '2026-01-05', '2026-01-05')`;
 }
 
-/** A GitHub run of the seeded workflow, with its item, its delivery and one change it made. */
 function seedGitHub(db: DatabaseSync): void {
   db.exec(githubRun("run-2", 2));
   db.exec(`
@@ -293,7 +348,7 @@ describe("workflow GitHub migration", () => {
 
     migrateOpenBotDatabase(db);
 
-    expect(contents(db)).toEqual({ ...before, ...EMPTY_GITHUB_TABLES });
+    expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_GITHUB_TABLES, ...EMPTY_LATER_TABLES });
     expectHealthy(db);
     expect(runSourceCheck(db)).toContain("'github'");
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name LIKE '%_v49'").all()).toEqual([]);
@@ -303,10 +358,9 @@ describe("workflow GitHub migration", () => {
       { name: "sqlite_autoindex_workflow_runs_1" },
       { name: "sqlite_autoindex_workflow_runs_2" },
       { name: "sqlite_autoindex_workflow_runs_3" },
-      { name: "workflow_runs_open" },
+      { name: "workflow_runs_open_by_workflow" },
       { name: "workflow_runs_recent" },
     ]);
-    // The steps still belong to the run: deleting it deletes the step and its delivery.
     db.exec("DELETE FROM workflow_runs WHERE run_id='run-1'");
     expect(count(db, "workflow_steps")).toBe(1);
     expect(count(db, "workflow_output_deliveries")).toBe(0);
@@ -327,7 +381,7 @@ describe("workflow GitHub migration", () => {
     expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     db.exec("DROP TRIGGER fail_marker");
     migrateOpenBotDatabase(db);
-    expect(contents(db)).toEqual({ ...before, ...EMPTY_GITHUB_TABLES });
+    expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_GITHUB_TABLES, ...EMPTY_LATER_TABLES });
     expectHealthy(db);
   });
 
@@ -337,9 +391,10 @@ describe("workflow GitHub migration", () => {
     seedWorkflow(db);
     const before = contents(db);
     const check = runSourceCheck(db);
-    db.exec("INSERT INTO schema_migrations VALUES(51,'now')");
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
     expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
-    db.exec("DELETE FROM schema_migrations WHERE version=51; DELETE FROM schema_migrations WHERE version=46");
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(LATEST_SCHEMA_VERSION + 1);
+    db.exec("DELETE FROM schema_migrations WHERE version = 46");
     expect(() => migrateOpenBotDatabase(db)).toThrow("missing version 46");
     expect(contents(db)).toEqual(before);
     expect(runSourceCheck(db)).toBe(check);
@@ -361,7 +416,6 @@ describe("workflow GitHub migration", () => {
       `INSERT INTO workflow_github_deliveries (workflow_id, node_id, delivery_id, event, repository, number,
           pull_request, title, received_at, outcome, reason, payload)
         VALUES ('workflow-1', 'trigger', 'delivery-3', 'comment', ${values})`;
-    // An item with a missing part, a skip with no reason, a reason with no skip, a payload on a started row.
     fails(delivery("'octo/repo', NULL, 0, 'Title', '2026-01-05', 'started', NULL, NULL"));
     fails(delivery("'octo/repo', 8, 0, 'Title', '2026-01-05', 'skipped', NULL, NULL"));
     fails(delivery("'octo/repo', 8, 0, 'Title', '2026-01-05', 'started', 'filter', NULL"));
@@ -401,9 +455,6 @@ describe("workflow GitHub migration", () => {
   });
 });
 
-// Migration 50 rebuilds the run table again to add the Discord run source. Failure modes: the rebuild
-// loses or changes a run, or a step, output delivery or GitHub row loses its run; a failed upgrade
-// leaves the staging table or the marker; the old CHECK survives; the run indexes are lost.
 function discordRun(runId: string, number: number): string {
   return `INSERT INTO workflow_runs (run_id, workflow_id, number, trigger_node_id, source, idempotency_key,
       graph_revision, graph_json, payload, status, started_at, updated_at)
@@ -422,7 +473,11 @@ describe("workflow Discord migration", () => {
 
     migrateOpenBotDatabase(db);
 
-    expect(contents(db)).toEqual(version >= 49 ? before : { ...before, ...EMPTY_GITHUB_TABLES });
+    expect(contents(db)).toEqual(
+      version >= 49
+        ? { ...withLaterColumns(before), ...EMPTY_LATER_TABLES }
+        : { ...withLaterColumns(before), ...EMPTY_GITHUB_TABLES, ...EMPTY_LATER_TABLES },
+    );
     expectHealthy(db);
     expect(runSourceCheck(db)).toContain("'discord'");
     expect(runSourceCheck(db)).toContain("'github'");
@@ -433,12 +488,11 @@ describe("workflow Discord migration", () => {
       { name: "sqlite_autoindex_workflow_runs_1" },
       { name: "sqlite_autoindex_workflow_runs_2" },
       { name: "sqlite_autoindex_workflow_runs_3" },
-      { name: "workflow_runs_open" },
+      { name: "workflow_runs_open_by_workflow" },
       { name: "workflow_runs_recent" },
     ]);
     db.exec(discordRun("run-3", 3));
     expect(count(db, "workflow_runs")).toBe(version >= 49 ? 3 : 2);
-    // The steps and GitHub rows still belong to their runs: deleting a run deletes them.
     db.exec("DELETE FROM workflow_runs WHERE run_id='run-1'");
     expect(count(db, "workflow_steps")).toBe(1);
     expect(count(db, "workflow_output_deliveries")).toBe(0);
@@ -464,7 +518,7 @@ describe("workflow Discord migration", () => {
     expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     db.exec("DROP TRIGGER fail_marker");
     migrateOpenBotDatabase(db);
-    expect(contents(db)).toEqual(before);
+    expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_LATER_TABLES });
     expectHealthy(db);
   });
 
@@ -474,11 +528,295 @@ describe("workflow Discord migration", () => {
     seedWorkflow(db);
     const before = contents(db);
     const check = runSourceCheck(db);
-    db.exec("INSERT INTO schema_migrations VALUES(51,'now')");
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
     expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
-    db.exec("DELETE FROM schema_migrations WHERE version=51; DELETE FROM schema_migrations WHERE version=47");
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(LATEST_SCHEMA_VERSION + 1);
+    db.exec("DELETE FROM schema_migrations WHERE version = 47");
     expect(() => migrateOpenBotDatabase(db)).toThrow("missing version 47");
     expect(contents(db)).toEqual(before);
     expect(runSourceCheck(db)).toBe(check);
+  });
+});
+
+function telegramRun(runId: string, number: number): string {
+  return `INSERT INTO workflow_runs (run_id, workflow_id, number, trigger_node_id, source, idempotency_key,
+      graph_revision, graph_json, payload, status, started_at, updated_at)
+    VALUES ('${runId}', 'workflow-1', ${number}, 'trigger', 'telegram', 'telegram:trigger:${runId}', 0,
+      '{"nodes":[],"edges":[],"strokes":[]}', 'Mention 界', 'done', '2026-01-07', '2026-01-07')`;
+}
+
+describe("workflow Telegram migration", () => {
+  it.each([46, 47, 48, 49, 50, 51])("keeps every run, step and delivery from released schema %i", (version) => {
+    const db = databaseAt(version);
+    seed(db, version);
+    seedWorkflow(db);
+    if (version >= 49) seedGitHub(db);
+    if (version >= 50) db.exec(discordRun("run-4", 4));
+    const before = contents(db);
+    expect(() => db.exec(telegramRun("run-3", 3))).toThrow("constraint failed");
+
+    migrateOpenBotDatabase(db);
+
+    expect(contents(db)).toEqual({
+      ...withLaterColumns(before),
+      ...(version >= 49 ? {} : EMPTY_GITHUB_TABLES),
+      ...(version >= 51 ? EMPTY_V54_TABLES : EMPTY_LATER_TABLES),
+    });
+    expectHealthy(db);
+    expect(runSourceCheck(db)).toContain("'telegram'");
+    expect(runSourceCheck(db)).toContain("'discord'");
+    expect(runSourceCheck(db)).toContain("'github'");
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name LIKE '%_v5_'").all()).toEqual([]);
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='workflow_runs' ORDER BY name").all(),
+    ).toEqual([
+      { name: "sqlite_autoindex_workflow_runs_1" },
+      { name: "sqlite_autoindex_workflow_runs_2" },
+      { name: "sqlite_autoindex_workflow_runs_3" },
+      { name: "workflow_runs_open_by_workflow" },
+      { name: "workflow_runs_recent" },
+    ]);
+    db.exec(telegramRun("run-3", 3));
+    expect(count(db, "workflow_runs")).toBe((version >= 49 ? 3 : 2) + (version >= 50 ? 1 : 0));
+    db.exec("DELETE FROM workflow_runs WHERE run_id='run-1'");
+    expect(count(db, "workflow_steps")).toBe(1);
+    expect(count(db, "workflow_output_deliveries")).toBe(0);
+    if (version < 49) return;
+    db.exec("DELETE FROM workflow_runs WHERE run_id='run-2'");
+    expect(count(db, "workflow_github_runs")).toBe(0);
+    expect(count(db, "workflow_github_actions")).toBe(0);
+  });
+
+  it("rolls back the rebuild and the marker after a late failure, then retries", () => {
+    const db = databaseAt(51);
+    seed(db, 51);
+    seedWorkflow(db);
+    seedGitHub(db);
+    db.exec(discordRun("run-4", 4));
+    const before = contents(db);
+    const schemaBefore = db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all();
+    db.exec(`CREATE TEMP TRIGGER fail_marker BEFORE INSERT ON schema_migrations WHEN new.version=52
+      BEGIN SELECT RAISE(ABORT, 'late failure'); END;`);
+    expect(() => migrateOpenBotDatabase(db)).toThrow("migration to version 52 failed");
+    expect(contents(db)).toEqual(before);
+    expect(db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all()).toEqual(schemaBefore);
+    expect(db.prepare("SELECT version FROM schema_migrations WHERE version=52").all()).toEqual([]);
+    expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    db.exec("DROP TRIGGER fail_marker");
+    migrateOpenBotDatabase(db);
+    expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_V54_TABLES });
+    expectHealthy(db);
+  });
+
+  it("rejects newer and incomplete migration histories before it rebuilds the run table", () => {
+    const db = databaseAt(51);
+    seed(db, 51);
+    seedWorkflow(db);
+    const before = contents(db);
+    const check = runSourceCheck(db);
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
+    expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(LATEST_SCHEMA_VERSION + 1);
+    db.exec("DELETE FROM schema_migrations WHERE version = 48");
+    expect(() => migrateOpenBotDatabase(db)).toThrow("missing version 48");
+    expect(contents(db)).toEqual(before);
+    expect(runSourceCheck(db)).toBe(check);
+  });
+});
+
+function slackRun(runId: string, number: number): string {
+  return `INSERT INTO workflow_runs (run_id, workflow_id, number, trigger_node_id, source, idempotency_key,
+      graph_revision, graph_json, payload, status, started_at, updated_at)
+    VALUES ('${runId}', 'workflow-1', ${number}, 'trigger', 'slack', 'slack:trigger:${runId}', 0,
+      '{"nodes":[],"edges":[],"strokes":[]}', 'Mention 界', 'done', '2026-01-07', '2026-01-07')`;
+}
+
+const WHATSAPP_SENDER = `INSERT INTO projection_messaging_allowed_senders
+    (connection_id, sender_id, kind, name, created_at) VALUES ('connection-1', '48600100200', 'contact', 'Ana', '2026-01-04')`;
+
+describe("workflow Slack migration", () => {
+  it.each([46, 47, 48, 49, 50, 51, 52])("keeps every run, step and delivery from released schema %i", (version) => {
+    const db = databaseAt(version);
+    seed(db, version);
+    seedWorkflow(db);
+    if (version >= 49) seedGitHub(db);
+    if (version >= 50) db.exec(discordRun("run-4", 4));
+    if (version >= 51) db.exec(WHATSAPP_SENDER);
+    if (version >= 52) db.exec(telegramRun("run-3", 3));
+    const before = contents(db);
+    expect(() => db.exec(slackRun("run-5", 5))).toThrow("constraint failed");
+
+    migrateOpenBotDatabase(db);
+
+    expect(contents(db)).toEqual({
+      ...withLaterColumns(before),
+      ...(version >= 49 ? {} : EMPTY_GITHUB_TABLES),
+      ...(version >= 51 ? EMPTY_V54_TABLES : EMPTY_LATER_TABLES),
+    });
+    expectHealthy(db);
+    expect(runSourceCheck(db)).toContain("'slack'");
+    expect(runSourceCheck(db)).toContain("'telegram'");
+    expect(runSourceCheck(db)).toContain("'discord'");
+    expect(runSourceCheck(db)).toContain("'github'");
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name LIKE '%_v5_'").all()).toEqual([]);
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='workflow_runs' ORDER BY name").all(),
+    ).toEqual([
+      { name: "sqlite_autoindex_workflow_runs_1" },
+      { name: "sqlite_autoindex_workflow_runs_2" },
+      { name: "sqlite_autoindex_workflow_runs_3" },
+      { name: "workflow_runs_open_by_workflow" },
+      { name: "workflow_runs_recent" },
+    ]);
+    db.exec(slackRun("run-5", 5));
+    expect(count(db, "workflow_runs")).toBe(
+      (version >= 49 ? 3 : 2) + (version >= 50 ? 1 : 0) + (version >= 52 ? 1 : 0),
+    );
+    db.exec("DELETE FROM workflow_runs WHERE run_id='run-1'");
+    expect(count(db, "workflow_steps")).toBe(1);
+    expect(count(db, "workflow_output_deliveries")).toBe(0);
+    if (version < 49) return;
+    db.exec("DELETE FROM workflow_runs WHERE run_id='run-2'");
+    expect(count(db, "workflow_github_runs")).toBe(0);
+    expect(count(db, "workflow_github_actions")).toBe(0);
+  });
+
+  it("rolls back the rebuild and the marker after a late failure, then retries", () => {
+    const db = databaseAt(52);
+    seed(db, 52);
+    seedWorkflow(db);
+    seedGitHub(db);
+    db.exec(discordRun("run-4", 4));
+    db.exec(WHATSAPP_SENDER);
+    db.exec(telegramRun("run-3", 3));
+    const before = contents(db);
+    const schemaBefore = db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all();
+    db.exec(`CREATE TEMP TRIGGER fail_marker BEFORE INSERT ON schema_migrations WHEN new.version=53
+      BEGIN SELECT RAISE(ABORT, 'late failure'); END;`);
+    expect(() => migrateOpenBotDatabase(db)).toThrow("migration to version 53 failed");
+    expect(contents(db)).toEqual(before);
+    expect(db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all()).toEqual(schemaBefore);
+    expect(db.prepare("SELECT version FROM schema_migrations WHERE version=53").all()).toEqual([]);
+    expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    db.exec("DROP TRIGGER fail_marker");
+    migrateOpenBotDatabase(db);
+    expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_V54_TABLES });
+    expectHealthy(db);
+  });
+
+  it("rejects newer and incomplete migration histories before it rebuilds the run table", () => {
+    const db = databaseAt(52);
+    seed(db, 52);
+    seedWorkflow(db);
+    const before = contents(db);
+    const check = runSourceCheck(db);
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
+    expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(LATEST_SCHEMA_VERSION + 1);
+    db.exec("DELETE FROM schema_migrations WHERE version = 48");
+    expect(() => migrateOpenBotDatabase(db)).toThrow("missing version 48");
+    expect(contents(db)).toEqual(before);
+    expect(runSourceCheck(db)).toBe(check);
+  });
+});
+
+function emailRun(runId: string, number: number): string {
+  return `INSERT INTO workflow_runs (run_id, workflow_id, number, trigger_node_id, source, idempotency_key,
+      graph_revision, graph_json, payload, status, started_at, updated_at)
+    VALUES ('${runId}', 'workflow-1', ${number}, 'trigger', 'email', 'email:trigger:${runId}', 0,
+      '{"nodes":[],"edges":[],"strokes":[]}', 'Mail 界', 'done', '2026-01-08', '2026-01-08')`;
+}
+
+function seedEveryRunSource(db: DatabaseSync): void {
+  seedWorkflow(db);
+  seedGitHub(db);
+  db.exec(discordRun("run-4", 4));
+  db.exec(WHATSAPP_SENDER);
+  db.exec(telegramRun("run-3", 3));
+  db.exec(slackRun("run-5", 5));
+}
+
+const EMAIL_SOURCE_VERSIONS = Array.from({ length: 26 }, (_, index) => index + 53);
+
+describe("workflow email migration", () => {
+  it.each(EMAIL_SOURCE_VERSIONS)("keeps every run, step and delivery from schema %i", (version) => {
+    const db = databaseAt(version);
+    seed(db, version);
+    seedEveryRunSource(db);
+    const before = contents(db);
+    expect(() => db.exec(emailRun("run-6", 6))).toThrow("constraint failed");
+
+    migrateOpenBotDatabase(db);
+
+    expect(contents(db)).toEqual({ ...withLaterColumns(before), ...EMPTY_V54_TABLES });
+    expectHealthy(db);
+    for (const source of ["email", "slack", "telegram", "discord", "github", "webhook", "schedule", "manual"])
+      expect(runSourceCheck(db)).toContain(`'${source}'`);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name LIKE '%_v79'").all()).toEqual([]);
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='workflow_runs' ORDER BY name").all(),
+    ).toEqual([
+      { name: "sqlite_autoindex_workflow_runs_1" },
+      { name: "sqlite_autoindex_workflow_runs_2" },
+      { name: "sqlite_autoindex_workflow_runs_3" },
+      { name: "workflow_runs_open_by_workflow" },
+      { name: "workflow_runs_recent" },
+    ]);
+    db.exec(emailRun("run-6", 6));
+    expect(count(db, "workflow_runs")).toBe(6);
+    expect(() => db.exec(emailRun("run-7", 6))).toThrow("constraint failed");
+    db.exec("DELETE FROM workflow_runs WHERE run_id='run-1'");
+    expect(count(db, "workflow_steps")).toBe(1);
+    expect(count(db, "workflow_output_deliveries")).toBe(0);
+    db.exec("DELETE FROM workflow_runs WHERE run_id='run-2'");
+    expect(count(db, "workflow_github_runs")).toBe(0);
+    expect(count(db, "workflow_github_actions")).toBe(0);
+    db.exec("DELETE FROM workflows WHERE workflow_id='workflow-1'");
+    expect(count(db, "workflow_runs")).toBe(0);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("rolls back the rebuild and the marker after a late failure, then retries", () => {
+    const db = databaseAt(78);
+    seed(db, 78);
+    seedEveryRunSource(db);
+    const before = contents(db);
+    const schemaBefore = db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all();
+    db.exec(`CREATE TEMP TRIGGER fail_marker BEFORE INSERT ON schema_migrations WHEN new.version=79
+      BEGIN SELECT RAISE(ABORT, 'late failure'); END;`);
+    expect(() => migrateOpenBotDatabase(db)).toThrow("migration to version 79 failed");
+    expect(contents(db)).toEqual(before);
+    expect(db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all()).toEqual(schemaBefore);
+    expect(db.prepare("SELECT version FROM schema_migrations WHERE version=79").all()).toEqual([]);
+    expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    expect(() => db.exec(emailRun("run-6", 6))).toThrow("constraint failed");
+    db.exec("DROP TRIGGER fail_marker");
+    migrateOpenBotDatabase(db);
+    expect(contents(db)).toEqual({
+      ...withLaterColumns(before),
+      workflow_trigger_queue: [],
+      proactive_follow_ups: [],
+      proactive_assistance: [],
+      proactive_assistance_accounts: [],
+    });
+    expectHealthy(db);
+    db.exec(emailRun("run-6", 6));
+    expect(count(db, "workflow_runs")).toBe(6);
+  });
+
+  it("rejects newer and incomplete migration histories before it rebuilds the run table", () => {
+    const db = databaseAt(78);
+    seed(db, 78);
+    seedEveryRunSource(db);
+    const before = contents(db);
+    const check = runSourceCheck(db);
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
+    expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(LATEST_SCHEMA_VERSION + 1);
+    db.exec("DELETE FROM schema_migrations WHERE version = 48");
+    expect(() => migrateOpenBotDatabase(db)).toThrow("missing version 48");
+    expect(contents(db)).toEqual(before);
+    expect(runSourceCheck(db)).toBe(check);
+    expect(runSourceCheck(db)).not.toContain("'email'");
   });
 });

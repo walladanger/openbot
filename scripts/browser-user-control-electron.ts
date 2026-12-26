@@ -1,70 +1,103 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { AgentEvent, BrowserTab } from "@openbot/contracts/ipc";
 import { redactText } from "@openbot/logging";
 import { Effect, Exit } from "effect";
-import { app, BrowserWindow, type WebContents, webContents } from "electron";
+import { app, type BrowserWindow, type WebContents, webContents } from "electron";
 import { z } from "zod";
 import { browserUserControlResult } from "../src/backend/agent/prompts";
 import { BrowserHost } from "../src/backend/browser-host";
 import { runCauseEffect } from "../src/backend/effect-boundary";
 import type { DynamicToolCallParams, DynamicToolResult } from "../src/backend/protocol";
+import type { UserBrowsingStep } from "../src/backend/user-browsing-log";
 import { RemoteEventRefresh } from "../src/main/remote-server-event-refresh";
+import {
+  argument,
+  controlStarted,
+  destroyFixture,
+  fixturePaths,
+  fixtureProgress,
+  hiddenFixtureWindow,
+  launchFixture,
+  listenOnLoopback,
+  writeFixtureReport,
+} from "./browser-electron-fixture";
 
-const argument = (name: string) => {
-  const value = process.argv.find((item) => item.startsWith(`--${name}=`))?.slice(name.length + 3);
-  if (!value) throw new Error(`Missing ${name}.`);
-  return value;
-};
-const fixtureRoot = argument("fixture-root");
-const reportPath = argument("report-path");
+const { fixtureRoot, reportPath } = fixturePaths();
 const runId = argument("run-id");
 
-const cases: string[] = [];
+const { cases, phase, recordCases, currentPhase } = fixtureProgress(runId);
 const resultSchema = z.object({ status: z.literal("user-control-ended"), note: z.string(), next: z.string() });
+const tabListSchema = z.object({
+  tabs: z.array(z.object({ id: z.string(), chat: z.string(), otherChatWorking: z.literal(true).optional() })),
+});
+const fixtureChats = new Map([
+  ["fixture-thread", { agentId: "fixture-agent", sideThread: null }],
+  ["fixture-side", { agentId: "fixture-agent", sideThread: { taskId: "fixture-task", title: "Side work" } }],
+]);
 
-// `/slow` never answers, so only a stop ends its load.
+const capturePage = `<!doctype html><meta charset="utf-8"><title>Capture</title>
+<style>body{margin:0}button,input,p{position:absolute;left:10px;width:200px;height:30px;margin:0}</style>
+<button style="top:10px">Proceed to checkout</button>
+<input style="top:60px" type="password" aria-label="Password" value="hunter2-fixture">
+<label style="position:absolute;top:110px;left:10px">Email <input style="position:static" value="typed-fixture@example.com"></label>
+<p style="top:160px">Plain page text</p>
+<button style="top:210px">Marker</button>
+<label style="position:absolute;top:260px;left:10px">Remember me <input style="position:static" type="checkbox" value="checkbox-value-fixture"></label>
+<script>window.presses = 0; addEventListener("mousedown", () => { window.presses += 1; }, true);</script>`;
+
+const writingPage = `<!doctype html><meta charset="utf-8"><title>Writing</title>
+<style>body{margin:0}input,textarea{position:absolute;left:10px;width:300px;height:30px;margin:0}</style>
+<input id="subject" aria-label="Subject" style="top:10px"><textarea id="message" aria-label="Message" style="top:60px"></textarea>
+<script>window.presses = 0; addEventListener("mousedown", () => { window.presses += 1; }, true);</script>`;
+
+const framesPage = (frameOrigin: string) => `<!doctype html><meta charset="utf-8"><title>Frames</title>
+<style>body{margin:0}</style>
+<div id="host" style="position:absolute;top:10px;left:10px;width:200px;height:30px"></div>
+<iframe src="${frameOrigin}/frame-content" style="position:absolute;top:100px;left:0;width:300px;height:100px;border:0"></iframe>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<button style="width:200px;height:30px;margin:0">Shadow import</button>';</script>`;
+const frameContentPage = `<!doctype html><meta charset="utf-8"><style>body{margin:0}</style>
+<button style="position:absolute;top:10px;left:10px;width:200px;height:30px;margin:0">Import in frame</button>`;
+
 const server = createServer((request, response) => {
   if (request.url === "/slow") return;
   response.setHeader("Content-Type", "text/html; charset=utf-8");
+  if (request.url?.startsWith("/capture")) return response.end(capturePage);
+  if (request.url?.startsWith("/writing")) return response.end(writingPage);
+  const address = server.address();
+  if (request.url === "/frames" && address && typeof address === "object")
+    return response.end(framesPage(`http://localhost:${address.port}`));
+  if (request.url === "/frame-content") return response.end(frameContentPage);
   response.end('<!doctype html><meta charset="utf-8"><title>Fixture</title><button>Fixture button</button>');
 });
 
 let browser: BrowserHost | undefined;
 let window: BrowserWindow | undefined;
 let sequence = 0;
-let currentPhase = "entry";
 
-void main().catch((error) => {
-  process.stderr.write(`${redactText(String(error))}\n`);
-  app.exit(1);
-});
+void launchFixture(fixtureRoot, main);
 
 async function main(): Promise<void> {
-  app.setPath("userData", join(fixtureRoot, "profile"));
-  app.setPath("sessionData", join(fixtureRoot, "session"));
-  if (process.platform === "darwin") app.setActivationPolicy("accessory");
   phase("entry-start");
   try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    assert(address && typeof address === "object", "Fixture server address missing.");
-    const origin = `http://127.0.0.1:${address.port}`;
+    const fixturePort = await listenOnLoopback(server);
+    const origin = `http://127.0.0.1:${fixturePort}`;
     await app.whenReady();
     phase("electron-ready");
-    window = new BrowserWindow({
-      show: false,
-      width: 1024,
-      height: 768,
-      focusable: false,
-      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+    window = hiddenFixtureWindow();
+    const captured: { agentId: string; step: Omit<UserBrowsingStep, "at"> }[] = [];
+    const captureState = { enabled: true, onRecord: () => {} };
+    browser = new BrowserHost(window, join(fixtureRoot, "downloads"), join(fixtureRoot, "tabs.json"), {
+      agentChat: (threadId) => fixtureChats.get(threadId) ?? null,
+      userBrowsing: {
+        enabled: () => captureState.enabled,
+        record: (agentId, step) => {
+          captured.push({ agentId, step });
+          captureState.onRecord();
+        },
+      },
     });
-    browser = new BrowserHost(window, join(fixtureRoot, "downloads"), join(fixtureRoot, "tabs.json"));
     const host = browser;
     const params = (tool: string, args: DynamicToolCallParams["arguments"]): DynamicToolCallParams => ({
       namespace: "openbot_browser",
@@ -75,9 +108,6 @@ async function main(): Promise<void> {
       turnId: "fixture-turn",
       callId: `user-control-${++sequence}`,
     });
-    // The same composition as the browser branch of `OpenBotToolRouter`: a held tab waits before the
-    // call, a call that the hold reaches in the tab queue waits through the hook, and the turn's
-    // cancellation interrupts either wait.
     const routed = (
       call: DynamicToolCallParams,
       signal: AbortSignal,
@@ -103,8 +133,6 @@ async function main(): Promise<void> {
       });
       return state;
     };
-    // A settled promise runs its callbacks before the next macrotask, so this proves "still waiting"
-    // without a timer that guesses how long the host needs.
     const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
     const open = async () => {
       const tab = await runCauseEffect(host.open(`${origin}/page-${++sequence}`, "fixture-thread", "fixture-agent"));
@@ -118,7 +146,7 @@ async function main(): Promise<void> {
       return exit.value;
     };
     const userControlEnded = (result: DynamicToolResult) => {
-      assert.equal(result.success, true);
+      assert.equal(result.success, true, JSON.stringify(result.contentItems));
       const text = result.contentItems.find((item) => item.type === "inputText");
       assert(text?.type === "inputText", "Missing user control result text.");
       resultSchema.parse(JSON.parse(text.text));
@@ -133,7 +161,6 @@ async function main(): Promise<void> {
       const started = controlStarted(host, call.callId);
       const running = routed(call, signal);
       await started;
-      // The page owns the promise, so the action ends only when the fixture says so.
       await contents.executeJavaScript(
         "new Promise((resolve) => { const ready = () => (window.fixtureFinish ? resolve() : requestAnimationFrame(ready)); ready(); })",
       );
@@ -193,10 +220,119 @@ async function main(): Promise<void> {
     }
 
     {
+      const { tab: mainTab } = await open();
+      const channelTab = await runCauseEffect(
+        host.open(`${origin}/page-${++sequence}`, "fixture-channel", "fixture-agent"),
+      );
+      const inThread = (threadId: string, tool: string, args: DynamicToolCallParams["arguments"]) => ({
+        ...params(tool, args),
+        threadId,
+        turnId: `${threadId}-turn`,
+      });
+      const tabList = (result: DynamicToolResult) => {
+        const text = result.contentItems.find((item) => item.type === "inputText");
+        assert(text?.type === "inputText", "Missing tab list text.");
+        return tabListSchema.parse(JSON.parse(text.text)).tabs;
+      };
+      const sideTabs = tabList(success(await routed(inThread("fixture-side", "list_tabs", {}), never)));
+      assert.equal(sideTabs.find((tab) => tab.id === mainTab.id)?.chat, "main chat");
+      assert(!sideTabs.some((tab) => tab.id === channelTab.id), "A side thread listed a channel tab.");
+      await runCauseEffect(host.takeUserControl(mainTab.id, { kind: "local" }));
+      const readHeldTab = routed(inThread("fixture-side", "snapshot", { tabId: mainTab.id, image: "never" }), never);
+      const heldState = settled(readHeldTab);
+      try {
+        for (const tool of ["list_tabs", "status"]) {
+          const call = inThread("fixture-side", tool, {});
+          assert.equal(host.userControlTabFor(call), null, `A held main chat tab blocked ${tool} in another thread.`);
+          assert(!tabList(success(await routed(call, never))).some((tab) => tab.id === mainTab.id));
+        }
+        const url = `${origin}/page-${++sequence}`;
+        const openPage = inThread("fixture-side", "open", { url });
+        assert.equal(host.userControlTabFor(openPage), null);
+        assert(success(await routed(openPage, never)).success);
+        const opened = host.listTabs().find((tab) => tab.url === url);
+        assert(opened && opened.ownerThreadId === "fixture-side");
+        assert.equal(listed(mainTab.id)?.userControl, true);
+        assert.equal(heldState.done, false);
+        await runCauseEffect(host.close(opened.id));
+      } finally {
+        host.releaseUserControl(mainTab.id);
+      }
+      userControlEnded(success(await readHeldTab));
+      recordCases("other-chat-omits-held-tab", "other-chat-opens-own-tab", "other-chat-still-waits-on-held-tab");
+      const login = inThread("fixture-side", "list_logins", { tabId: mainTab.id });
+      assert.equal(host.toolCanUseTab(login, channelTab.id, "use"), false);
+      assert.equal(host.toolCanUseTab(login, mainTab.id, "use"), true);
+      await runCauseEffect(host.takeUserControl(mainTab.id, { kind: "local" }));
+      try {
+        for (const tool of ["status", "list_tabs", "open"])
+          assert.equal(host.userControlTabFor(inThread("fixture-side", tool, {})), mainTab.id);
+        host.endControl(login.threadId, login.turnId);
+        assert.equal(host.userControlTabFor(inThread("fixture-side", "status", {})), null);
+      } finally {
+        host.releaseUserControl(mainTab.id);
+      }
+      recordCases("hold-pauses-the-turn-that-checked-logins", "hold-expires-for-a-finished-turn");
+      const sideRead = success(
+        await routed(inThread("fixture-side", "snapshot", { tabId: mainTab.id, image: "never" }), never),
+      );
+      assert.equal(sideRead.success, true, "A side thread could not read a tab of the main chat.");
+      await runCauseEffect(host.takeUserControl(mainTab.id, { kind: "local" }));
+      const currentStatus = inThread("fixture-side", "status", {});
+      const laterStatus = { ...currentStatus, turnId: "later" };
+      assert.equal(host.userControlTabFor(currentStatus), mainTab.id);
+      assert.equal(host.userControlTabFor(laterStatus), null);
+      host.shareTab(mainTab.id, { agentId: "fixture-agent", threadId: "fixture-side" });
+      assert.equal(host.userControlTabFor(laterStatus), mainTab.id);
+      host.unshareThread("fixture-side");
+      assert.equal(host.userControlTabFor(laterStatus), null);
+      host.releaseUserControl(mainTab.id);
+      recordCases("hold-still-pauses-turn-using-tab", "hold-follows-explicit-tab-sharing");
+      const sideChannelRead = await routed(
+        inThread("fixture-side", "snapshot", { tabId: channelTab.id, image: "never" }),
+        never,
+      );
+      assert(
+        Exit.isFailure(sideChannelRead) || !sideChannelRead.value.success,
+        "A side thread could read a channel tab.",
+      );
+      const mainTabs = tabList(success(await routed(params("list_tabs", {}), never)));
+      const mainView = mainTabs.find((tab) => tab.id === mainTab.id);
+      assert.equal(mainView?.chat, "this chat");
+      assert.equal(mainView?.otherChatWorking, true, "The main chat did not see the side thread work in its tab.");
+      const realNow = Date.now;
+      try {
+        Date.now = () => realNow() + 180_000;
+        const busy = async () =>
+          tabList(success(await routed(params("list_tabs", {}), never))).find((tab) => tab.id === mainTab.id)
+            ?.otherChatWorking;
+        host.endControl("fixture-side", "previous-turn");
+        assert.equal(await busy(), true, "A long turn lost its tab while it was still running.");
+        const sharedRead = success(await routed(params("snapshot", { tabId: mainTab.id, image: "never" }), never));
+        assert.equal(sharedRead.success, true);
+        assert.equal(await busy(), true, "Reading the tab hid a turn that still uses it.");
+        host.endControl("fixture-side", "fixture-side-turn");
+        assert.equal(await busy(), undefined, "A tab stayed busy after the long turn ended.");
+        recordCases("long-turn-keeps-tab-busy", "shared-read-keeps-other-turn-busy", "end-only-the-matching-turn");
+      } finally {
+        Date.now = realNow;
+      }
+      const channelTabs = tabList(success(await routed(inThread("fixture-channel", "list_tabs", {}), never)));
+      assert(!channelTabs.some((tab) => tab.id === mainTab.id), "A channel listed a tab of the main chat.");
+      assert.equal(channelTabs.find((tab) => tab.id === channelTab.id)?.chat, "this chat");
+      recordCases(
+        "side-thread-lists-main-chat-tab",
+        "side-thread-uses-main-chat-tab",
+        "side-thread-skips-channel-tab",
+        "owner-sees-other-chat-working",
+        "channel-skips-main-chat-tab",
+      );
+    }
+
+    {
       const { tab, contents } = await open();
       const action = await startBlockingEvaluate(tab.id, contents, never);
       const queued = routed(params("snapshot", { tabId: tab.id, image: "never" }), never);
-      // The queued call takes its place in the tab queue before the take does.
       await turn();
       const take = runCauseEffect(host.takeUserControl(tab.id, { kind: "local" }));
       const takeState = settled(take);
@@ -369,6 +505,488 @@ async function main(): Promise<void> {
       );
     }
 
+    {
+      const { tab, contents } = await open();
+      const clicks = captured.filter((item) => item.step.kind === "click");
+      const nextClick = () =>
+        new Promise<Omit<UserBrowsingStep, "at">>((resolve) => {
+          const seen = captured.length;
+          captureState.onRecord = () => {
+            const item = captured.slice(seen).find((entry) => entry.step.kind === "click");
+            if (!item) return;
+            captureState.onRecord = () => {};
+            resolve(item.step);
+          };
+        });
+      const press = async (y: number, x = 50) => {
+        const before = Number(
+          await contents.executeJavaScript(
+            "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.presses))))",
+          ),
+        );
+        contents.sendInputEvent({ type: "mouseMove", x, y });
+        contents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
+        contents.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+        const seen = await contents.executeJavaScript(
+          `new Promise((resolve) => { const limit = performance.now() + 10000; const seen = () => (window.presses > ${before} ? resolve(true) : performance.now() > limit ? resolve(false) : requestAnimationFrame(seen)); seen(); })`,
+        );
+        assert.equal(seen, true, `The page did not get the press at ${x},${y}.`);
+      };
+
+      await runCauseEffect(host.activate(tab.id));
+      await runCauseEffect(host.setVisible({ visible: true, bounds: { x: 0, y: 0, width: 800, height: 600 } }));
+      await runCauseEffect(host.loadUrl(tab.id, `${origin}/capture?token=QUERY-SECRET#part`));
+      await press(25);
+      assert.equal(captured.length, 0, "A tab that no person holds was recorded.");
+      recordCases("capture-skips-agent-tab");
+
+      await runCauseEffect(host.takeUserControl(tab.id, { kind: "local" }));
+      captureState.enabled = false;
+      await press(25);
+      assert.equal(captured.length, 0, "A held tab was recorded with the setting off.");
+      recordCases("capture-skips-setting-off");
+
+      captureState.enabled = true;
+      await runCauseEffect(host.loadUrl(tab.id, `${origin}/capture?token=QUERY-SECRET#part`));
+      const page = captured.find((item) => item.step.kind === "page");
+      assert.deepEqual(
+        page && { agentId: page.agentId, ...page.step },
+        { agentId: "fixture-agent", kind: "page", host: "127.0.0.1", path: "/capture", title: "Capture" },
+        "The held page was not recorded without its query.",
+      );
+      recordCases("capture-records-page-without-query");
+
+      const button = nextClick();
+      await press(25);
+      assert.deepEqual(await button, {
+        kind: "click",
+        host: "127.0.0.1",
+        path: "/capture",
+        role: "button",
+        name: "Proceed to checkout",
+      });
+      recordCases("capture-records-control-click");
+
+      const field = nextClick();
+      await press(75);
+      await press(175);
+      await press(125, 150);
+      assert.deepEqual(await field, {
+        kind: "click",
+        host: "127.0.0.1",
+        path: "/capture",
+        role: "textbox",
+        name: "Email",
+      });
+      const marker = nextClick();
+      await press(225);
+      assert.equal((await marker).name, "Marker");
+      const checkbox = nextClick();
+      await press(275, 150);
+      assert.deepEqual(await checkbox, {
+        kind: "click",
+        host: "127.0.0.1",
+        path: "/capture",
+        role: "checkbox",
+        name: "Remember me",
+      });
+      assert.deepEqual(
+        captured.filter((item) => item.step.kind === "click").map((item) => item.step.name),
+        [...clicks.map((item) => item.step.name), "Proceed to checkout", "Email", "Marker", "Remember me"],
+        "A password field or page text was recorded.",
+      );
+      const stored = JSON.stringify(captured);
+      for (const secret of [
+        "QUERY-SECRET",
+        "hunter2-fixture",
+        "typed-fixture",
+        "checkbox-value-fixture",
+        "Plain page text",
+        "#part",
+      ])
+        assert(!stored.includes(secret), `A step kept ${secret}.`);
+      recordCases("capture-skips-password-and-text", "capture-keeps-field-label-not-value");
+
+      const frameLoaded = new Promise<void>((resolve) => {
+        const loaded = (_event: unknown, isMainFrame: boolean) => {
+          if (isMainFrame) return;
+          contents.off("did-frame-finish-load", loaded);
+          resolve();
+        };
+        contents.on("did-frame-finish-load", loaded);
+      });
+      await runCauseEffect(host.loadUrl(tab.id, `${origin}/frames`));
+      await frameLoaded;
+      const [childFrame] = contents.mainFrame.frames;
+      assert(
+        childFrame && childFrame.osProcessId !== contents.mainFrame.osProcessId,
+        "The frame shares the page's process.",
+      );
+      const framesClick = (name: string) => ({
+        kind: "click",
+        host: "127.0.0.1",
+        path: "/frames",
+        role: "button",
+        name,
+      });
+      const sendPress = (y: number) => {
+        for (const type of ["mouseMove", "mouseDown", "mouseUp"] as const)
+          contents.sendInputEvent({ type, x: 50, y, button: "left", clickCount: 1 });
+      };
+      const shadowButton = nextClick();
+      sendPress(25);
+      assert.deepEqual(await shadowButton, framesClick("Shadow import"));
+      recordCases("capture-records-shadow-root-click");
+      const frameButton = nextClick();
+      sendPress(125);
+      assert.deepEqual(await frameButton, framesClick("Import in frame"));
+      contents.sendInputEvent({ type: "mouseMove", x: 50, y: 25 });
+      await contents.executeJavaScript(
+        `new Promise((resolve) => { const hovered = () => (document.getElementById("host").matches(":hover") ? resolve() : requestAnimationFrame(hovered)); hovered(); })`,
+      );
+      const viewButton = nextClick();
+      for (const action of ["move", "down", "up"] as const)
+        await runCauseEffect(
+          host.dispatchViewInput(tab.id, {
+            type: "pointer",
+            action,
+            x: 60,
+            y: 130,
+            button: "left",
+            clickCount: 1,
+            deltaX: 0,
+            deltaY: 0,
+            modifiers: 0,
+          }),
+        );
+      assert.deepEqual(await viewButton, framesClick("Import in frame"));
+      recordCases("capture-records-frame-click", "capture-records-frame-click-from-view");
+      await runCauseEffect(host.loadUrl(tab.id, `${origin}/capture`));
+
+      host.releaseUserControl(tab.id);
+      const count = captured.length;
+      await press(25);
+      assert.equal(captured.length, count, "A released tab was recorded.");
+      recordCases("capture-stops-after-release");
+
+      const settled = async () => {
+        await turn();
+        while (contents.debugger.isAttached()) await turn();
+      };
+      const held = () => host.listTabs().find((item) => item.id === tab.id)?.userControl === true;
+      const pageStep = { kind: "page", host: "127.0.0.1", path: "/capture", title: "Capture" };
+      const clickStep = {
+        kind: "click",
+        host: "127.0.0.1",
+        path: "/capture",
+        role: "button",
+        name: "Proceed to checkout",
+      };
+      await runCauseEffect(host.startTeach(tab.id, { kind: "local" }));
+      assert(held(), "The recording did not give the tab to the person.");
+      await press(25);
+      await settled();
+      assert.equal(captured.length, count, "A step of a shown task went to the log of the agent.");
+      const saved = host.stopTeach(tab.id, { kind: "local" }, true);
+      assert.deepEqual(saved, [pageStep, clickStep], "The saved recording did not have the page and the click.");
+      assert(!JSON.stringify(saved).includes("QUERY-SECRET"), "A saved step kept the query.");
+      assert(!held(), "The saved recording did not give the tab back.");
+      recordCases("teach-records-page-and-click", "teach-keeps-steps-from-agent-log", "teach-save-releases-tab");
+
+      captureState.enabled = false;
+      await runCauseEffect(host.startTeach(tab.id, { kind: "local" }));
+      await press(25);
+      await settled();
+      assert.deepEqual(
+        host.stopTeach(tab.id, { kind: "local" }, true),
+        [pageStep, clickStep],
+        "A shown task was not recorded with the setting off.",
+      );
+      captureState.enabled = true;
+      recordCases("teach-records-with-setting-off");
+
+      await runCauseEffect(host.startTeach(tab.id, { kind: "local" }));
+      await press(25);
+      await settled();
+      assert.deepEqual(host.stopTeach(tab.id, { kind: "local" }, false), [], "A discarded recording gave steps.");
+      assert(!held(), "The discarded recording did not give the tab back.");
+      recordCases("teach-discard-gives-no-step");
+
+      await runCauseEffect(host.startTeach(tab.id, { kind: "local" }));
+      host.releaseUserControl(tab.id);
+      assert.deepEqual(
+        host.stopTeach(tab.id, { kind: "local" }, true),
+        [],
+        "A recording stayed after the control of its tab ended.",
+      );
+      recordCases("teach-ends-with-control");
+
+      await runCauseEffect(host.startTeach(tab.id, { kind: "local" }));
+      assert.deepEqual(
+        host.stopTeach(tab.id, { kind: "member", memberId: "other-member", sessionId: "other-session" }, true),
+        [],
+        "A person who did not start the recording got its steps.",
+      );
+      assert(held(), "A person who did not start the recording ended it.");
+      assert.deepEqual(host.stopTeach(tab.id, { kind: "local" }, true), [pageStep], "The recording lost its steps.");
+      assert.equal(captured.length, count, "A teach recording added to the log of the agent.");
+      recordCases("teach-other-holder-gets-no-step");
+    }
+
+    {
+      const shown = { visible: true, target: "main" as const, bounds: { x: 0, y: 0, width: 800, height: 600 } };
+      const showFullView = () => runCauseEffect(host.setVisible({ ...shown, offersUserControl: true }));
+      const openWriting = async () => {
+        const { tab, contents } = await open();
+        await runCauseEffect(host.activate(tab.id));
+        await runCauseEffect(host.loadUrl(tab.id, `${origin}/writing-${++sequence}`));
+        const held = () => listed(tab.id)?.userControl === true;
+        const press = async (y: number) => {
+          const seen = contents.executeJavaScript(
+            "new Promise((resolve) => addEventListener('mousedown', () => resolve(true), { once: true, capture: true }))",
+          );
+          await contents.executeJavaScript("0");
+          contents.sendInputEvent({ type: "mouseDown", x: 50, y, button: "left", clickCount: 1 });
+          contents.sendInputEvent({ type: "mouseUp", x: 50, y, button: "left", clickCount: 1 });
+          assert.equal(await seen, true);
+        };
+        const value = async (id: string) =>
+          z.string().parse(await contents.executeJavaScript(`document.getElementById("${id}").value`));
+        const call = (tool: string, args: Record<string, string | boolean | object>) =>
+          routed(params(tool, { tabId: tab.id, ...args }), never);
+        const subject = { kind: "css", selector: "#subject" };
+        return { tab, contents, held, press, value, call, subject };
+      };
+
+      await showFullView();
+      const page = await openWriting();
+      await page.press(75);
+      assert(!page.held(), "A press held a page that no agent uses.");
+      host.endControl("fixture-thread", "fixture-turn");
+      recordCases("press-on-unused-page-does-not-hold");
+
+      success(await page.call("snapshot", { image: "never" }));
+      const everyKey = "The quick brown fox, 0123456789 !@#$%^&*()_+-=[]{}|;:'<>?/~` \u00e9\u4e16";
+      success(await page.call("type", { target: page.subject, text: everyKey }));
+      assert.equal(await page.value("subject"), everyKey);
+      for (const key of ["End", "Home", "Tab", "Shift+Tab", "ArrowLeft", "Backspace", "Space", "a", "Control+a"])
+        assert.equal(success(await page.call("press", { key })).success, true, `The agent could not press ${key}.`);
+      assert.equal(success(await page.call("click", { target: page.subject })).success, true);
+      assert(!page.held(), "The agent's own input held the page.");
+      recordCases("agent-input-does-not-hold");
+
+      captureState.enabled = true;
+      const stepsBefore = captured.length;
+      await page.press(75);
+      assert(page.held(), "A press on a page that the agent uses did not hold it.");
+      const nextStep = new Promise<void>((resolve) => {
+        captureState.onRecord = () => {
+          if (captured.at(-1)?.step.kind === "click") resolve();
+        };
+      });
+      await page.press(25);
+      await nextStep;
+      captureState.onRecord = () => {};
+      assert.deepEqual(
+        captured.slice(stepsBefore).flatMap(({ step }) => (step.kind === "click" ? [step.name] : [])),
+        ["Subject"],
+        "The press that started the hold was recorded.",
+      );
+      await page.press(75);
+      recordCases("press-holds-page-in-use", "first-press-is-not-recorded");
+
+      const waiting = page.call("type", { target: page.subject, text: "AGENT" });
+      const waitingState = settled(waiting);
+      for (const keyCode of "hi anna") page.contents.sendInputEvent({ type: "char", keyCode });
+      await page.contents.executeJavaScript(
+        "new Promise((resolve) => { const ready = () => (document.getElementById('message').value === 'hi anna' ? resolve() : requestAnimationFrame(ready)); ready(); })",
+      );
+      assert.equal(waitingState.done, false);
+      assert.equal(await page.value("message"), "hi anna");
+      host.releaseUserControl(page.tab.id);
+      userControlEnded(success(await waiting));
+      assert(!(await page.value("subject")).includes("AGENT"));
+      recordCases("person-text-stays-in-its-field");
+
+      const long = "agent text ".repeat(11);
+      const { debugger: commands } = page.contents;
+      const sendCommand = commands.sendCommand.bind(commands);
+      let agentKeys = 0;
+      const pressed = new Promise<void>((resolve) => {
+        commands.sendCommand = (method, commandParams, sessionId) => {
+          if (method === "Input.dispatchKeyEvent" && commandParams?.type === "rawKeyDown") agentKeys += 1;
+          if (agentKeys === 5) {
+            commands.sendCommand = sendCommand;
+            resolve(page.press(75));
+          }
+          return sendCommand(method, commandParams, sessionId);
+        };
+      });
+      const typing = page.call("type", { target: page.subject, text: long });
+      await pressed;
+      assert(page.held(), "A press during agent typing did not hold the page.");
+      const acting = () => host.getControlState().sessions.some((session) => session.phase === "acting");
+      if (acting())
+        await new Promise<void>((resolve) => {
+          const stop = host.onControlChanged(() => {
+            if (acting()) return;
+            stop();
+            resolve();
+          });
+        });
+      host.releaseUserControl(page.tab.id);
+      userControlEnded(success(await typing));
+      const partial = await page.value("subject");
+      assert(partial.length < long.length, "The agent typed on after the press.");
+      assert.equal(await page.value("message"), "hi anna");
+      recordCases("press-stops-agent-typing");
+
+      success(await page.call("snapshot", { image: "never" }));
+      await page.press(75);
+      await runCauseEffect(host.setVisible({ visible: false, target: "main", offersUserControl: true }));
+      assert(page.held(), "A dialog over the page ended the hold.");
+      await runCauseEffect(host.setVisible({ visible: false, target: "main", offersUserControl: false }));
+      assert(!page.held(), "The hold stayed after the person left the page.");
+      await showFullView();
+      recordCases("dialog-keeps-press-hold", "leaving-view-ends-press-hold");
+
+      await page.press(75);
+      const other = await openWriting();
+      assert(!page.held(), "The hold stayed after the person opened another tab.");
+      await runCauseEffect(host.close(other.tab.id));
+      await runCauseEffect(host.activate(page.tab.id));
+      recordCases("other-tab-ends-press-hold");
+
+      await runCauseEffect(host.takeUserControl(page.tab.id, { kind: "local" }));
+      await runCauseEffect(host.setVisible(shown));
+      assert(page.held(), "Leaving the full view ended a Take over.");
+      host.releaseUserControl(page.tab.id);
+      await page.press(75);
+      assert(!page.held(), "A press held a page with no way to release it.");
+      recordCases("take-over-stays-on-view-change", "view-without-release-does-not-hold");
+
+      await showFullView();
+      let focused = false;
+      Object.defineProperty(page.contents, "isFocused", { value: () => focused });
+      host.endControl("fixture-thread", "fixture-turn");
+      await page.press(75);
+      success(await page.call("snapshot", { image: "never" }));
+      assert(!page.held(), "The agent waited for a person who left the page.");
+      host.endControl("fixture-thread", "fixture-turn");
+      await page.press(75);
+      assert(!page.held());
+      focused = true;
+      const first = page.call("type", { target: page.subject, text: "AGENT" });
+      await turn();
+      assert(page.held(), "The first agent action took the cursor of the person.");
+      host.releaseUserControl(page.tab.id);
+      userControlEnded(success(await first));
+      recordCases("agent-acts-when-person-left-page", "first-agent-action-waits-for-person");
+
+      const now = Date.now;
+      host.endControl("fixture-thread", "fixture-turn");
+      await page.press(75);
+      try {
+        Date.now = () => now() + 61_000;
+        assert.equal(success(await page.call("snapshot", { image: "never" })).success, true);
+      } finally {
+        Date.now = now;
+      }
+      assert(!page.held(), "An old press made a later turn wait.");
+      recordCases("old-press-does-not-hold-later-turn");
+
+      await page.press(75);
+      assert(page.held());
+      const stopped = page.call("snapshot", { image: "never" });
+      host.endControl("other-thread", "other-turn");
+      assert(page.held(), "The end of another turn ended the hold.");
+      host.endControl("fixture-thread", "fixture-turn");
+      assert(!page.held(), "The hold stayed after the turn that used the page.");
+      userControlEnded(success(await stopped));
+      const next = page.call("type", { target: page.subject, text: "AGENT" });
+      await turn();
+      assert(page.held(), "The next turn took the cursor of a person who still typed.");
+      host.endControl("fixture-thread", "fixture-turn");
+      userControlEnded(success(await next));
+      assert(!page.held(), "The hold of a first call stayed after its turn.");
+      recordCases("turn-end-ends-press-hold", "next-turn-waits-for-recent-press");
+
+      await runCauseEffect(host.takeUserControl(page.tab.id, { kind: "local" }));
+      host.endControl("fixture-thread", "fixture-turn");
+      assert(page.held(), "The end of a turn ended a Take over.");
+      host.releaseUserControl(page.tab.id);
+      recordCases("turn-end-keeps-take-over");
+
+      const labels = {
+        placeholder: "Note",
+        add: "Add",
+        save: "Save",
+        remove: "Remove",
+        close: "Close",
+        parent: "Parent",
+        openNote: "Open",
+      };
+      success(await page.call("snapshot", { image: "never" }));
+      await runCauseEffect(host.changeElementNotes({ tabId: page.tab.id, kind: "start", labels }));
+      assert.equal(listed(page.tab.id)?.elementNotes?.picking, true);
+      page.contents.sendInputEvent({ type: "keyDown", keyCode: "a" });
+      page.contents.sendInputEvent({ type: "mouseDown", x: 50, y: 300, button: "left", clickCount: 1 });
+      page.contents.sendInputEvent({ type: "mouseUp", x: 50, y: 300, button: "left", clickCount: 1 });
+      await page.contents.executeJavaScript("new Promise((resolve) => requestAnimationFrame(() => resolve(0)))");
+      await runCauseEffect(host.changeElementNotes({ tabId: page.tab.id, kind: "stop" }));
+      assert.equal(success(await page.call("snapshot", { image: "never" })).success, true);
+      assert(!page.held(), "A press in the element picker made the agent wait.");
+      recordCases("picker-press-does-not-hold");
+
+      focused = false;
+      success(await page.call("snapshot", { image: "never" }));
+      await page.press(75);
+      assert(page.held());
+      await runCauseEffect(host.beginTakeover(page.tab.id));
+      assert(!page.held(), "A takeover request kept the hold of a press.");
+      await page.press(75);
+      focused = true;
+      host.endTakeover(page.tab.id, true);
+      assert.equal(success(await page.call("snapshot", { image: "never" })).success, true);
+      assert(!page.held(), "The agent waited again after the person finished the takeover.");
+      recordCases("takeover-replaces-press-hold", "agent-continues-after-takeover");
+
+      await runCauseEffect(host.takeUserControl(page.tab.id, { kind: "local" }));
+      await runCauseEffect(host.beginTakeover(page.tab.id));
+      host.endTakeover(page.tab.id, true);
+      assert(page.held(), "A takeover request ended a Take over.");
+      host.releaseUserControl(page.tab.id);
+      recordCases("takeover-keeps-take-over");
+
+      await runCauseEffect(host.loadUrl(page.tab.id, `${origin}/capture`));
+      success(await page.call("snapshot", { image: "never" }));
+      await page.press(75);
+      assert(page.held());
+      const secretCall = params("submit_secret", {
+        tabId: page.tab.id,
+        method: "password",
+        targets: [{ kind: "css", selector: "input[type=password]" }],
+        submission: "enter",
+      });
+      assert.equal(host.userControlTabFor(secretCall), null, "A secret request waited for a press.");
+      const secret = await runCauseEffect(host.prepareSecret(secretCall));
+      assert(!page.held(), "A secret request kept the hold of a press.");
+      secret.cancel();
+      recordCases("secret-request-replaces-press-hold");
+
+      for (const holder of [
+        { kind: "local" as const },
+        { kind: "member" as const, memberId: "fixture-member", sessionId: "fixture-session" },
+      ]) {
+        await runCauseEffect(host.takeUserControl(page.tab.id, holder));
+        assert.equal(host.userControlTabFor(secretCall), page.tab.id, "A secret request did not wait.");
+        host.releaseUserControl(page.tab.id);
+        assert.equal(host.userControlTabFor(secretCall), null);
+      }
+      recordCases("secret-request-waits-for-take-over", "secret-request-waits-for-member");
+      await runCauseEffect(host.setVisible({ ...shown, visible: false }));
+    }
+
     const report = {
       status: "passed",
       runId,
@@ -378,46 +996,24 @@ async function main(): Promise<void> {
       electron: process.versions.electron,
       cases,
       scope:
-        "Owned hidden native process, temporary profile, and a loopback page. BrowserHost with the tool router's composition, the history state and Stop, and the remote event merge. No provider calls, no Team API transport, no secret request.",
+        "Owned hidden native process, temporary profile, and a loopback page. BrowserHost with the tool router's composition, the history state and Stop, the capture of a held tab for learning from browsing, the recording of a shown task, and the remote event merge. No provider calls, no Team API transport, no secret request.",
     };
-    await mkdir(dirname(reportPath), { recursive: true });
-    await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+    await writeFixtureReport(reportPath, report);
   } catch (error) {
-    await mkdir(dirname(reportPath), { recursive: true });
-    await writeFile(
-      reportPath,
-      `${JSON.stringify({ status: "failed", runId, sourceSha: argument("source-sha"), phase: currentPhase, cases, reason: redactText(String(error)) }, null, 2)}\n`,
-    );
+    await writeFixtureReport(reportPath, {
+      status: "failed",
+      runId,
+      sourceSha: argument("source-sha"),
+      phase: currentPhase(),
+      cases,
+      reason: redactText(String(error)),
+    });
     process.exitCode = 1;
   } finally {
     phase("native-cleanup");
-    if (browser) await runCauseEffect(browser.destroy());
-    if (window && !window.isDestroyed()) window.destroy();
+    await destroyFixture(browser, window);
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     app.exit(Number(process.exitCode ?? 0));
   }
-}
-
-function phase(name: string): void {
-  currentPhase = name;
-  // Machine-readable: phase receipts contain no page data.
-  process.stdout.write(`${JSON.stringify({ runId, phase: name, status: "running" })}\n`);
-}
-
-function recordCases(...names: string[]): void {
-  for (const name of names) {
-    cases.push(name);
-    process.stdout.write(`${JSON.stringify({ runId, case: name, status: "passed" })}\n`);
-  }
-}
-
-function controlStarted(host: BrowserHost, callId: string): Promise<void> {
-  return new Promise((resolve) => {
-    const unsubscribe = host.onControlChanged((state) => {
-      if (!state.sessions.some((session) => session.callId === callId && session.phase === "acting")) return;
-      unsubscribe();
-      resolve();
-    });
-  });
 }

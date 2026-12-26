@@ -1,3 +1,4 @@
+import type { AgentProviderId } from "@openbot/contracts/agent-providers";
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import {
   CONVERSATION_MEMORY_CHANGES_ITEM_TYPE,
@@ -12,30 +13,77 @@ import {
 } from "@openbot/contracts/ipc";
 import { redactText } from "@openbot/logging";
 
-interface RunningTrace {
-  startedAt: string;
-  steps: Map<string, ConversationTraceStep>;
+export interface ToolOutcome {
+  tool: string | null;
+  result: string | null;
+  evidence: string | null;
+  folder: string | null;
 }
 
-/**
- * Owns the steps of each running turn, by provider item id, until the turn ends. The providers send
- * no times, so each time is when the host got the event. A turn ends with `take`, which removes it;
- * only a turn that `begin` started records steps, so a compaction turn keeps nothing here.
- */
+interface RunningTrace {
+  provider: AgentProviderId;
+  startedAt: string;
+  steps: Map<string, ConversationTraceStep>;
+  outcomes: Map<string, ToolOutcome>;
+  commands: Set<string>;
+  startedTools: Set<string>;
+  limited: boolean;
+  modelRequests: number | null;
+}
+
+function measuredSteps(trace: RunningTrace, end: string) {
+  const start = Date.parse(trace.startedAt);
+  const finish = Date.parse(end);
+  let commandMs = 0;
+  let toolMs = 0;
+  let lastToolEnd = start;
+  let lastCommandEnd = start;
+  let timedCommands = 0;
+  for (const step of trace.steps.values()) {
+    if (!trace.startedTools.has(step.id) || !step.endedAt) continue;
+    const from = Date.parse(step.startedAt);
+    const to = Math.min(finish, Date.parse(step.endedAt));
+    toolMs += Math.max(0, to - Math.max(from, lastToolEnd));
+    lastToolEnd = Math.max(lastToolEnd, to);
+    if (!trace.commands.has(step.id)) continue;
+    timedCommands += 1;
+    commandMs += Math.max(0, to - Math.max(from, lastCommandEnd));
+    lastCommandEnd = Math.max(lastCommandEnd, to);
+  }
+  return {
+    provider: trace.provider,
+    turnMs: Math.max(0, finish - start),
+    toolMs,
+    commands: trace.commands.size,
+    timedCommands,
+    commandMs,
+    modelRequests: trace.modelRequests,
+    stepsLimited: trace.limited,
+  };
+}
+
 export class TurnTraces {
   readonly #turns = new Map<string, RunningTrace>();
 
-  begin(turnId: string, startedAt: string): void {
-    this.#turns.set(turnId, { startedAt, steps: new Map() });
+  begin(turnId: string, startedAt: string, provider: AgentProviderId): void {
+    this.#turns.set(turnId, {
+      provider,
+      startedAt,
+      steps: new Map(),
+      outcomes: new Map(),
+      commands: new Set(),
+      startedTools: new Set(),
+      limited: false,
+      modelRequests: null,
+    });
   }
 
-  /**
-   * Records an item event. The first event of an item starts its step; a completion ends it. A later
-   * event can change the kind between thinking and message, because Claude marks its thinking late.
-   * `text` is the progress text of a tool step; the text of the first event stays. The command and the
-   * recipients of a tool step come with its start, but a provider can send them later, so the first
-   * event that has them sets them.
-   */
+  observeModelRequests(turnId: string, count: unknown): void {
+    const trace = this.#turns.get(turnId);
+    if (trace && typeof count === "number" && Number.isSafeInteger(count) && count > 0)
+      trace.modelRequests = (trace.modelRequests ?? 0) + count;
+  }
+
   observe(
     turnId: string,
     itemId: string,
@@ -44,39 +92,65 @@ export class TurnTraces {
       completed: boolean;
       failed?: boolean;
       text?: string | null;
+      toolName?: string | null;
       command?: string | null;
+      shell?: boolean;
       recipientAgentIds?: string[] | null;
+      error?: string | null;
+      tool?: string | null;
+      result?: string | null;
+      evidence?: string | null;
+      folder?: string | null;
     },
   ): void {
     const trace = this.#turns.get(turnId);
-    // A step id must pass the message guard, or the message that holds the trace would not decode.
     if (!trace || !itemId || itemId.length > INPUT_LIMITS.identifier) return;
     const now = new Date().toISOString();
     let step = trace.steps.get(itemId);
     if (!step) {
-      if (trace.steps.size >= CONVERSATION_TRACE_STEP_LIMIT) return;
+      if (trace.steps.size >= CONVERSATION_TRACE_STEP_LIMIT) {
+        trace.limited = true;
+        return;
+      }
       step = { id: itemId, kind, startedAt: now, endedAt: null };
       trace.steps.set(itemId, step);
     }
     if (step.kind !== "tool") step.kind = kind;
+    if (kind === "tool" && !event.completed) trace.startedTools.add(itemId);
+    if (event.shell) trace.commands.add(itemId);
     if (kind === "tool" && step.text === undefined && event.text)
       step.text = event.text.slice(0, CONVERSATION_TRACE_TEXT_LIMIT);
-    // The trace stays on this computer, but a command can hold a token, as a log line can.
+    if (kind === "tool" && step.toolName === undefined && event.toolName)
+      step.toolName = event.toolName.slice(0, CONVERSATION_TRACE_TEXT_LIMIT);
     const command = event.command?.trim();
     if (kind === "tool" && step.command === undefined && command)
       step.command = redactText(command).slice(0, CONVERSATION_TRACE_TEXT_LIMIT);
     if (kind === "tool" && step.recipientAgentIds === undefined && event.recipientAgentIds?.length)
       step.recipientAgentIds = [...event.recipientAgentIds];
+    if (kind === "tool" && step.error === undefined && event.error) step.error = event.error;
     if (event.completed && step.endedAt === null) step.endedAt = now;
     if (event.completed && event.failed) step.failed = true;
+    if (step.kind === "tool" && (event.tool || event.result || event.evidence || event.folder)) {
+      const outcome = trace.outcomes.get(itemId);
+      trace.outcomes.set(itemId, {
+        tool: outcome?.tool ?? event.tool ?? null,
+        result: event.result ?? outcome?.result ?? null,
+        evidence: event.evidence ?? outcome?.evidence ?? null,
+        folder: outcome?.folder ?? event.folder ?? null,
+      });
+    }
   }
 
-  /** The trace of a turn that ends now, without its usage. It removes the turn. */
-  take(turnId: string, endedAt: string): ConversationTurnTrace | null {
+  toolOutcomes(turnId: string): ReadonlyMap<string, ToolOutcome> {
+    return this.#turns.get(turnId)?.outcomes ?? new Map();
+  }
+
+  take(turnId: string, endedAt: string) {
     const trace = this.#turns.get(turnId);
     this.#turns.delete(turnId);
     if (!trace) return null;
-    return { startedAt: trace.startedAt, endedAt, steps: [...trace.steps.values()] };
+    const result: ConversationTurnTrace = { startedAt: trace.startedAt, endedAt, steps: [...trace.steps.values()] };
+    return { trace: result, metrics: measuredSteps(trace, endedAt) };
   }
 
   drop(turnId: string): void {
@@ -88,10 +162,6 @@ export class TurnTraces {
   }
 }
 
-/**
- * The message of a turn that holds its trace: its last answer with text, or its last thinking when
- * it has no answer. A question prompt, a plan, the subagents and the memory changes do not hold it.
- */
 export function traceMessage(
   messages: readonly ConversationMessage[],
   turnId: string,

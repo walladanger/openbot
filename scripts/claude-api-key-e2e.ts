@@ -1,15 +1,6 @@
-// Checks where a saved Anthropic API key reaches the Claude CLI, through the real Claude driver,
-// client, account store and accounts. A fake `claude` CLI records the environment of each process it
-// starts and answers `auth status --json` as Claude Code 2.1.310 does: with `ANTHROPIC_API_KEY` set it
-// reports `authMethod: "api_key"` and no email, also when a claude.ai login exists. Cases: with a
-// claude.ai login, the own sign-in never gets the key; with no login, its account check and SDK
-// process get the key; the key account gets the key in its own folder, and its row shows only while
-// the own sign-in has a login, and a sign-in or a peer removal on it is refused; an added account never
-// gets the key; no saved key keeps the login.
-// `bun scripts/claude-api-key-e2e.ts`. Writes .openbot-build/claude-api-key-e2e/report.json.
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CLAUDE_API_KEY_ACCOUNT_ID } from "@openbot/contracts/team-protocol/claude-api-key-v1";
@@ -20,17 +11,19 @@ import { runCauseEffect } from "../src/backend/effect-boundary";
 import { CLAUDE_API_KEY_ACCOUNT_TYPE } from "../src/backend/protocol";
 import { BUILT_IN_PROVIDER_DRIVERS, NO_PROVIDER_CREDENTIALS } from "../src/backend/provider-drivers";
 import { ProviderAccountsHost as PeerAccountsHost } from "../src/main/provider-accounts-host";
+import { completeLines } from "./complete-lines";
 
 const OUT = resolve(import.meta.dirname, "../.openbot-build/claude-api-key-e2e");
 const KEY = "sk-ant-e2e-0f3c9a71";
 const root = await mkdtemp(join(tmpdir(), "openbot-claude-api-key-"));
 const executable = join(root, "claude.cjs");
 const logPath = join(root, "claude.jsonl");
-// A key in the shell would reach the CLI in every case.
 delete process.env.ANTHROPIC_API_KEY;
+const claudeHome = join(root, "own-sign-in");
+const claudeSettings = join(claudeHome, ".claude.json");
+process.env.CLAUDE_CONFIG_DIR = claudeHome;
 process.env.FAKE_CLAUDE_LOG = logPath;
 
-/** Records each start, never the key itself: only whether it is the expected one. */
 const FAKE_CLAUDE = `#!${process.execPath}
 const fs = require("node:fs");
 const NL = String.fromCharCode(10);
@@ -46,7 +39,7 @@ if (process.argv.slice(2).join(" ") === "auth status --json") {
     ? { loggedIn: true, authMethod: "api_key", apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" }
     : process.env.FAKE_CLAUDE_SIGNED_OUT === "1"
       ? { loggedIn: false, authMethod: "none", apiProvider: "firstParty" }
-      : { loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "owner@example.invalid", subscriptionType: "max" }));
+      : { loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "owner@example.invalid", orgId: "org-owner", subscriptionType: "max" }));
   process.exit(0);
 }
 process.exit(2);
@@ -65,8 +58,7 @@ function readLog(): LogEntry[] {
   } catch {
     return [];
   }
-  return text
-    .split("\n")
+  return completeLines(text)
     .filter(Boolean)
     .map((line) => JSON.parse(line));
 }
@@ -81,7 +73,6 @@ interface CaseResult {
   readonly starts: readonly LogEntry[];
 }
 
-/** Runs the account check and a model probe through a client built from `apiKey` and `accountEnvironment`. */
 async function runCase(
   name: string,
   apiKey: string | null,
@@ -99,7 +90,6 @@ async function runCase(
   client.start();
   try {
     const account = await runCauseEffect(client.request("account/read", {}, (value) => value));
-    // The probe fails, because the fake CLI is no SDK process. Only its start matters.
     await runCauseEffect(Effect.ignore(client.request("model/list", {}, (value) => value, 5_000)));
     const starts = readLog().slice(before);
     assert.ok(
@@ -112,8 +102,6 @@ async function runCase(
   }
 }
 
-/** A host for `environment` and `rows` only. The other calls fail the run. */
-/** A call that the case must not make. */
 function unused(name: string) {
   return () => {
     throw new Error(`unexpected call: ${name}`);
@@ -123,16 +111,21 @@ function unused(name: string) {
 function accountsHost(key: Pick<ProviderAccountsHost, "apiKey" | "defaultUsesApiKey">): ProviderAccountsHost {
   return {
     ...key,
+    accountKey: () => null,
+    saveAccountKey: unused("saveAccountKey"),
     scope: unused("scope"),
     cli: () => ({ executable, version: "2.1.310" }),
-    defaultEmail: () => null,
+    defaultLogin: () => null,
+    defaultSignedOut: () => false,
     signInTemp: () => undefined,
+    signInVariables: () => ({}),
     authenticate: unused("authenticate"),
     stopClient: unused("stopClient"),
     agentClient: () => null,
     isAccountBusy: () => false,
     stopAgentClients: unused("stopAgentClients"),
     readUsage: unused("readUsage"),
+    readModels: unused("readModels"),
     resetCredits: () => undefined,
     consumeUsageReset: unused("consumeUsageReset"),
     changed: () => {},
@@ -155,7 +148,7 @@ try {
   const plan = await runCase("plan-and-key", KEY);
   report.cases.push(plan);
   assert.deepEqual(plan.account, {
-    account: { type: "claude", email: "owner@example.invalid", planType: "max" },
+    account: { type: "claude", email: "owner@example.invalid", planType: "max", organization: "org-owner" },
     requiresOpenaiAuth: false,
   });
   assert.ok(
@@ -166,7 +159,7 @@ try {
   const keyOnly = await runCase("key-only", KEY, { signedOut: true });
   report.cases.push(keyOnly);
   assert.deepEqual(keyOnly.account, {
-    account: { type: CLAUDE_API_KEY_ACCOUNT_TYPE, email: null, planType: null },
+    account: { type: CLAUDE_API_KEY_ACCOUNT_TYPE, email: null, planType: null, organization: null },
     requiresOpenaiAuth: false,
   });
   const keyOnlyStatus = keyOnly.starts.filter((entry) => entry.args[0] === "auth");
@@ -180,10 +173,32 @@ try {
     "SDK process with no login did not get the key",
   );
 
+  await mkdir(claudeHome, { recursive: true });
+  await writeFile(claudeSettings, JSON.stringify({ oauthAccount: { emailAddress: "owner@example.invalid" } }));
+  const endedPlan = await runCase("ended-plan", KEY, { signedOut: true });
+  report.cases.push(endedPlan);
+  assert.deepEqual(
+    endedPlan.account,
+    { account: null, requiresOpenaiAuth: false },
+    "an ended plan sign-in moved the default account to the saved key",
+  );
+  assert.ok(
+    endedPlan.starts.every((entry) => entry.key === "absent"),
+    "a Claude process got the saved key after the plan sign-in ended",
+  );
+  await writeFile(claudeSettings, "{ damaged");
+  const unreadable = await runCase("unreadable-settings", KEY, { signedOut: true });
+  report.cases.push(unreadable);
+  assert.deepEqual(unreadable.account, keyOnly.account, "unreadable Claude settings stopped a setup with only a key");
+  await writeFile(claudeSettings, JSON.stringify({ hasCompletedOnboarding: true }));
+  const loggedOut = await runCase("logged-out", KEY, { signedOut: true });
+  report.cases.push(loggedOut);
+  assert.deepEqual(loggedOut.account, keyOnly.account, "a sign-out on purpose did not move to the key");
+
   const none = await runCase("no-key", null);
   report.cases.push(none);
   assert.deepEqual(none.account, {
-    account: { type: "claude", email: "owner@example.invalid", planType: "max" },
+    account: { type: "claude", email: "owner@example.invalid", planType: "max", organization: "org-owner" },
     requiresOpenaiAuth: false,
   });
   assert.ok(
@@ -191,7 +206,6 @@ try {
     "key without a saved key",
   );
 
-  // The key account and an added account, from the real store and accounts.
   let defaultUsesApiKey = false;
   const store = new ProviderAccountStore(join(root, "accounts.json"), join(root, "accounts"));
   const accounts = new ProviderAccounts(
@@ -216,12 +230,11 @@ try {
     "the added account got the key or another folder",
   );
 
-  const rowIds = () => accounts.rows("claude", null)?.map((row) => row.id) ?? [];
+  const rowIds = () => accounts.rows("claude", null, null)?.map((row) => row.id) ?? [];
   assert.deepEqual(rowIds(), ["default", CLAUDE_API_KEY_ACCOUNT_ID, added.id], "the key account row is missing");
   defaultUsesApiKey = true;
   assert.deepEqual(rowIds(), ["default", added.id], "the key account row shows while the own sign-in uses the key");
 
-  // A client without claude-api-key-v1 shows the key account as signed out and can offer a sign-in.
   const startsBeforeSignIn = readLog().length;
   const refusal = await runCauseEffect(
     accounts
@@ -236,7 +249,6 @@ try {
   assert.ok(store.get("claude", CLAUDE_API_KEY_ACCOUNT_ID), "a refused sign-in removed the key account");
   report.keyAccountSignIn = "refused";
 
-  // The same client can offer Remove on it. Only the key dialog removes the key account.
   const peerAccounts = new PeerAccountsHost({
     service: {
       getStatus: unused("getStatus"),
@@ -244,8 +256,16 @@ try {
       listAgents: unused("listAgents"),
       updateAgent: unused("updateAgent"),
       signInProviderAccountOnHost: unused("signInProviderAccountOnHost"),
+      connectProviderAccountKey: unused("connectProviderAccountKey"),
+      startProviderAccountCodeLogin: unused("startProviderAccountCodeLogin"),
+      submitProviderAccountCodeLogin: unused("submitProviderAccountCodeLogin"),
+      providerAccountCodeLoginStatus: unused("providerAccountCodeLoginStatus"),
+      cancelProviderAccountSignIn: unused("cancelProviderAccountSignIn"),
       renameProviderAccount: unused("renameProviderAccount"),
       removeProviderAccount: unused("removeProviderAccount"),
+      setProviderAccountPool: unused("setProviderAccountPool"),
+      setLiveVoiceAccount: unused("setLiveVoiceAccount"),
+      liveVoiceAccount: () => null,
     },
     browser: { openPrivate: unused("openPrivate"), privateTab: unused("privateTab"), close: unused("close") },
   });

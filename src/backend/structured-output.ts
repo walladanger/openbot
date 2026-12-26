@@ -1,49 +1,37 @@
 import { type DynamicRecord, isDynamicRecord } from "@openbot/contracts/runtime-values";
 
-/**
- * A reply that carries no usable JSON object. Callers translate it into their own user-facing
- * wording, because "the provider answered badly" means something different for a routing decision
- * than it does for a generated profile.
- */
 export class StructuredOutputError extends Error {}
 
-/**
- * Reads the one JSON object a text completion was asked for.
- *
- * No provider client in this repository can constrain a completion to a schema: every model reply
- * arrives as text through `generateTextWithoutTools`. So the object has to be found in prose. Three
- * shapes are accepted, in order of how often they arrive: the bare object, the object inside a
- * ```json fence, and the object after a sentence of preamble. A model that explains itself before
- * answering is not a failure the user should have to resolve.
- *
- * The return type is a record rather than `unknown`: only a JSON object is ever accepted, so a
- * bare array, string or number from the provider is a `StructuredOutputError` here and never
- * reaches the caller.
- */
 export function extractJsonObject(response: string): DynamicRecord {
   const unfenced = response
     .trim()
     .replace(/^```(?:json)?\s*/u, "")
     .replace(/\s*```$/u, "")
     .trim();
-  const candidate = unfenced.startsWith("{") ? unfenced : (balancedObject(unfenced) ?? unfenced);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(candidate);
-  } catch {
-    throw new StructuredOutputError("The provider returned no JSON object.");
+  const whole = parsedRecord(unfenced);
+  if (whole) return whole;
+  let firstEmpty: DynamicRecord | null = null;
+  for (let start = unfenced.indexOf("{"); start >= 0; start = unfenced.indexOf("{", start + 1)) {
+    const candidate = balancedObject(unfenced, start);
+    if (candidate === null && start === 0) break;
+    const parsed = candidate === null ? null : parsedRecord(candidate);
+    if (parsed && (start === 0 || Object.keys(parsed).length > 0)) return parsed;
+    firstEmpty ??= parsed;
   }
-  if (!isDynamicRecord(parsed)) throw new StructuredOutputError("The provider returned no JSON object.");
-  return parsed;
+  if (firstEmpty) return firstEmpty;
+  throw new StructuredOutputError("The provider returned no JSON object.");
 }
 
-/**
- * Scans for the first balanced `{…}` span, skipping braces inside strings so that a reply like
- * `Assigning it. {"agentId":"a-1"}` is read and one like `{"text":"a } b"}` is not cut short.
- */
-function balancedObject(value: string): string | null {
-  const start = value.indexOf("{");
-  if (start < 0) return null;
+function parsedRecord(candidate: string): DynamicRecord | null {
+  try {
+    const parsed = JSON.parse(candidate);
+    return isDynamicRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function balancedObject(value: string, start: number): string | null {
   let depth = 0;
   let inString = false;
   let escaped = false;

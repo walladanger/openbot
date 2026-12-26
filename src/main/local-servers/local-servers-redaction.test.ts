@@ -19,17 +19,26 @@ const READY = {
   apiUrl: "http://127.0.0.1:45123",
   fingerprint: "fingerprint-1",
   publicKey: "public-key-1",
+  ownerMemberId: "owner-member-1",
 };
+const MACHINE_TOKEN = "machine-token-of-the-server-on-this-computer";
 
-/** A child that reports ready at once and exits when it is asked to stop. */
 class ReadyChild extends ChildProcess {
+  readonly input: { stdin: string[]; control: string[] } = { stdin: [], control: [] };
+  readonly #stdin = new PassThrough();
+  readonly #stdout = new PassThrough();
+  readonly #stderr = new PassThrough();
+  readonly #control = new PassThrough();
+  override readonly stdio: ChildProcess["stdio"] = [this.#stdin, this.#stdout, this.#stderr, this.#control, undefined];
+
   constructor() {
     super();
-    this.stdin = new PassThrough();
-    const stdout = new PassThrough();
-    this.stdout = stdout;
-    this.stderr = new PassThrough();
-    setImmediate(() => stdout.write(`${formatLocalServerReady(READY)}\n`));
+    this.#stdin.on("data", (chunk: Buffer) => this.input.stdin.push(chunk.toString()));
+    this.#control.on("data", (chunk: Buffer) => this.input.control.push(chunk.toString()));
+    this.stdin = this.#stdin;
+    this.stdout = this.#stdout;
+    this.stderr = this.#stderr;
+    setImmediate(() => this.#stdout.write(`${formatLocalServerReady(READY)}\n`));
   }
 
   override kill(signal?: NodeJS.Signals | number): boolean {
@@ -41,6 +50,7 @@ class ReadyChild extends ChildProcess {
 interface Spawned {
   args: readonly string[];
   secret: string | undefined;
+  child: ReadyChild;
 }
 
 function summary(input: LocalServerAttachInput): ServerSummary {
@@ -56,7 +66,7 @@ function summary(input: LocalServerAttachInput): ServerSummary {
     name: READY.serverName,
     role: "owner",
     state: "online",
-    active: input.select,
+    active: false,
     thisComputer: true,
   };
 }
@@ -75,6 +85,7 @@ function servers(
   attach: (input: LocalServerAttachInput) => Effect.Effect<ServerSummary, RemoteWorkflowError>,
   onLine: (line: string) => void,
   spawned: Spawned[],
+  platform: NodeJS.Platform = "darwin",
 ): LocalServers {
   const logger = createOpenBotLogger("local-servers", onLine);
   const options: LocalServersOptions = {
@@ -88,8 +99,21 @@ function servers(
     },
     remoteServers: {
       setThisComputerServers: () => undefined,
+      setRegisteredThisComputerServers: () => undefined,
       attachLocalServer: attach,
       detachLocalServer: () => Effect.void,
+    },
+    account: {
+      accountId: () => "account-1",
+      accountPending: () => false,
+      register: () => Effect.void,
+      registerRetryAfterMs: () => null,
+      credential: () => MACHINE_TOKEN,
+      listMembers: () => Effect.succeed([]),
+      remove: () => Effect.void,
+      apiOrigin: "https://api.openbot.run",
+      requestAuthorized: () => Effect.succeed(null),
+      downloadAuthorized: () => Effect.succeed(new Uint8Array()),
     },
     command: { executable: "/Applications/OpenBot.app/Contents/MacOS/OpenBot", args: [] },
     trash: () => Promise.resolve(),
@@ -97,10 +121,12 @@ function servers(
       info: (message) => logger.info(message),
       warn: (message, detail) => logger.warn(message, detail === undefined ? "" : toLogValue(detail)),
     },
-    platform: "darwin",
+    platform,
+    telemetryOff: () => false,
     spawn: (_command: string, args: readonly string[], options: SpawnOptions) => {
-      spawned.push({ args, secret: options.env?.[LOCAL_SERVER_ENVIRONMENT.secret] });
-      return new ReadyChild();
+      const child = new ReadyChild();
+      spawned.push({ args, secret: options.env?.[LOCAL_SERVER_ENVIRONMENT.secret], child });
+      return child;
     },
   };
   return new LocalServers(options);
@@ -125,7 +151,6 @@ describe("servers on this computer", () => {
     expect(spawned[0]?.args.join(" ")).not.toContain(secret);
     expect(await readFile(join(root, LOCAL_SERVERS_FILE), "utf8")).not.toContain(secret);
 
-    // A login failure that repeats the password reaches the log as the cause of a failed start.
     const { promise: failed, resolve } = Promise.withResolvers<void>();
     const second = servers(
       (input) => Effect.fail(new RemoteWorkflowError({ cause: new Error(`Login refused for ${input.password}`) })),
@@ -145,4 +170,30 @@ describe("servers on this computer", () => {
     expect(log).toContain("Login refused for [redacted]");
     expect(log).not.toContain(secret);
   });
+
+  it.each(["darwin", "win32"] as const)(
+    "gives the machine token only to the child's control pipe on %s",
+    async (platform) => {
+      const lines: string[] = [];
+      const spawned: Spawned[] = [];
+      const local = servers(
+        (input) => Effect.succeed(summary(input)),
+        (line) => lines.push(line),
+        spawned,
+        platform,
+      );
+      await Effect.runPromise(local.load());
+      await Effect.runPromise(local.initialize());
+      await Effect.runPromise(local.create(READY.serverName, "device"));
+      expect(local.list().servers).toEqual([{ serverId: READY.serverId, name: READY.serverName, published: true }]);
+      await Effect.runPromise(local.stop());
+
+      const [used, unused] = platform === "win32" ? (["control", "stdin"] as const) : (["stdin", "control"] as const);
+      expect(spawned[0]?.child.input[used].join("")).toContain(MACHINE_TOKEN);
+      expect(spawned[0]?.child.input[unused].join("")).not.toContain(MACHINE_TOKEN);
+      expect(spawned[0]?.args.join(" ")).not.toContain(MACHINE_TOKEN);
+      expect(await readFile(join(root, LOCAL_SERVERS_FILE), "utf8")).not.toContain(MACHINE_TOKEN);
+      expect(lines.join("\n")).not.toContain(MACHINE_TOKEN);
+    },
+  );
 });

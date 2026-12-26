@@ -1,16 +1,15 @@
-/** The right-click menu on a channel, in the pinned strip and in a section alike. */
-
 import type { ChannelSummary } from "@openbot/contracts/ipc";
 import { ContextMenu, Hash, Pin, PinOff, RotateCcw } from "@openbot/ui";
 import { Show } from "solid-js";
 import { useText } from "../../text";
+import { SidebarFolderPinItem } from "./SidebarFolderPinItem";
 import { DeleteIcon, EditIcon } from "./SidebarIcons";
 import { SidebarMoveToSubmenu } from "./SidebarMoveToSubmenu";
 import type { SidebarPinnedItem } from "./sidebar-pins";
 import { useSidebarScope } from "./sidebar-scope";
 
 export function SidebarChannelContextMenu(menuProps: { channel: ChannelSummary; pinned: boolean }) {
-  const { openDelete, props } = useSidebarScope();
+  const { openDelete, props, setMenuPin } = useSidebarScope();
   const { t } = useText();
   const ref = (): SidebarPinnedItem => ({ kind: "channel", id: menuProps.channel.id });
   return (
@@ -22,15 +21,15 @@ export function SidebarChannelContextMenu(menuProps: { channel: ChannelSummary; 
             <span>{t("sidebar.new.channel")}</span>
           </ContextMenu.Item>
         </Show>
-        <ContextMenu.Item
-          data-cuelume-tap="toggle"
-          onSelect={() => (menuProps.pinned ? props.onUnpin(ref()) : props.onPin(ref()))}
-        >
+        <ContextMenu.Item data-cuelume-tap="toggle" onSelect={() => setMenuPin(ref(), !menuProps.pinned)}>
           <Show when={menuProps.pinned} fallback={<Pin class="agent-context-icon size-4" aria-hidden="true" />}>
             <PinOff class="agent-context-icon size-4" aria-hidden="true" />
           </Show>
           <span>{menuProps.pinned ? t("sidebar.unpin") : t("sidebar.pin")}</span>
         </ContextMenu.Item>
+        <Show when={!menuProps.pinned}>
+          <SidebarFolderPinItem item={ref()} />
+        </Show>
         <SidebarMoveToSubmenu chatId={menuProps.channel.id} />
         <ContextMenu.Item onSelect={() => props.onEditChannel?.(menuProps.channel.id)}>
           <EditIcon />
@@ -40,6 +39,7 @@ export function SidebarChannelContextMenu(menuProps: { channel: ChannelSummary; 
           <ContextMenu.Separator />
           <ContextMenu.Item
             class="ui-action-menu-danger agent-context-danger"
+            disabled={menuProps.channel.activeTasks > 0}
             onSelect={() => openDelete("channel", menuProps.channel.id)}
           >
             <DeleteIcon />
@@ -51,7 +51,6 @@ export function SidebarChannelContextMenu(menuProps: { channel: ChannelSummary; 
   );
 }
 
-/** The right-click menu on a row in Deleted channels. */
 export function SidebarDeletedChannelContextMenu(menuProps: { channel: ChannelSummary }) {
   const { props } = useSidebarScope();
   const { t } = useText();

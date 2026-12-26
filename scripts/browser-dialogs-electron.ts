@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import {
+  BROWSER_VIEW_DIALOG_QUERY,
+  type BrowserViewDialog,
+  decodeBrowserViewHostMessage,
+  encodeBrowserViewInput,
+} from "@openbot/contracts/team-protocol/browser-view-v1";
 import { redactText } from "@openbot/logging";
 import { Effect } from "effect";
 import {
   app,
   type BaseWindow,
-  BrowserWindow,
+  type BrowserWindow,
   dialog,
   type MessageBoxOptions,
   type MessageBoxReturnValue,
@@ -18,20 +23,28 @@ import { z } from "zod";
 import { BrowserHost } from "../src/backend/browser-host";
 import { runCauseEffect } from "../src/backend/effect-boundary";
 import type { DynamicToolCallParams, DynamicToolResult } from "../src/backend/protocol";
+import { BrowserViewGateway } from "../src/main/browser-view-gateway";
+import {
+  argument,
+  destroyFixture,
+  fixturePaths,
+  fixtureProgress,
+  hiddenFixtureWindow,
+  launchFixture,
+  listenOnLoopback,
+  writeFixtureReport,
+} from "./browser-electron-fixture";
 
-const argument = (name: string) => {
-  const value = process.argv.find((item) => item.startsWith(`--${name}=`))?.slice(name.length + 3);
-  if (!value) throw new Error(`Missing ${name}.`);
-  return value;
-};
-const fixtureRoot = argument("fixture-root");
-const reportPath = argument("report-path");
+const { fixtureRoot, reportPath } = fixturePaths();
+const pagePreload = argument("page-preload");
 const runId = argument("run-id");
 
-const cases: string[] = [];
+const { cases, phase, recordCases, currentPhase } = fixtureProgress(runId);
 const THREAD_ID = "fixture-thread";
 const TURN_ID = "fixture-turn";
 const STATE_WAIT_MS = 10_000;
+const VIEW_TOKEN = "fixture-view-token";
+const VIEW_MEMBER = "fixture-member";
 
 const PAGE = `<!doctype html><meta charset="utf-8"><title>start</title>
 <button id="confirm" onclick="document.title = 'confirm:' + confirm('Delete the test item?')">Confirm</button>
@@ -40,20 +53,42 @@ const PAGE = `<!doctype html><meta charset="utf-8"><title>start</title>
 <button id="secret" onclick="document.title = 'secret:' + confirm('Use password=hunter2 here?')">Secret</button>
 <button id="later" onclick="setTimeout(() => { document.title = 'later:' + confirm('Later?') })">Later</button>
 <button id="prompt" onclick="document.title = 'prompt:' + prompt('Name?')">Prompt</button>
+<button id="prompt-loop" onclick="let name = null; let tries = 0; try { while (!name) { name = prompt('Name?'); tries += 1; } } finally { document.title = 'prompt-loop:' + tries; }">Prompt loop</button>
+<button id="prompt-alert-loop" onclick="let name = null; let tries = 0; try { while (!name) { name = prompt('Name?'); tries += 1; if (!name) { alert('Name is required'); const until = performance.now() + 400; while (performance.now() < until) {} } } } finally { document.title = 'prompt-alert-loop:' + tries; }">Prompt alert loop</button>
+<button id="prompt-fetch-loop" onclick="let tries = 0; (async () => { let ok = false; while (!ok) { prompt('Password?'); tries += 1; ok = (await fetch('/check')).ok; } })().catch(() => { document.title = 'prompt-fetch-loop:' + tries; })">Prompt fetch loop</button>
+<button id="prompt-optional" onclick="const note = prompt('Note (optional)') || ''; fetch('/status?note=' + note, { method: 'POST' }).then(() => { document.title = 'status:contacted'; })">Mark as contacted</button>
 <form action="/done" onsubmit="return confirm('Send the form?')"><button id="submit">Send</button></form>`;
+
+let passwordChecks = 0;
+let gateLoads = 0;
+let statusSaves = 0;
 
 const server = createServer((request, response) => {
   response.setHeader("Content-Type", "text/html; charset=utf-8");
-  if (request.url === "/done") response.end('<!doctype html><meta charset="utf-8"><title>done</title>');
+  if (request.url === "/check") {
+    passwordChecks += 1;
+    response.statusCode = 403;
+    response.end();
+  } else if (request.url === "/status?note=" && request.method === "POST") {
+    statusSaves += 1;
+    response.end();
+  } else if (request.url === "/framed")
+    response.end('<!doctype html><meta charset="utf-8"><title>framed</title><iframe src="/inner"></iframe>');
+  else if (request.url === "/inner")
+    response.end(
+      `<!doctype html><meta charset="utf-8"><title>inner</title><button onclick="document.title = 'inner:' + prompt('Name?')">Ask in frame</button><button onclick="let tries = 0; try { while (tries < 1000 && prompt('Name?') === null) tries += 1; } finally { document.title = 'inner-loop:' + tries; }">Ask again in frame</button>`,
+    );
+  else if (request.url === "/gate") {
+    gateLoads += 1;
+    response.end(
+      `<!doctype html><meta charset="utf-8"><title>gate</title><script>if (prompt('Password?') !== 'secret') location.reload();</script>`,
+    );
+  } else if (request.url === "/done") response.end('<!doctype html><meta charset="utf-8"><title>done</title>');
   else if (request.url === "/greet")
     response.end("<!doctype html><title>start</title><script>alert('Welcome'); document.title = 'greeted'</script>");
   else response.end(PAGE);
 });
 
-/**
- * Electron's own box for a page dialog. The fixture shows none: a person answers with `answer`, and
- * `aborted` records that Electron closed the box with its internal cancel event.
- */
 interface NativeBox {
   message: string;
   aborted: boolean;
@@ -85,36 +120,18 @@ dialog.showMessageBox = (...args: Array<BaseWindow | MessageBoxOptions>): Promis
 let browser: BrowserHost | undefined;
 let window: BrowserWindow | undefined;
 let sequence = 0;
-let currentPhase = "entry";
 
-void main().catch((error) => {
-  process.stderr.write(`${redactText(String(error))}\n`);
-  app.exit(1);
-});
+void launchFixture(fixtureRoot, main);
 
 async function main(): Promise<void> {
-  app.setPath("userData", join(fixtureRoot, "profile"));
-  app.setPath("sessionData", join(fixtureRoot, "session"));
-  if (process.platform === "darwin") app.setActivationPolicy("accessory");
   phase("entry-start");
   try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    assert(address && typeof address === "object", "Fixture server address missing.");
-    const origin = `http://127.0.0.1:${address.port}`;
+    const fixturePort = await listenOnLoopback(server);
+    const origin = `http://127.0.0.1:${fixturePort}`;
     await app.whenReady();
     phase("electron-ready");
-    window = new BrowserWindow({
-      show: false,
-      width: 1024,
-      height: 768,
-      focusable: false,
-      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-    });
-    browser = new BrowserHost(window, join(fixtureRoot, "downloads"), join(fixtureRoot, "tabs.json"));
+    window = hiddenFixtureWindow();
+    browser = new BrowserHost(window, join(fixtureRoot, "downloads"), join(fixtureRoot, "tabs.json"), { pagePreload });
     const host = browser;
 
     const call = (
@@ -216,7 +233,6 @@ async function main(): Promise<void> {
       assert.equal(await title(contents), "chain:done");
       recordCases("chained-dialog-returned");
 
-      // The click ends before the dialog opens, and the page settles meanwhile.
       const later = agentDialog(await click(tabId, "#later"));
       assert.equal(later.message, "Later?");
       assert.equal((await answer(tabId, later.id, true)).success, true);
@@ -232,9 +248,15 @@ async function main(): Promise<void> {
       const prompt = await click(tabId, "#prompt");
       assert.equal(prompt.success, true, text(prompt));
       assert.equal(JSON.parse(text(prompt)).dialog, undefined, "The agent got a prompt dialog.");
-      // Electron's page throws "prompt() is not supported", so no dialog opens.
-      assert.match(text(prompt), /prompt\(\) is not supported/);
-      recordCases("prompt-not-claimed");
+      assert.doesNotMatch(text(prompt), /prompt\(\) is not supported/);
+      assert.match(text(prompt), /page got Cancel and may have continued.*Check the page before you report the result/);
+      assert.equal(await title(contents), "prompt:null");
+      assert.equal(
+        await contents.executeJavaScript("prompt.toString()"),
+        "function prompt() { [native code] }",
+        "The page can see that OpenBot replaced prompt.",
+      );
+      recordCases("prompt-not-claimed", "prompt-cancels-with-agent-note");
 
       const submit = agentDialog(await click(tabId, "#submit"));
       const submitted = await answer(tabId, submit.id, true);
@@ -242,13 +264,109 @@ async function main(): Promise<void> {
       assert.match(JSON.parse(text(submitted)).url, /\/done\??$/);
       recordCases("form-navigation-kept-after-accept");
 
-      // The page loads with no debugger command in flight.
       const greeting = agentDialog(await call("navigate", { tabId, url: `${origin}/greet` }));
       assert.equal(greeting.message, "Welcome");
       const greeted = await answer(tabId, greeting.id, true);
       assert.equal(greeted.success, true, text(greeted));
       assert.equal(await title(contents), "greeted");
       recordCases("dialog-during-navigation-returned");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      const loop = await click(tabId, "#prompt-loop");
+      assert.equal(loop.success, true, text(loop));
+      assert.match(text(loop), /cannot show this pop-up/);
+      assert.equal(await title(contents), "prompt-loop:3");
+      const after = await call("snapshot", { tabId, image: "never" });
+      assert.equal(after.success, true, text(after));
+      recordCases("prompt-retry-loop-ends");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      let result = await click(tabId, "#prompt-alert-loop");
+      let alerts = 0;
+      while (JSON.parse(text(result)).dialog !== undefined) {
+        alerts += 1;
+        assert.ok(alerts <= 3, "The prompt and alert loop did not end.");
+        const required = agentDialog(result);
+        assert.equal(required.message, "Name is required");
+        result = await answer(tabId, required.id, true);
+      }
+      assert.equal(alerts, 3);
+      assert.equal(await title(contents), "prompt-alert-loop:3");
+      recordCases("prompt-alert-loop-ends");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      const checksBefore = passwordChecks;
+      assert.equal((await click(tabId, "#prompt-fetch-loop")).success, true);
+      await waitUntil(async () => (await title(contents)).startsWith("prompt-fetch-loop:"));
+      assert.equal(await title(contents), "prompt-fetch-loop:3");
+      assert.equal(passwordChecks - checksBefore, 3);
+      recordCases("prompt-async-retry-loop-ends");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      const framed = await call("navigate", { tabId, url: `${origin}/framed` });
+      assert.equal(framed.success, true, text(framed));
+      const innerReady = async () => {
+        const inner = contents.mainFrame.frames[0];
+        if (!inner?.url.endsWith("/inner")) return false;
+        return (await inner.executeJavaScript("document.readyState")) === "complete";
+      };
+      await waitUntil(innerReady);
+      const inner = contents.mainFrame.frames[0];
+      assert.ok(inner, "Missing the inner frame.");
+      assert.equal(await inner.executeJavaScript("prompt.toString()"), "function prompt() { [native code] }");
+      assert.equal(
+        await inner.executeJavaScript(
+          "(() => { try { return String(prompt('Name?')); } catch (error) { return error.message; } })()",
+        ),
+        "prompt() is not supported.",
+        "A frame got a prompt answer with no user input.",
+      );
+      recordCases("prompt-in-loaded-frame-throws-with-no-input");
+      const asked = await call("click", { tabId, target: { kind: "role", role: "button", name: "Ask in frame" } });
+      assert.equal(asked.success, true, text(asked));
+      assert.equal(await inner.executeJavaScript("document.title"), "inner:null");
+      assert.match(text(asked), /cannot show this pop-up/);
+      recordCases("prompt-in-loaded-frame-cancels");
+      const askedAgain = await call("click", {
+        tabId,
+        target: { kind: "role", role: "button", name: "Ask again in frame" },
+      });
+      assert.equal(askedAgain.success, true, text(askedAgain));
+      assert.equal(await inner.executeJavaScript("document.title"), "inner-loop:3");
+      recordCases("prompt-retry-loop-in-loaded-frame-ends");
+    }
+
+    {
+      const { tabId } = await open();
+      const loadsBefore = gateLoads;
+      const gate = await call("navigate", { tabId, url: `${origin}/gate` });
+      assert.equal(gate.success, true, text(gate));
+      const gateSnapshot = await call("snapshot", { tabId, image: "never" });
+      assert.equal(gateSnapshot.success, true, text(gateSnapshot));
+      assert.equal(gateLoads - loadsBefore, 1, "A prompt() while the page loads made it reload again.");
+      assert.match(`${text(gate)}\n${text(gateSnapshot)}`, /cannot show this pop-up/);
+      assert.match(`${text(gate)}\n${text(gateSnapshot)}`, /its action did not finish/);
+      recordCases("prompt-at-load-reload-gate-stops");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      const savesBefore = statusSaves;
+      const optional = await click(tabId, "#prompt-optional");
+      assert.equal(optional.success, true, text(optional));
+      await waitUntil(async () => (await title(contents)) === "status:contacted");
+      assert.equal(statusSaves - savesBefore, 1);
+      assert.match(text(optional), /may have continued without the text/);
+      assert.doesNotMatch(text(optional), /did not finish/);
+      recordCases("prompt-optional-note-save-not-reported-as-failed");
     }
 
     {
@@ -270,7 +388,10 @@ async function main(): Promise<void> {
       host.endControl(THREAD_ID, TURN_ID);
       assert.equal((await box).aborted, false, "The turn end closed Electron's box.");
       failure(await answer(tabId, opened.id, true, "turn-2"), /Only a person can answer/);
-      failure(await call("snapshot", { tabId, image: "never" }, "turn-2"), /only a person can answer it/);
+      const personRefusal = await call("snapshot", { tabId, image: "never" }, "turn-2");
+      failure(personRefusal, /only a person can answer it/);
+      assert.match(text(personRefusal), /A confirm dialog .*"Delete the test item\?"/);
+      assert(!text(personRefusal).includes(opened.id), "The agent got the id of a person's dialog.");
       recordCases("turn-end-hands-off");
       (await box).answer(0);
       await waitUntil(async () => (await title(contents)) === "confirm:true");
@@ -282,13 +403,70 @@ async function main(): Promise<void> {
     {
       const { contents } = await open();
       const box = nextBox();
-      // A person's click: no agent tool runs.
       const clicked = contents.executeJavaScript("document.getElementById('confirm').click()", true);
       assert.equal((await box).aborted, false);
       (await box).answer(1);
       await clicked;
       assert.equal(await title(contents), "confirm:false");
       recordCases("person-dialog-stays-native");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      const box = nextBox();
+      await contents.executeJavaScript(
+        "setTimeout(() => { alert('Session expired password=hunter2'); document.title = 'noticed' })",
+      );
+      await waitUntil(async () => (await title(contents)) === "noticed");
+      assert.equal((await box).aborted, true, "Electron's box stayed open after the page alert.");
+      recordCases("page-alert-accepted-in-agent-tab");
+      const snapshot = await call("snapshot", { tabId, image: "never" });
+      assert.equal(snapshot.success, true, text(snapshot));
+      assert.match(text(snapshot), /Session expired/);
+      assert(!text(snapshot).includes("hunter2"), "The alert text kept a secret.");
+      recordCases("page-alert-reported-to-agent");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      await runCauseEffect(host.activate(tabId));
+      await runCauseEffect(host.setVisible({ visible: true, bounds: { x: 0, y: 0, width: 800, height: 600 } }));
+      contents.focus();
+      const shownBefore = boxes.length;
+      const box = nextBox();
+      let personKeySeen = false;
+      const notePersonKey = (_event: Electron.Event, input: Electron.Input) => {
+        if (input.type === "keyDown") personKeySeen = true;
+      };
+      contents.on("before-input-event", notePersonKey);
+      phase("person-input-alert-key");
+      contents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+      contents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
+      await waitUntil(async () => personKeySeen);
+      contents.off("before-input-event", notePersonKey);
+      phase("person-input-alert-open");
+      await contents.executeJavaScript("setTimeout(() => document.getElementById('alert').click())");
+      await waitUntil(async () => boxes.length > shownBefore);
+      phase("cases");
+      assert.equal((await box).aborted, false, "A person's alert in an agent tab got OK with no person.");
+      (await box).answer(0);
+      await waitUntil(async () => (await title(contents)) === "alert:done");
+      await runCauseEffect(host.setVisible({ visible: false }));
+      recordCases("person-input-alert-in-agent-tab-stays-native");
+    }
+
+    {
+      const tab = await runCauseEffect(host.open(`${origin}/person-${++sequence}`));
+      const contents = webContents.getAllWebContents().find((item) => item.getURL() === tab.url);
+      assert(contents, "Missing person tab contents.");
+      const box = nextBox();
+      const shown = contents.executeJavaScript("alert('Hello'); document.title = 'person:alert'", true);
+      assert.equal((await box).aborted, false);
+      (await box).answer(0);
+      await shown;
+      assert.equal(await title(contents), "person:alert");
+      recordCases("person-tab-alert-stays-native");
+      await runCauseEffect(host.close(tab.id));
     }
 
     {
@@ -313,7 +491,6 @@ async function main(): Promise<void> {
       const closed = await call("close_tab", { tabId }, "turn-4");
       assert.equal(closed.success, true, text(closed));
       assert(!host.listTabs().some((tab) => tab.id === tabId));
-      // The tab closes after its queue drains.
       const shown = await box;
       await waitUntil(async () => shown.aborted);
       recordCases("close-tab-with-open-dialog");
@@ -322,12 +499,111 @@ async function main(): Promise<void> {
     {
       const { tabId, contents } = await open();
       const box = nextBox();
-      // A person's dialog. Electron keeps its box open after the page closes.
       void contents.executeJavaScript("document.getElementById('confirm').click()", true).catch(() => undefined);
       const shown = await box;
       await runCauseEffect(host.close(tabId));
       await waitUntil(async () => shown.aborted);
       recordCases("person-dialog-closed-with-tab");
+    }
+
+    {
+      const { tabId, contents } = await open();
+      const gateway = new BrowserViewGateway({
+        browser: host,
+        authenticate: (token) => (token === VIEW_TOKEN ? { id: VIEW_MEMBER } : null),
+      });
+      const viewServer = createServer();
+      viewServer.on("upgrade", (request, socket, head) => {
+        const url = new URL(request.url ?? "/", "http://127.0.0.1");
+        if (gateway.handlesUpgrade(url)) gateway.handleUpgrade(request, socket, head, url);
+        else socket.destroy();
+      });
+      await new Promise<void>((resolve) => viewServer.listen(0, "127.0.0.1", resolve));
+      const viewAddress = viewServer.address();
+      assert(viewAddress && typeof viewAddress === "object", "View server address missing.");
+      try {
+        const box = nextBox();
+        const opened = agentDialog(await click(tabId, "#confirm", "turn-view"));
+        await box;
+        const session = gateway.createSession({ memberId: VIEW_MEMBER, teamSessionId: "fixture-session", tabId });
+        const socket = new WebSocket(
+          `ws://127.0.0.1:${viewAddress.port}${session.streamPath}?${BROWSER_VIEW_DIALOG_QUERY}=1`,
+          [`openbot-token.${VIEW_TOKEN}`],
+        );
+        socket.binaryType = "arraybuffer";
+        const dialogs: Array<BrowserViewDialog | null> = [];
+        let frames = 0;
+        socket.addEventListener("message", (message) => {
+          if (typeof message.data !== "string") {
+            frames += 1;
+            return;
+          }
+          const hostMessage = decodeBrowserViewHostMessage(message.data);
+          if (hostMessage?.type === "dialog") dialogs.push(hostMessage.dialog);
+        });
+        await waitUntil(async () => dialogs.length > 0);
+        assert.deepEqual(dialogs[0], { id: opened.id, type: "confirm", message: "Delete the test item?" });
+        assert.equal(frames, 0, "The view drew the page while the dialog stopped it.");
+        recordCases("view-shows-open-dialog-before-first-frame");
+
+        socket.send(encodeBrowserViewInput({ type: "dialog", id: opened.id, accept: true }));
+        await waitUntil(async () => frames > 0 && dialogs.at(-1) === null);
+        assert.equal(await title(contents), "confirm:true");
+        assert.equal((await box).aborted, true, "Electron's box stayed open after the person answered.");
+        recordCases("view-answer-starts-the-view");
+
+        const pageBox = nextBox();
+        const shownBefore = dialogs.length;
+        void contents.executeJavaScript("document.getElementById('confirm').click()", true).catch(() => undefined);
+        await waitUntil(async () => dialogs.length > shownBefore);
+        const pageDialog = dialogs.at(-1);
+        assert(pageDialog, "The view got no dialog that the page opened while a person watched.");
+        assert.equal(pageDialog.message, "Delete the test item?");
+        socket.send(encodeBrowserViewInput({ type: "dialog", id: pageDialog.id, accept: false }));
+        await waitUntil(async () => dialogs.at(-1) === null);
+        assert.equal(await title(contents), "confirm:false");
+        assert.equal((await pageBox).aborted, true, "Electron's box stayed open after the person answered.");
+        recordCases("view-shows-dialog-that-opens-while-watched");
+
+        const alertBox = nextBox();
+        const shownBeforeAlert = dialogs.length;
+        const target: { x: number; y: number } = await contents.executeJavaScript(
+          "(() => { const r = document.getElementById('alert').getBoundingClientRect(); return { x: (r.x + r.width / 2) / innerWidth, y: (r.y + r.height / 2) / innerHeight }; })()",
+          true,
+        );
+        for (const action of ["down", "up"] as const)
+          socket.send(
+            encodeBrowserViewInput({
+              type: "pointer",
+              action,
+              ...target,
+              button: "left",
+              clickCount: 1,
+              deltaX: 0,
+              deltaY: 0,
+              modifiers: 0,
+            }),
+          );
+        await waitUntil(async () => dialogs.length > shownBeforeAlert);
+        const personAlert = dialogs.at(-1);
+        assert(personAlert, "The view got no alert that the person's click opened.");
+        assert.equal(personAlert.type, "alert");
+        assert.equal(personAlert.message, "Saved");
+        assert.equal(
+          (await alertBox).aborted,
+          false,
+          "The host answered the person's alert before the view showed it.",
+        );
+        socket.send(encodeBrowserViewInput({ type: "dialog", id: personAlert.id, accept: true }));
+        await waitUntil(async () => (await title(contents)) === "alert:done");
+        assert.equal((await alertBox).aborted, true, "Electron's box stayed open after the person answered.");
+        recordCases("view-person-alert-in-agent-tab-shown");
+        socket.close();
+      } finally {
+        await runCauseEffect(gateway.stop());
+        viewServer.closeAllConnections();
+        await new Promise<void>((resolve) => viewServer.close(() => resolve()));
+      }
     }
 
     {
@@ -351,26 +627,26 @@ async function main(): Promise<void> {
       scope:
         "Owned hidden native process, temporary profile, and a loopback page. BrowserHost tool calls, Electron's own dialog listeners, and a stand-in for the native box. No provider calls.",
     };
-    await mkdir(dirname(reportPath), { recursive: true });
-    await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+    await writeFixtureReport(reportPath, report);
   } catch (error) {
-    await mkdir(dirname(reportPath), { recursive: true });
-    await writeFile(
-      reportPath,
-      `${JSON.stringify({ status: "failed", runId, sourceSha: argument("source-sha"), phase: currentPhase, cases, reason: redactText(String(error)) }, null, 2)}\n`,
-    );
+    await writeFixtureReport(reportPath, {
+      status: "failed",
+      runId,
+      sourceSha: argument("source-sha"),
+      phase: currentPhase(),
+      cases,
+      reason: redactText(String(error)),
+    });
     process.exitCode = 1;
   } finally {
     phase("native-cleanup");
-    if (browser) await runCauseEffect(browser.destroy());
-    if (window && !window.isDestroyed()) window.destroy();
+    await destroyFixture(browser, window);
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     app.exit(Number(process.exitCode ?? 0));
   }
 }
 
-/** The next box that Electron shows. */
 function nextBox(): Promise<NativeBox> {
   const index = boxes.length;
   return new Promise((resolve) => {
@@ -384,24 +660,10 @@ function nextBox(): Promise<NativeBox> {
   });
 }
 
-/** Checks a state again after each turn of the event loop, until it holds. */
 async function waitUntil(check: () => Promise<boolean>): Promise<void> {
   const deadline = Date.now() + STATE_WAIT_MS;
   while (!(await check())) {
-    if (Date.now() > deadline) throw new Error(`State did not change in phase ${currentPhase}.`);
+    if (Date.now() > deadline) throw new Error(`State did not change in phase ${currentPhase()}.`);
     await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-}
-
-function phase(name: string): void {
-  currentPhase = name;
-  // Machine-readable: phase receipts contain no page data.
-  process.stdout.write(`${JSON.stringify({ runId, phase: name, status: "running" })}\n`);
-}
-
-function recordCases(...names: string[]): void {
-  for (const name of names) {
-    cases.push(name);
-    process.stdout.write(`${JSON.stringify({ runId, case: name, status: "passed" })}\n`);
   }
 }

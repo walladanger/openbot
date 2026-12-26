@@ -1,4 +1,3 @@
-import GripVertical from "lucide-react-native/icons/grip-vertical";
 import { type ReactNode, useEffect } from "react";
 import { View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
@@ -12,8 +11,10 @@ import Animated, {
 } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 import { haptics } from "@/shared/lib/haptics";
+import { GripVertical } from "@/shared/ui/icons";
 
 export const SERVER_ROW_HEIGHT = 64;
+const HOLD_MS = 350;
 const SHIFT = { duration: 180, reduceMotion: ReduceMotion.System } as const;
 const SETTLE = { dampingRatio: 1, duration: 220, reduceMotion: ReduceMotion.System } as const;
 
@@ -48,20 +49,27 @@ interface DragState {
   offset: SharedValue<number>;
 }
 
+type SortActivation = "handle" | "hold";
+
 interface SortableServerListProps {
+  activation?: SortActivation;
   color: string;
   ids: string[];
   renderRow: (id: string) => ReactNode;
   onDragActive: (active: boolean) => void;
-  /** Returns false when the order could not be saved. */
   onReorder: (ids: string[]) => boolean;
+  rowHeight?: number;
 }
 
-/**
- * The UI thread owns row positions during a drag and after the drop. React later renders the saved order,
- * which gives the same positions, so the rows do not jump back while the workspace renders again.
- */
-export function SortableServerList({ color, ids, renderRow, onDragActive, onReorder }: SortableServerListProps) {
+export function SortableServerList({
+  activation = "handle",
+  color,
+  ids,
+  renderRow,
+  onDragActive,
+  onReorder,
+  rowHeight = SERVER_ROW_HEIGHT,
+}: SortableServerListProps) {
   const signature = ids.join("\n");
   const drag: DragState = {
     positions: useSharedValue(positionsOf(ids)),
@@ -84,15 +92,17 @@ export function SortableServerList({ color, ids, renderRow, onDragActive, onReor
   };
 
   return (
-    <View style={{ height: ids.length * SERVER_ROW_HEIGHT }}>
+    <View style={{ height: ids.length * rowHeight }}>
       {ids.map((id) => (
         <SortableServerRow
           key={id}
+          activation={activation}
           color={color}
           count={ids.length}
           drag={drag}
           id={id}
           onDragActive={onDragActive}
+          rowHeight={rowHeight}
           onDrop={finish}
         >
           {renderRow(id)}
@@ -103,6 +113,7 @@ export function SortableServerList({ color, ids, renderRow, onDragActive, onReor
 }
 
 interface SortableServerRowProps {
+  activation: SortActivation;
   children: ReactNode;
   color: string;
   count: number;
@@ -110,24 +121,35 @@ interface SortableServerRowProps {
   id: string;
   onDragActive: (active: boolean) => void;
   onDrop: (order: string[]) => void;
+  rowHeight: number;
 }
 
-function SortableServerRow({ children, color, count, drag, id, onDragActive, onDrop }: SortableServerRowProps) {
+function SortableServerRow({
+  activation,
+  children,
+  color,
+  count,
+  drag,
+  id,
+  onDragActive,
+  onDrop,
+  rowHeight,
+}: SortableServerRowProps) {
   const { activeId, offset, positions, startY } = drag;
-  const pan = Gesture.Pan()
-    .minDistance(0)
+  const start = activation === "hold" ? Gesture.Pan().activateAfterLongPress(HOLD_MS) : Gesture.Pan().minDistance(0);
+  const pan = start
     .onStart(() => {
       activeId.set(id);
-      startY.set((positions.get()[id] ?? 0) * SERVER_ROW_HEIGHT);
+      startY.set((positions.get()[id] ?? 0) * rowHeight);
       offset.set(0);
       scheduleOnRN(onDragActive, true);
       scheduleOnRN(selectionHaptic);
     })
     .onUpdate((event) => {
       const start = startY.get();
-      const next = Math.max(-start, Math.min((count - 1) * SERVER_ROW_HEIGHT - start, event.translationY));
+      const next = Math.max(-start, Math.min((count - 1) * rowHeight - start, event.translationY));
       offset.set(next);
-      const target = Math.round((start + next) / SERVER_ROW_HEIGHT);
+      const target = Math.round((start + next) / rowHeight);
       if (target !== positions.get()[id]) {
         positions.set(movePosition(positions.get(), id, target));
         scheduleOnRN(selectionHaptic);
@@ -135,10 +157,9 @@ function SortableServerRow({ children, color, count, drag, id, onDragActive, onD
     })
     .onFinalize(() => {
       if (activeId.get() !== id) return;
-      const settled = (positions.get()[id] ?? 0) * SERVER_ROW_HEIGHT - startY.get();
+      const settled = (positions.get()[id] ?? 0) * rowHeight - startY.get();
       offset.set(
         withSpring(settled, SETTLE, (finished) => {
-          // A new drag interrupts the settle and owns the state from then on.
           if (!finished) return;
           activeId.set(null);
           scheduleOnRN(onDrop, orderOf(positions.get()));
@@ -149,12 +170,21 @@ function SortableServerRow({ children, color, count, drag, id, onDragActive, onD
   const style = useAnimatedStyle(() => {
     const active = activeId.get();
     if (active === id) return { transform: [{ translateY: startY.get() + offset.get() }, { scale: 1.02 }], zIndex: 10 };
-    const y = (positions.get()[id] ?? 0) * SERVER_ROW_HEIGHT;
+    const y = (positions.get()[id] ?? 0) * rowHeight;
     return { transform: [{ translateY: active === null ? y : withTiming(y, SHIFT) }, { scale: 1 }], zIndex: 0 };
   });
 
+  const frame = { height: rowHeight, left: 0, position: "absolute", right: 0, top: 0 } as const;
+  if (activation === "hold")
+    return (
+      <Animated.View style={[frame, style]}>
+        <GestureDetector gesture={pan}>
+          <View className="flex-1">{children}</View>
+        </GestureDetector>
+      </Animated.View>
+    );
   return (
-    <Animated.View style={[{ height: SERVER_ROW_HEIGHT, left: 0, position: "absolute", right: 0, top: 0 }, style]}>
+    <Animated.View style={[frame, style]}>
       <View className="flex-1 flex-row items-center">
         <View className="min-w-0 flex-1">{children}</View>
         <GestureDetector gesture={pan}>
@@ -164,7 +194,7 @@ function SortableServerRow({ children, color, count, drag, id, onDragActive, onD
             className="w-11 items-center justify-center self-stretch"
             hitSlop={8}
           >
-            <GripVertical color={color} size={20} strokeWidth={1.8} />
+            <GripVertical color={color} size={20} />
           </View>
         </GestureDetector>
       </View>

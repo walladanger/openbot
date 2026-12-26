@@ -1,3 +1,4 @@
+import { INSTALL_SERVER_SCRIPT_URL } from "@openbot/contracts/hosted-servers";
 import {
   type CentralAuthUser,
   LOCAL_SERVER_ID,
@@ -6,31 +7,52 @@ import {
   type ServerSummary,
 } from "@openbot/contracts/ipc";
 import { BROWSER_PROFILES_CAPABILITY } from "@openbot/contracts/team-protocol/browser-profiles-v1";
+import {
+  CLIENT_COMPUTER_CAPABILITY,
+  CLIENT_COMPUTER_USE_CAPABILITY,
+} from "@openbot/contracts/team-protocol/client-computer-v1";
+import { NEAR_WALLET_CAPABILITY } from "@openbot/contracts/team-protocol/near-wallet-v1";
+import { OWNER_TRANSFER_CAPABILITY } from "@openbot/contracts/team-protocol/owner-transfer-v1";
+import { PROVIDER_DETECTION_CAPABILITY } from "@openbot/contracts/team-protocol/provider-detection-v1";
+import { VAULT_IMPORT_CAPABILITY } from "@openbot/contracts/team-protocol/vault-import-v1";
 import { VAULT_CAPABILITY } from "@openbot/contracts/team-protocol/vault-v1";
 import { VAULT_V2_CAPABILITY } from "@openbot/contracts/team-protocol/vault-v2";
+import { VAULT_V3_CAPABILITY } from "@openbot/contracts/team-protocol/vault-v3";
+import { REMOTE_ACCOUNT_CHECK_INTERVAL_MS } from "@openbot/team-client/remote-directory";
 import { classifyFailure } from "@openbot/telemetry";
 import { isAgentAccount } from "@openbot/ui/components/provider-accounts";
+import { serverCreditPayment } from "@openbot/ui/features/credits/credits-store";
 import type { AcpRegistrySettingsApi } from "@openbot/ui/features/custom-providers/AcpRegistrySettings";
 import type { CustomAgentSettingsApi } from "@openbot/ui/features/custom-providers/CustomAgentSettings";
+import type { FollowUpSettingsAction } from "@openbot/ui/features/follow-ups/FollowUpsPanel";
 import { providerDiagnosticsText } from "@openbot/ui/features/provider-diagnostics/provider-diagnostics";
 import { LeaveServerDialog } from "@openbot/ui/features/servers/LeaveServerDialog";
 import { RestartServerDialog } from "@openbot/ui/features/servers/RestartServerDialog";
 import type { HostedSiteDeleteResult } from "@openbot/ui/features/settings/stores/hosted-sites-store";
 import { sidebarAgentOrder } from "@openbot/ui/features/sidebar/sidebar-agent-order";
 import { currentText } from "@openbot/ui/text";
-import { createEffect, createMemo, Loading, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, Loading, onCleanup, Show, untrack } from "solid-js";
 import { actionToast } from "./action-toast";
 import { desktopAnalytics } from "./analytics";
 import { appPort } from "./app-port";
+import { ProviderSignInDialogs } from "./components/ProviderSignInDialogs";
 import { useAuth } from "./features/account/account-context";
+import { ExtensionSignInPrompt, type ExtensionSignInPromptCalls } from "./features/account/ExtensionSignInPrompt";
 import { useAgents } from "./features/agents/agents-context";
+import { listAgentsWithAccounts } from "./features/agents/host-provider-accounts";
 import { desktopBrowserProfileCalls } from "./features/browser/browser-profiles-port";
 import { createBrowserProfilesStore } from "./features/browser/stores/browser-profiles-store";
 import { useConnectors } from "./features/connectors/connectors-context";
-import { conversationPort } from "./features/conversation/conversation-port";
+import { appendDraftText, EMPTY_DRAFT } from "./features/conversation/composer-draft";
+import { useConversationController } from "./features/conversation/conversation-controller-context";
+import { composerDraftKey } from "./features/conversation/conversation-keys";
+import { desktopCrmHost } from "./features/crm/crm-port";
 import { useCustomAgents } from "./features/custom-agents/custom-agents-context";
 import { useCustomProviders } from "./features/custom-providers/custom-providers-context";
+import { desktopProviderDetectionCalls } from "./features/custom-providers/custom-providers-port";
 import { useProviderDetection } from "./features/custom-providers/provider-detection-context";
+import { createProviderDetectionStore } from "./features/custom-providers/stores/provider-detection-store";
+import { desktopEmailHost } from "./features/email/email-port";
 import type { ServerStorageOptions } from "./features/files/ServerStoragePanel";
 import { useSetup } from "./features/onboarding/onboarding-context";
 import { useRemoteDesktop } from "./features/remote-desktop/remote-desktop-context";
@@ -41,26 +63,43 @@ import {
   HostedServerUpsell,
   hostedUpsellRoutineCreated,
 } from "./features/servers/hosted-server-upsell-controller";
+import { InstallServerOverlay } from "./features/servers/InstallServerOverlay";
 import { mcpToolRuntimeNote } from "./features/servers/mcp-servers";
+import { OwnerTransferPrompt } from "./features/servers/OwnerTransferPrompt";
+import type { ServerGoogleAppsOptions } from "./features/servers/ServerGoogleAppsPanel";
+import { ServerPlanReminder } from "./features/servers/ServerPlanReminder";
+import type { ServerCopyOptions } from "./features/servers/ServerTransferPanel";
 import { useServerActions } from "./features/servers/server-actions";
-import { remoteMcpSignIn, serverCanAdminister, serverSupportsCapability } from "./features/servers/server-capabilities";
+import {
+  serverCanAdminister,
+  serverCanManageMcp,
+  serverRotatesHostKey,
+  serverSupportsCapability,
+} from "./features/servers/server-capabilities";
 import { useServerSelection } from "./features/servers/server-selection";
 import { useServerSettings } from "./features/servers/server-settings";
 import { useServerSwitch } from "./features/servers/server-switch";
 import { useServers } from "./features/servers/servers-context";
+import { serversPort } from "./features/servers/servers-port";
+import { McpInstallLinkPrompt } from "./features/settings/McpInstallLinkPrompt";
 import type { HostProviderSettings } from "./features/settings/ProviderSettingsSection";
 import { useSettings } from "./features/settings/settings-context";
 import { settingsPort } from "./features/settings/settings-port";
+import { endpointWaitAgentNames } from "./features/settings/stores/general-store";
 import { useSidebar } from "./features/sidebar/sidebar-context";
+import { codexLiveAccess as codexLiveAccessOf } from "./features/speech/codex-live-access";
 import { useUpdates } from "./features/updates/updates-context";
 import { useWhatsNew } from "./features/updates/whats-new-context";
 import { usePlanLimitRows } from "./features/usage/plan-limit-rows";
+import { serverNearWalletApi } from "./features/vault/near-wallet-port";
 import { createLinkAccountStore } from "./features/vault/stores/link-account-store";
+import { createNearWalletStore } from "./features/vault/stores/near-wallet-store";
 import { createVaultStore } from "./features/vault/stores/vault-store";
 import { desktopVaultCalls, hostVaultCalls } from "./features/vault/vault-port";
 import { useWindowPage } from "./features/window/window-page-context";
+import { useWrapped } from "./features/wrapped/wrapped-context";
 import { useGlobalSearchSources } from "./global-search-sources";
-import { CreateLocalServerDialog, RemoteDesktopWorkspace, SettingsModal } from "./lazy-views";
+import { CreateLocalServerDialog, RemoteDesktopWorkspace, SettingsModal, WrappedDialog } from "./lazy-views";
 import { useNavigation } from "./navigation";
 import { usePlatform } from "./platform";
 import { useProviders } from "./providers";
@@ -74,31 +113,28 @@ import {
   SharedAgentInstallOverlay,
 } from "./WorkspaceOverlayViews";
 
+const EXTENSION_SIGN_IN_SNOOZE_CALLS = {
+  snoozedUntil: () =>
+    appPort()
+      .auth.listExtensionSignInRequests()
+      .then((listed) => listed.snoozedUntil),
+  unsnooze: () => appPort().auth.unsnoozeExtensionSignIn(),
+};
+const EXTENSION_SIGN_IN_PROMPT_CALLS: ExtensionSignInPromptCalls = {
+  list: () => appPort().auth.listExtensionSignInRequests(),
+  answer: (id, number) => appPort().auth.answerExtensionSignInRequest({ id, number }),
+  deny: (id, snooze) => appPort().auth.denyExtensionSignInRequest({ id, snooze }),
+  unsnooze: () => appPort().auth.unsnoozeExtensionSignIn(),
+};
+
 interface AccountProps {
+  followUpSettings?: FollowUpSettingsAction | undefined;
   account: () => CentralAuthUser;
 }
 
-/**
- * Everything the workspace raises over itself: modals, dialogs and the two
- * full-window takeovers.
- *
- * They are one module because they share a shape rather than a domain - each is
- * one open flag over one lazily loaded chunk, none of them is laid out by the
- * frame, and none of them reads another - and separate components inside it for
- * the same reason the panes are separate files: an overlay should see the
- * domains it opens over and no others. They stay here rather than in seven
- * single-use modules at the renderer root because each is a dozen lines of
- * wiring, and the list of what can cover the workspace is worth reading in one
- * place.
- *
- * The overlays the web client also raises are views in `WorkspaceOverlayViews`, which take props:
- * the components here read the desktop contexts and pass them on.
- */
 export function WorkspaceOverlays(props: AccountProps) {
   const { skillsMarketplaceOpen } = useSettings();
   const connectors = useConnectors();
-  /* The overlays mount with the app. A first read that failed then must not hide a connector for
-     good, and a sign-in can change outside this window, so the Marketplace reads them again when it opens. */
   createEffect(skillsMarketplaceOpen, (open) => {
     if (!open) return;
     connectors.active.reload();
@@ -106,30 +142,123 @@ export function WorkspaceOverlays(props: AccountProps) {
   return (
     <>
       <SharedAgentInstall />
+      <McpInstallLink />
       <JoinServer account={props.account} />
       <AddServer />
       <CreateLocalServer />
+      <InstallServer />
       <HostedUpsell account={props.account} />
+      <PlanReminder />
       <LeaveServer />
       <RestartServer />
       <ServerSettings />
-      <AppSettings account={props.account} />
-      <GlobalMessageSearch />
+      <TransferSignInDialogs />
+      <AppSettings account={props.account} followUpSettings={props.followUpSettings} />
+      <GlobalMessageSearch proactivity={props.followUpSettings !== undefined} />
       <RemoteDesktop />
       <ChannelCreateOverlay />
+      <OwnerTransfers />
+      <ExtensionSignIns account={props.account} />
+      <WrappedRecap />
     </>
   );
 }
 
-/**
- * Skills and marketplace agents, which install into an Agent's workspace on the host. The picker
- * lists the agents of this computer, or of a joined server this account administers; a member
- * browses and installs nothing. A marketplace agent is added to that joined server when its host
- * serves `agent-install-v1`, otherwise to this computer. An agent of a joined server is updated from
- * its listing only when its host serves `agent-update-v1`.
- *
- * It is a page of the window, so the shell shows it in the card rather than over the workspace.
- */
+function WrappedRecap() {
+  const wrapped = useWrapped();
+  const windowPage = useWindowPage();
+  const { activeServer } = useServers();
+  const { signedInAccount } = useAuth();
+  const { agentList } = useAgents();
+  const [mounted, setMounted] = createSignal(false);
+  createEffect(wrapped.open, (open) => {
+    if (open) setMounted(true);
+  });
+  return (
+    <Show when={mounted() ? activeServer() : undefined}>
+      {(server) => (
+        <Loading>
+          <WrappedDialog
+            open={wrapped.open()}
+            recap={wrapped.recap()}
+            failed={wrapped.failed()}
+            server={server()}
+            user={signedInAccount()}
+            agents={agentList()}
+            onClose={wrapped.close}
+            onRetry={wrapped.retry}
+            onStartChat={() => {
+              wrapped.close();
+              windowPage.showAgents();
+            }}
+          />
+        </Loading>
+      )}
+    </Show>
+  );
+}
+
+function ExtensionSignIns(props: AccountProps) {
+  const platform = usePlatform();
+  const [reloadRequest, setReloadRequest] = createSignal(0);
+  let reloadedAt = Date.now();
+  const reload = () => {
+    reloadedAt = Date.now();
+    setReloadRequest((request) => request + 1);
+  };
+  const unsubscribe = appPort().auth.onExtensionSignInRequestsChanged(reload);
+  const focus = () => {
+    if (Date.now() - reloadedAt >= REMOTE_ACCOUNT_CHECK_INTERVAL_MS) reload();
+  };
+  window.addEventListener("focus", focus);
+  onCleanup(() => {
+    unsubscribe();
+    window.removeEventListener("focus", focus);
+  });
+  return (
+    <Show when={!platform.secondaryWindow}>
+      <ExtensionSignInPrompt
+        calls={EXTENSION_SIGN_IN_PROMPT_CALLS}
+        email={props.account().email}
+        reloadKey={reloadRequest()}
+      />
+    </Show>
+  );
+}
+
+function OwnerTransfers() {
+  const platform = usePlatform();
+  const { refreshServers } = useServers();
+  const [reloadRequest, setReloadRequest] = createSignal(0);
+  let reloadedAt = Date.now();
+  const reload = () => {
+    reloadedAt = Date.now();
+    setReloadRequest((request) => request + 1);
+  };
+  const unsubscribe = appPort().auth.onOwnerTransfersChanged(reload);
+  const focus = () => {
+    if (Date.now() - reloadedAt >= REMOTE_ACCOUNT_CHECK_INTERVAL_MS) reload();
+  };
+  window.addEventListener("focus", focus);
+  onCleanup(() => {
+    unsubscribe();
+    window.removeEventListener("focus", focus);
+  });
+  return (
+    <Show when={!platform.secondaryWindow}>
+      <OwnerTransferPrompt
+        calls={{
+          list: () => appPort().auth.listOwnerTransfers(),
+          accept: (transferId) => appPort().auth.acceptOwnerTransfer(transferId),
+          decline: (transferId) => appPort().auth.declineOwnerTransfer(transferId),
+        }}
+        reloadKey={reloadRequest()}
+        onAccepted={() => void refreshServers()}
+      />
+    </Show>
+  );
+}
+
 export function SkillsMarketplace() {
   const {
     skillsMarketplaceOpen,
@@ -140,25 +269,38 @@ export function SkillsMarketplace() {
     setPendingPluginConnect,
     pendingMarketplaceListing,
     setPendingMarketplaceListing,
+    pendingMcpInstallServer,
+    setPendingMcpInstallServer,
+    pendingMcpSignIn,
+    setPendingMcpSignIn,
+    setMcpSignIns,
   } = useSettings();
   const { agentList, activeAgent, agentStatus, agentSetupOpen, creatingAgent } = useAgents();
+  const { toolRuntimeStatuses, providerAdminServerId } = useProviders();
   const { selectAgent } = useNavigation();
   const { activeServer } = useServers();
   const { openInstalledMarketplaceAgent } = useServerSelection();
-  const { openMcpAdd } = useServerSettings();
   const connectors = useConnectors();
   const platform = usePlatform();
   const { remoteDesktopWorkspaceVisible, hideRemoteDesktopWorkspace } = useRemoteDesktop();
-  // The remote desktop covers the window card, so a link or a search that opens the page hides it.
-  // The remote desktop session stays.
+  const windowPage = useWindowPage();
+  const mcpRuntimeNote = () => {
+    const server = activeServer();
+    if (!server) return null;
+    const held =
+      server.kind === "local" ? providerAdminServerId() === undefined : server.id === providerAdminServerId();
+    return held ? mcpToolRuntimeNote(toolRuntimeStatuses().bun) : null;
+  };
   createEffect(skillsMarketplaceOpen, (open) => {
-    if (open && untrack(remoteDesktopWorkspaceVisible)) hideRemoteDesktopWorkspace();
+    if (!open) setPendingMcpSignIn(null);
+    else if (untrack(remoteDesktopWorkspaceVisible)) hideRemoteDesktopWorkspace();
   });
 
   return (
     <MarketplaceOverlay
       open={skillsMarketplaceOpen()}
       onOpenChange={setSkillsMarketplaceOpen}
+      onBack={windowPage.setMarketplaceBack}
       server={activeServer()}
       agents={agentList()}
       activeAgentId={activeAgent()?.id ?? ""}
@@ -173,20 +315,77 @@ export function SkillsMarketplace() {
       }}
       marketplaceListing={pendingMarketplaceListing()}
       onMarketplaceListingConsumed={() => setPendingMarketplaceListing(null)}
+      mcpInstall={pendingMcpInstallServer()}
+      onMcpInstallConsumed={() => setPendingMcpInstallServer(null)}
       connectors={connectors.active}
-      macOS={platform.appInfo()?.platform === "darwin"}
-      onAddServer={(serverId) => {
-        setSkillsMarketplaceOpen(false);
-        openMcpAdd(serverId, null);
-      }}
+      macOS={platform.appInfo() ? platform.appInfo()?.platform === "darwin" : undefined}
+      mcpToolRuntimeNote={mcpRuntimeNote()}
+      mcpSignInRequest={pendingMcpSignIn()}
+      onMcpSignInRequestHandled={() => setPendingMcpSignIn(null)}
+      onMcpSignIns={(serverId, states) => setMcpSignIns({ serverId, states })}
     />
   );
 }
 
-/**
- * A shared agent from an `openbot://agents/<id>` link. It is added where a marketplace agent is: on
- * the selected joined server when this account administers it, otherwise on this computer.
- */
+function PlanReminder() {
+  const platform = usePlatform();
+  const { allServers, callbacks } = useServerActions();
+  return (
+    <Show when={!platform.secondaryWindow}>
+      <ServerPlanReminder
+        servers={allServers()}
+        planDeletesAt={callbacks.planDeletesAt}
+        onRenew={callbacks.onRenewPlan}
+      />
+    </Show>
+  );
+}
+
+function McpInstallLink() {
+  const {
+    pendingMcpInstallRequest,
+    setPendingMcpInstallRequest,
+    setPendingMcpInstallServer,
+    setSkillsMarketplaceOpen,
+  } = useSettings();
+  const { servers, serversLoaded, activeServer } = useServers();
+  const { selectServer } = useServerSelection();
+  const targetsKnown = () =>
+    serversLoaded() &&
+    !servers().some(
+      (server) =>
+        server.kind === "remote" && server.state === "connecting" && !server.compatibility?.capabilities.length,
+    );
+  const switchServer = (serverId: string) =>
+    selectServer(serverId).catch((error: unknown) => {
+      const text = currentText();
+      actionToast.error(text.t("server.select.failedTitle"), {
+        description: text.errorMessage(error, text.t("server.select.failedDescription")),
+        report: { operation: "other", source: "action", cause_code: classifyFailure(error) },
+      });
+      return false;
+    });
+  return (
+    <Show when={targetsKnown() ? pendingMcpInstallRequest() : null} keyed>
+      {(request) => (
+        <McpInstallLinkPrompt
+          request={request}
+          servers={servers()}
+          canAdd={serverCanManageMcp}
+          activeServerId={untrack(activeServer)?.id}
+          selectServer={switchServer}
+          onOpen={(server) => {
+            setPendingMcpInstallRequest(null);
+            setPendingMcpInstallServer(server);
+            setSkillsMarketplaceOpen(true);
+          }}
+          onClose={() => setPendingMcpInstallRequest(null)}
+        />
+      )}
+    </Show>
+  );
+}
+
 function SharedAgentInstall() {
   const { pendingAgentTemplateId, setPendingAgentTemplateId } = useSettings();
   const { openInstalledMarketplaceAgent } = useServerSelection();
@@ -203,7 +402,6 @@ function SharedAgentInstall() {
   );
 }
 
-/** Joining a team server from an invite link. */
 function JoinServer(props: AccountProps) {
   const setup = useSetup();
   const { joinServerOpen, setJoinServerOpen } = useServers();
@@ -224,11 +422,9 @@ function JoinServer(props: AccountProps) {
   );
 }
 
-/** A new server on this computer, with its own agents, chats and files. */
 function CreateLocalServer() {
   const { servers, createLocalServerOpen, setCreateLocalServerOpen } = useServers();
   const { createLocalServer } = useServerSelection();
-  // Main refuses one more server too. This only tells the user before they type a name.
   const limitReached = () => servers().filter((server) => server.thisComputer).length >= LOCAL_SERVER_LIMIT;
   return (
     <Show when={createLocalServerOpen()}>
@@ -243,16 +439,69 @@ function CreateLocalServer() {
   );
 }
 
-/** A hosted server: the plans, the payment, then the setup. */
+function InstallServer() {
+  const { servers, activeServer, installServerOpen, setInstallServerOpen } = useServers();
+  const { select } = useServerActions();
+  const { activeAgent, agentStatus, agentSetupOpen, creatingAgent } = useAgents();
+  const { selectAgent } = useNavigation();
+  const controller = useConversationController();
+  const agentTarget = createMemo(() => {
+    const server = activeServer();
+    const agent = activeAgent();
+    if (!server || !agent || agentStatus().phase !== "ready" || (agentSetupOpen() && creatingAgent())) return undefined;
+    if (!server.thisComputer && server.role !== "owner") return undefined;
+    if (controller.submitting() || controller.voicePhase() !== "idle" || controller.editingDeliveryId())
+      return undefined;
+    return { serverId: server.id, agentId: agent.id };
+  });
+  function setUpWithAgent(): (() => void) | undefined {
+    const target = agentTarget();
+    if (!target) return undefined;
+    return () => {
+      selectAgent(target.agentId);
+      const task = currentText().t("server.install.sshAgentPrompt");
+      const key = composerDraftKey(target);
+      controller.setDrafts((current) => {
+        const draft = current[key] ?? EMPTY_DRAFT;
+        const next =
+          draft.text.trim() === task.trim() || draft.text.includes(INSTALL_SERVER_SCRIPT_URL)
+            ? { ...draft, text: task }
+            : appendDraftText(draft, task);
+        return { ...current, [key]: next };
+      });
+      setInstallServerOpen(false);
+      controller.setComposerFocusRequest((value) => value + 1);
+    };
+  }
+  return (
+    <InstallServerOverlay
+      open={installServerOpen()}
+      servers={servers()}
+      createClaim={() => appPort().hostedServers.createServerClaim()}
+      retryConnection={(serverId) => serversPort().servers.retryConnection(serverId)}
+      onSetUpWithAgent={setUpWithAgent()}
+      onOpenServer={select}
+      onClose={() => setInstallServerOpen(false)}
+    />
+  );
+}
+
 function AddServer() {
   const { servers, addServerOpen, addServerEntryPoint, setAddServerOpen, setJoinServerOpen } = useServers();
-  const { select, createLocal } = useServerActions();
-  const { openAppSettings } = useSettings();
+  const { select, createLocal, installServer } = useServerActions();
+  const { openAppSettings, setAppSettingsOpen } = useSettings();
+  const windowPage = useWindowPage();
   const onCreateLocal =
     createLocal &&
     (() => {
       setAddServerOpen(false);
       createLocal();
+    });
+  const onInstallServer =
+    installServer &&
+    (() => {
+      setAddServerOpen(false);
+      installServer();
     });
 
   return (
@@ -261,10 +510,15 @@ function AddServer() {
       entryPoint={addServerEntryPoint() ?? undefined}
       calls={appPort().hostedServers}
       license={appPort().license}
+      billingDetails={appPort().billing}
+      thisComputer
+      pricingPage={windowPage.pricing}
+      onOpenUrl={(url) => void appPort().openUrl(url)}
       servers={servers()}
       onClose={() => setAddServerOpen(false)}
       onOpenServer={(serverId) => {
         setAddServerOpen(false);
+        setAppSettingsOpen(false);
         void select(serverId);
       }}
       onContactUs={() => void appPort().openExternal("hosted-server-contact")}
@@ -273,21 +527,16 @@ function AddServer() {
         setJoinServerOpen(true);
       }}
       onCreateLocal={onCreateLocal}
+      onInstallServer={onInstallServer}
       onManageServers={() => openAppSettings(null, "hosted-servers")}
     />
   );
 }
 
-/**
- * The offer of a hosted server when routines depend on this computer or on the user's own remote
- * computer. The modal opens only after the first routine on this computer, when the turn of the agent
- * that made it ends.
- */
 function HostedUpsell(props: AccountProps) {
   const { activeServer, hostedServersAvailable, hostedServersLoaded, hostedServerIds, setAddServerOpen } = useServers();
   const { activeTurns, routinesByConversation } = useTurns();
   const platform = usePlatform();
-  // The last current list of each conversation. A list that is loading again keeps the previous one.
   const seen = new Map<string, readonly RoutineFields[]>();
   createEffect(routinesByConversation, (snapshots) => {
     for (const [key, snapshot] of Object.entries(snapshots)) {
@@ -300,8 +549,6 @@ function HostedUpsell(props: AccountProps) {
       }
     }
   });
-  // Named functions, not conditional props: the controller reads these props in an effect callback,
-  // where the memo of a conditional prop halts the renderer.
   function canOfferHostedServer(): boolean {
     return (
       !platform.landingPreview &&
@@ -319,11 +566,10 @@ function HostedUpsell(props: AccountProps) {
     const server = activeServer();
     return server?.kind === "remote" ? { name: server.name ?? "" } : ("this-computer" as const);
   }
-  // The calendar lists every routine of the host. A range in the future reads no run history.
   function localActiveRoutineIds(): Promise<readonly string[] | null> {
     if (untrack(activeServer)?.kind !== "local") return Promise.resolve(null);
     const from = Date.now() + 60_000;
-    return desktopScheduleSource()
+    return desktopScheduleSource(() => true)
       .calendar({ from: new Date(from).toISOString(), to: new Date(from + 60_000).toISOString() }, LOCAL_SERVER_ID)
       .then((calendar) => calendar.routines.filter((routine) => routine.active).map((routine) => routine.id));
   }
@@ -343,14 +589,13 @@ function HostedUpsell(props: AccountProps) {
   );
 }
 
-/** The leave or owner removal confirmation that the server menu opens. */
 function LeaveServer() {
   const { leaveConfirmServer, leaveRestoreTarget, cancelLeaveServer, leaveConfirmedServer } = useServerSettings();
   return (
     <LeaveServerDialog
       server={leaveConfirmServer()}
       removeOwned={leaveConfirmServer()?.role === "owner"}
-      deleteLocal={leaveConfirmServer()?.thisComputer === true}
+      deleteLocal={leaveConfirmServer()?.kind === "local" || leaveConfirmServer()?.thisComputer === true}
       onClose={cancelLeaveServer}
       onLeave={leaveConfirmedServer}
       restoreFocusTarget={leaveRestoreTarget()}
@@ -358,7 +603,6 @@ function LeaveServer() {
   );
 }
 
-/** The restart of a hosted server, or of a server on this computer, that the server menu opens. */
 function RestartServer() {
   const { servers } = useServers();
   const { restartConfirmServer, restartRestoreTarget, cancelRestartServer, restartConfirmedServer } =
@@ -374,22 +618,32 @@ function RestartServer() {
   );
 }
 
-/**
- * Settings for one server, which is any server on the rail rather than the
- * active one - hence the target held by the domain instead of `activeServer()`.
- */
+function TransferSignInDialogs() {
+  const { connection } = useProviders();
+  return <ProviderSignInDialogs api={connection} opener="transfer" />;
+}
+
 function ServerSettings() {
   const windowPage = useWindowPage();
   const usageRows = usePlanLimitRows();
   const platform = usePlatform();
-  const { hostStatus, hostedServerIds, hostedServersAvailable, hostedServersLoaded, setAddServerOpen } = useServers();
+  const {
+    servers,
+    activeServer,
+    hostStatus,
+    hostedServerIds,
+    hostedServersAvailable,
+    hostedServersLoaded,
+    setAddServerOpen,
+  } = useServers();
   const { selectAgent, selectGlobalSearchMessage } = useNavigation();
   const { selectServer } = useServerSelection();
   const { setPendingAgentSelection } = useServerSwitch();
   const { agentList, agentStatus } = useAgents();
+  const { sidebarLayout } = useSidebar();
   const { setupState, saveSetup } = useSetup();
+  const { setSkillsMarketplaceOpen, setPendingPluginSlug, setPendingPluginConnect } = useSettings();
   const {
-    toolRuntimeStatuses,
     providerAdminServerId,
     providerRuntimeStatuses,
     providerAvailableVersions,
@@ -400,19 +654,49 @@ function ServerSettings() {
     cancelProviderSignIn,
     openProviderInstallGuide,
     setProviderOn,
+    providerUseServerId,
+    hostOffProviders,
+    refreshHostProviderUse,
     measureProviderDownload,
     removeProviderDownload,
     providerAccounts,
     restartProvider,
     cancelProviderRestart,
+    chooseInstalledCli,
     connection,
     providerKeys,
     hostCustomProviders,
+    customAgentsServerId,
+    hostCustomAgents,
   } = useProviders();
+  const listModelAgents = (serverId: string) =>
+    listAgentsWithAccounts(
+      servers().find((candidate) => candidate.id === serverId),
+      () => appPort().agent.listAgents(serverId),
+      appPort().providerAdmin.accounts,
+    );
   const localEndpoints = useCustomProviders();
   const localAgents = useCustomAgents();
   const detection = useProviderDetection();
-  /** A custom agent is a command on this computer, so only the local server lists or runs one. */
+  const hostDetectionServerId = createMemo(() => {
+    const serverId = customAgentsServerId();
+    const server = activeServer();
+    return serverId !== undefined &&
+      serverId === providerAdminServerId() &&
+      server?.id === serverId &&
+      serverCanAdminister(server, PROVIDER_DETECTION_CAPABILITY)
+      ? serverId
+      : undefined;
+  });
+  const hostDetection = createMemo(() => {
+    const serverId = hostDetectionServerId();
+    if (serverId === undefined) return undefined;
+    return createProviderDetectionStore({
+      api: () => desktopProviderDetectionCalls(serverId),
+      endpoints: hostCustomProviders,
+      agents: { customAgents: hostCustomAgents.customAgents, saveCustomAgent: hostCustomAgents.saveCustomAgent },
+    });
+  });
   const customAgents: CustomAgentSettingsApi = {
     get agents() {
       return localAgents.customAgents();
@@ -420,7 +704,6 @@ function ServerSettings() {
     save: localAgents.saveCustomAgent,
     remove: localAgents.deleteCustomAgent,
     check: localAgents.checkCustomAgent,
-    // One process group runs every custom agent, so its restart is the restart of all of them.
     get restartPending() {
       return agentStatus().providers?.some((provider) => provider.id === "acp" && provider.restartPending) === true;
     },
@@ -434,16 +717,29 @@ function ServerSettings() {
     restart: () => restartProvider("acp"),
     cancelRestart: () => cancelProviderRestart("acp"),
   };
-  /**
-   * Whether the tool runtimes the providers context holds are this server's: this computer's, or,
-   * over `providers-v1`, those of the host of the joined server on screen.
-   */
-  const holdsToolRuntimes = (server: ServerSummary) =>
-    server.kind === "local" ? providerAdminServerId() === undefined : server.id === providerAdminServerId();
+  const hostAgentSettings: CustomAgentSettingsApi = {
+    host: true,
+    get agents() {
+      return hostCustomAgents.customAgents();
+    },
+    save: hostCustomAgents.saveCustomAgent,
+    remove: hostCustomAgents.deleteCustomAgent,
+    get restartPending() {
+      return customAgents.restartPending;
+    },
+    get lastError() {
+      return customAgents.lastError;
+    },
+    get diagnostics() {
+      return customAgents.diagnostics;
+    },
+  };
   const {
     openServerSettings,
     serverSettingsTarget,
     serverSettingsSection,
+    setServerSettingsShownSection,
+    serverSettingsOpenRequest,
     serverSettingsOpen,
     setServerSettingsOpen,
     serverSettingsRestoreTarget,
@@ -453,6 +749,7 @@ function ServerSettings() {
     serverSettingsError,
     refreshServerSettings,
     saveServerIdentity,
+    saveServerAppearance,
     recheckScreenRecording,
     rotateHostKey,
     setServerPublished,
@@ -461,62 +758,50 @@ function ServerSettings() {
     removeServerMember,
     leaveServer,
     revokeServerInvite,
-    serverSettingsMcp,
-    serverSettingsMcpError,
-    serverSettingsMcpSignIns,
-    serverSettingsMcpSignInRequest,
-    clearMcpSignInRequest,
-    serverSettingsMcpAddRequest,
-    clearMcpAddRequest,
-    serverSettingsMcpSignInPages,
-    serverSettingsMcpSignInRelays,
-    openMcpSignInRelay,
-    pasteMcpSignInRelay,
-    signInMcpServer,
-    cancelMcpSignIn,
-    signOutMcpServer,
-    mcpSignInApp,
-    saveMcpSignInApp,
-    removeMcpSignInApp,
-    refreshMcpServers,
-    saveMcpServer,
-    removeMcpServer,
-    setMcpServerEnabled,
-    testMcpServer,
   } = useServerSettings();
-  /**
-   * The named browser profiles of the selected server: this computer, or a joined server whose host
-   * serves `browser-profiles-v1` to this owner or admin. One store per server, so the list of the
-   * last server never shows for the next. The section lists them each time it opens.
-   */
   const browserProfileServerId = createMemo(() => serverSettingsTarget()?.id);
   const browserProfiles = createMemo(() => {
     const calls = desktopBrowserProfileCalls(browserProfileServerId());
     return createBrowserProfilesStore(() => calls);
   });
-  /**
-   * The Vault of the selected server: this computer, or a joined server whose host serves `vault-v1`
-   * to this owner or admin. One store per server, so the items of the last server never show for the next.
-   */
   const vaultServerId = createMemo(() => {
     const target = serverSettingsTarget();
     return serverCanAdminister(target, VAULT_CAPABILITY) ? target.id : undefined;
   });
-  // A host that updates or rolls back keeps its id, so the API key kind follows this capability too.
   const vaultApiKeys = createMemo(() => serverCanAdminister(serverSettingsTarget(), VAULT_V2_CAPABILITY));
+  const vaultTwoStep = createMemo(() => serverCanAdminister(serverSettingsTarget(), VAULT_V3_CAPABILITY));
+  const nearAgents = () => (activeServer()?.kind === "local" ? agentList() : undefined);
+  const vaultImport = createMemo(() => serverCanAdminister(serverSettingsTarget(), VAULT_IMPORT_CAPABILITY));
+  const vaultNear = createMemo(() => serverCanAdminister(serverSettingsTarget(), NEAR_WALLET_CAPABILITY));
   const vault = createMemo(() => {
     const serverId = vaultServerId();
     if (serverId === undefined) return undefined;
     const local = untrack(serverSettingsTarget)?.kind === "local";
     return {
-      store: createVaultStore(local ? desktopVaultCalls() : hostVaultCalls(serverId)),
+      store: createVaultStore(local ? desktopVaultCalls() : hostVaultCalls(serverId, vaultImport())),
       apiKeys: vaultApiKeys(),
-      // Link signs in on this computer only: a joined server's host has no Link account.
+      twoStep: vaultTwoStep(),
       link: local ? createLinkAccountStore() : undefined,
+      near: local
+        ? createNearWalletStore()
+        : vaultNear()
+          ? createNearWalletStore(() => serverNearWalletApi(serverId))
+          : undefined,
+      nearAgents,
+      listAgents: () => appPort().agent.listAgents(serverId),
     };
   });
-  // The workspace belongs to the selected server. For another server, the switch comes first and
-  // the agent is published for the scope it lands in; a message there opens as its agent's chat.
+  const copyOptions = (): ServerCopyOptions | undefined => {
+    const eligible = servers().filter((entry) => serverCanAdminister(entry, "instance-transfer-v1"));
+    if (eligible.length < 2) return undefined;
+    return {
+      servers: eligible,
+      onOpenServer: (serverId) => {
+        setServerSettingsOpen(false);
+        if (!eligible.find((entry) => entry.id === serverId)?.active) void selectServer(serverId);
+      },
+    };
+  };
   const openOnServer = (server: ServerSummary, agentId: string, open: () => void) => {
     setServerSettingsOpen(false);
     if (server.active) return open();
@@ -525,11 +810,6 @@ function ServerSettings() {
     });
   };
 
-  /**
-   * The providers of the computer the agents of `server` run on: this one, or the host of a joined
-   * server that the account administers over `providers-v1`. The provider state belongs to the
-   * selected server only, so it is read only while `server` is the selected one.
-   */
   const registryApis = new Map<string, AcpRegistrySettingsApi>();
   function registryFor(server: ServerSummary): AcpRegistrySettingsApi {
     const existing = registryApis.get(server.id);
@@ -540,6 +820,7 @@ function ServerSettings() {
       install: async (input) => {
         const result = await appPort().acpRegistry.install(input, server.id);
         if (server.kind === "local") await localAgents.refreshCustomAgents();
+        else if (server.id === customAgentsServerId()) await hostCustomAgents.refreshCustomAgents();
         return result;
       },
       cancel: (id) => appPort().acpRegistry.cancel(id, server.id),
@@ -551,11 +832,9 @@ function ServerSettings() {
   const providerSettings = (server: ServerSummary): HostProviderSettings | undefined => {
     const local = server.kind === "local";
     if (!server.active || (!local && server.id !== providerAdminServerId())) return undefined;
-    /**
-     * A named endpoint merges into the `opencode acp` process of that computer. This does not need
-     * `providerRuntimeDownloadsAvailable()`: a build without managed runtime downloads still has custom endpoints.
-     */
     const endpoints = local ? localEndpoints : hostCustomProviders;
+    const refreshEndpoints = () => void endpoints.refreshCustomProviders().catch(() => undefined);
+    const detectionOf = () => (local ? detection : hostDetection());
     return {
       get defaultProvider() {
         const state = setupState();
@@ -582,24 +861,43 @@ function ServerSettings() {
       get customProviders() {
         return endpoints.customProviders();
       },
+      get unreadableCustomProviders() {
+        return endpoints.unreadableCustomProviders();
+      },
+      onRemoveUnreadableCustomProvider: endpoints.removeUnreadableCustomProvider,
       onAddCustomProvider: endpoints.saveCustomProvider,
       onDeleteCustomProvider: endpoints.deleteCustomProvider,
-      // The Team API has no edit route, so only this computer's endpoints have Edit.
-      onUpdateCustomProvider: local ? localEndpoints.updateCustomProvider : undefined,
+      get onUpdateCustomProvider() {
+        if (local) return endpoints.updateCustomProvider;
+        const editable =
+          serverSupportsCapability(server, "custom-provider-edit-v1") &&
+          endpoints.customProviders().every((provider) => provider.headerNames !== undefined);
+        return editable ? endpoints.updateCustomProvider : undefined;
+      },
+      get customProviderHarnessChoice() {
+        return !local && serverSupportsCapability(server, "custom-provider-harness-choice-v1");
+      },
+      get customProviderModelSettings() {
+        return !local && serverSupportsCapability(server, "custom-provider-model-settings-v1");
+      },
       get providerKeys() {
         return providerRuntimeDownloadsAvailable() ? providerKeys() : undefined;
       },
       get connection() {
         return providerRuntimeDownloadsAvailable() ? connection : undefined;
       },
-      // The browser sign-in, the install guide, the scan and custom agents are of this computer.
       get onCancelProviderSignIn() {
         return local && providerRuntimeDownloadsAvailable() ? cancelProviderSignIn : undefined;
       },
       get onInstallProvider() {
         return local && providerRuntimeDownloadsAvailable() ? openProviderInstallGuide : undefined;
       },
-      onSetProviderOn: local ? setProviderOn : undefined,
+      get onSetProviderOn() {
+        return local || server.id === providerUseServerId() ? setProviderOn : undefined;
+      },
+      get offProviders() {
+        return local ? undefined : hostOffProviders();
+      },
       onMeasureProviderDownload: local ? measureProviderDownload : undefined,
       onRemoveProviderDownload: local ? removeProviderDownload : undefined,
       get providerUsers() {
@@ -611,6 +909,9 @@ function ServerSettings() {
               .map((agent) => agent.name),
           ]),
         );
+      },
+      get providerEndpointWaits() {
+        return endpointWaitAgentNames(agentStatus(), agentList());
       },
       get providerAccountUsers() {
         return Object.fromEntries(
@@ -629,40 +930,51 @@ function ServerSettings() {
           ]),
         );
       },
-      // The active server's accounts: a joined host offers them only with `provider-accounts-v1`.
       get accountActions() {
         return providerAccounts();
       },
-      // The readings are of the active server, which is the only server with a Providers tab.
       get usage() {
         return usageRows();
       },
       onRestartProvider: local ? restartProvider : undefined,
       onCancelProviderRestart: local ? cancelProviderRestart : undefined,
+      onChooseInstalledCli: local ? chooseInstalledCli : undefined,
       get providerDetection() {
-        return local ? detection.detection() : undefined;
+        return detectionOf()?.detection();
       },
-      detectedProviderApi: local ? detection.api : undefined,
+      get detectedProviderApi() {
+        return detectionOf()?.api;
+      },
       get takenAgentIds() {
-        return detection.takenAgentIds();
+        return detectionOf()?.takenAgentIds() ?? hostCustomAgents.customAgents().map((agent) => agent.id);
       },
-      customAgents: local ? customAgents : undefined,
+      get customAgents() {
+        if (local) return customAgents;
+        return server.id === customAgentsServerId() ? hostAgentSettings : undefined;
+      },
       acpRegistry: serverCanAdminister(server, "acp-registry-v1") ? registryFor(server) : undefined,
       get detectionSettings() {
-        return local ? (detection.settingsValue() ?? undefined) : undefined;
+        return detectionOf()?.settingsValue() ?? undefined;
       },
-      onDetectionSettingsChange: detection.setSettings,
+      get onDetectionSettingsChange() {
+        return detectionOf()?.setSettings;
+      },
       get detectionSettingsError() {
-        return detection.settingsError();
+        return detectionOf()?.settingsError() ?? null;
       },
-      onShown: local ? () => void detection.scan() : undefined,
+      get onShown() {
+        const store = detectionOf();
+        const readsUse = !local && server.id === providerUseServerId();
+        return () => {
+          refreshEndpoints();
+          if (store) void store.scan();
+          if (readsUse) refreshHostProviderUse();
+        };
+      },
+      refreshCustomProviders: refreshEndpoints,
     };
   };
 
-  /**
-   * Another server's providers are managed after a switch to it, in its own Providers section. A
-   * failed switch shows the error and opens the section again, with its switch button.
-   */
   const switchToManageProviders = (server: ServerSummary) => {
     setServerSettingsOpen(false);
     void selectServer(server.id).then(
@@ -682,7 +994,6 @@ function ServerSettings() {
     );
   };
 
-  /** A server at its site limit offers the server plans, which have more sites, to its owner. */
   function canOfferServerPlans(server: ServerSummary): boolean {
     return (
       !platform.landingPreview &&
@@ -709,13 +1020,39 @@ function ServerSettings() {
       openOnServer(server, agentId, () => selectGlobalSearchMessage(agentId, messageId)),
   });
 
+  function serverCreditWallet(server: ServerSummary) {
+    const menu = windowPage.creditsMenu();
+    return serverCreditPayment(menu.state, server.kind === "remote" ? server.id : (menu.localServerId ?? null));
+  }
+  function googleAppsOptions(server: ServerSummary): ServerGoogleAppsOptions {
+    return {
+      balances: () => serverCreditWallet(server).balances,
+      onBuy: windowPage.creditsAvailable()
+        ? () => windowPage.openCredits(serverCreditWallet(server).serverId)
+        : undefined,
+    };
+  }
+
+  const serverSettingsVisible = () => serverSettingsOpen() && windowPage.settingsPlacement("server") !== undefined;
   return (
     <Show when={serverSettingsTarget()}>
       {(server) => (
         <ServerSettingsOverlay
-          // The settings show only as a page of the window, so they wait for the page.
-          open={serverSettingsOpen() && windowPage.settingsPlacement("server") !== undefined}
+          open={serverSettingsVisible()}
           page={windowPage.settingsPlacement("server")}
+          sectionQuery={windowPage.serverSettingsQuery()}
+          openFirstSectionRequest={windowPage.openFirstServerSectionRequest()}
+          onFirstSectionOpened={() => windowPage.setServerSettingsQuery("")}
+          onOpenMarketplaceApps={
+            server().id === activeServer()?.id
+              ? () => {
+                  windowPage.setServerSettingsQuery("");
+                  setPendingPluginConnect(false);
+                  setPendingPluginSlug(null);
+                  setSkillsMarketplaceOpen(true);
+                }
+              : undefined
+          }
           restoreFocusTarget={serverSettingsRestoreTarget()}
           platform={platform.appInfo()?.platform ?? "darwin"}
           server={server()}
@@ -726,65 +1063,35 @@ function ServerSettings() {
           loadError={serverSettingsError()}
           onRetry={() => refreshServerSettings(server().id)}
           onSaveIdentity={saveServerIdentity}
+          onSaveAppearance={saveServerAppearance}
           onSetPublished={setServerPublished}
-          onRotateHostKey={server().kind === "local" ? rotateHostKey : undefined}
+          onRotateHostKey={serverRotatesHostKey(server()) ? rotateHostKey : undefined}
           onCreateInvite={createServerInvite}
           license={appPort().license}
+          companySignIn={appPort().auth}
+          ownerTransfer={
+            server().kind === "remote" &&
+            server().hosted !== true &&
+            hostedServersLoaded() &&
+            !hostedServerIds().has(server().id) &&
+            serverSupportsCapability(server(), OWNER_TRANSFER_CAPABILITY)
+              ? appPort().servers
+              : undefined
+          }
           onContactUs={() => void appPort().openExternal("hosted-server-contact")}
           onUpdateMember={updateServerMember}
           onRemoveMember={removeServerMember}
           onRevokeInvite={revokeServerInvite}
           onLeaveServer={leaveServer}
-          // Billing deletes a hosted server, so its owner does not remove it here.
-          onRemoveServer={hostedServersLoaded() && !hostedServerIds().has(server().id) ? leaveServer : undefined}
-          onOpenScreenRecordingSettings={() => appPort().openExternal("mac-screen-recording")}
-          onRecheckScreenRecording={recheckScreenRecording}
-          mcpServers={serverSettingsMcp()}
-          // Only for the computer whose runtimes this window holds: another host starts its servers
-          // with its own runtime, which this window has not read.
-          mcpToolRuntimeNote={holdsToolRuntimes(server()) ? mcpToolRuntimeNote(toolRuntimeStatuses().bun) : null}
-          mcpLoadError={serverSettingsMcpError()}
-          onMcpSectionShown={() => void refreshMcpServers()}
-          onRetryMcpServers={() => void refreshMcpServers()}
-          onSaveMcpServer={saveMcpServer}
-          onRemoveMcpServer={removeMcpServer}
-          onSetMcpServerEnabled={setMcpServerEnabled}
-          onTestMcpServer={testMcpServer}
-          mcpAddRequest={serverSettingsMcpAddRequest()}
-          onMcpAddRequestHandled={clearMcpAddRequest}
-          // A remote host with `sign-in-relay-v1` opens the page in this computer's browser. An older
-          // host's page shows here through the live view, which streams the active server only.
-          mcpSignInRequest={serverSettingsMcpSignInRequest()}
-          onMcpSignInRequestHandled={clearMcpSignInRequest}
-          mcpSignIn={
-            server().kind === "local" || remoteMcpSignIn(server())
-              ? {
-                  states: serverSettingsMcpSignIns(),
-                  remote:
-                    server().kind === "remote"
-                      ? {
-                          hostName: server().name,
-                          runtime: conversationPort().browser,
-                          clipboard: serverSupportsCapability(server(), "browser-view-clipboard"),
-                          pages: serverSettingsMcpSignInPages(),
-                          relay: serverSupportsCapability(server(), "sign-in-relay-v1")
-                            ? {
-                                pages: serverSettingsMcpSignInRelays(),
-                                open: openMcpSignInRelay,
-                                paste: pasteMcpSignInRelay,
-                              }
-                            : undefined,
-                        }
-                      : undefined,
-                  start: signInMcpServer,
-                  cancel: cancelMcpSignIn,
-                  signOut: signOutMcpServer,
-                  app: serverSupportsCapability(server(), "mcp-sign-in-app-v1")
-                    ? { load: mcpSignInApp, save: saveMcpSignInApp, remove: removeMcpSignInApp }
-                    : undefined,
-                }
+          onRemoveServer={
+            server().kind === "local" ||
+            server().thisComputer ||
+            (hostedServersLoaded() && !hostedServerIds().has(server().id))
+              ? leaveServer
               : undefined
           }
+          onOpenScreenRecordingSettings={() => appPort().openExternal("mac-screen-recording")}
+          onRecheckScreenRecording={recheckScreenRecording}
           storage={storageOptions(server())}
           providers={providerSettings(server())}
           onSwitchToManageProviders={
@@ -792,8 +1099,6 @@ function ServerSettings() {
               ? () => switchToManageProviders(server())
               : undefined
           }
-          // This computer, or a remote host with `hosted-sites-v1`. Every member lists; the host deletes
-          // only for an owner or admin.
           hostedSites={
             serverSupportsCapability(server(), "hosted-sites-v1")
               ? {
@@ -806,13 +1111,50 @@ function ServerSettings() {
           }
           hostUpdate={{}}
           hostTimezone={{}}
+          hostVoiceModel={{}}
+          geminiLiveKey={{}}
+          hostSignalHome={{}}
+          hostTurnLimits={{}}
+          hostAgentLimit={{}}
+          mediaApprovalCredits={{}}
+          googleApps={googleAppsOptions(server())}
+          hostPersonality={{}}
+          hostSharedInstructions={{}}
           hostMemoryLimit={{}}
           memoryReview={{}}
+          skillLearning={{}}
+          browsingMemory={{}}
           hostPromptCacheTtl={{}}
-          agentAccess={{ listAgents: () => appPort().agent.listAgents(server().id) }}
+          claudeUserSetup={{}}
+          promptSuggestions={{}}
+          backgroundCompaction={{}}
+          voiceAudio={{}}
+          compactionSizes={{}}
+          providerEnvironment={{}}
+          hostModelVisibility={{}}
+          hostDefaultProvider={{}}
+          agentAccess={{
+            listAgents: () => appPort().agent.listAgents(server().id),
+            folders: () => (server().id === activeServer()?.id ? sidebarLayout() : undefined),
+          }}
+          openbotMcp={appPort().agent}
+          linkServers={servers}
           serverAudit={{ listAgents: () => appPort().agent.listAgents(server().id) }}
+          agentDefaults={{
+            listAgents: () => listModelAgents(server().id),
+            models: {
+              calls: { ...appPort().agent, listAgents: listModelAgents },
+              get agentStatus() {
+                return providerSettings(server())?.agentStatus;
+              },
+              get customProviders() {
+                return providerSettings(server())?.customProviders;
+              },
+            },
+          }}
           initialSection={serverSettingsSection()}
-          // Any member imports into this computer or a remote host with `agent-import-v1`.
+          initialSectionRequest={serverSettingsOpenRequest()}
+          onSectionChange={setServerSettingsShownSection}
           agentImport={
             serverSupportsCapability(server(), "agent-import-v1")
               ? {
@@ -821,15 +1163,25 @@ function ServerSettings() {
                 }
               : undefined
           }
-          // Owners and admins move this computer's server, or a remote host with `instance-transfer-v1`.
           instanceTransfer={
             server().kind === "local"
-              ? { onSignIn: (provider) => void connection.connect(provider) }
+              ? {
+                  onSignIn: (provider) => void connection.connect(provider, "transfer"),
+                  history: true,
+                  fullCopy: true,
+                  copy: copyOptions(),
+                }
               : serverCanAdminister(server(), "instance-transfer-v1")
-                ? {}
+                ? // Only the transfer in parts carries the chat history; the full copy chooses each part.
+                  {
+                    history: serverCanAdminister(server(), "instance-transfer-chunks-v1"),
+                    fullCopy:
+                      serverCanAdminister(server(), "instance-transfer-chunks-v1") &&
+                      serverCanAdminister(server(), "instance-transfer-full-copy-v1"),
+                    copy: copyOptions(),
+                  }
                 : undefined
           }
-          // The feed listens on this computer, so a calendar app on another one cannot read it.
           routineFeed={
             server().kind === "local"
               ? { api: appPort().routineFeed, listAgents: () => appPort().agent.listAgents(server().id) }
@@ -840,14 +1192,24 @@ function ServerSettings() {
               ? { store: browserProfiles(), listAgents: () => appPort().agent.listAgents(server().id) }
               : undefined
           }
+          computerAccess={
+            server().kind === "remote" && serverSupportsCapability(server(), CLIENT_COMPUTER_CAPABILITY)
+              ? {
+                  calls: window.openbot.agent,
+                  onServersChanged: window.openbot.servers.onEvent,
+                  computerUse: serverSupportsCapability(server(), CLIENT_COMPUTER_USE_CAPABILITY),
+                }
+              : undefined
+          }
           vault={vault()}
+          crm={desktopCrmHost(server().id)}
+          email={desktopEmailHost(server().id)}
         />
       )}
     </Show>
   );
 }
 
-/** The account that starts a deletion gets its result event, as the scope is taken at the start. */
 function trackHostedSiteDelete(): (result: HostedSiteDeleteResult) => void {
   const analytics = desktopAnalytics.scope();
   return (result) =>
@@ -859,23 +1221,59 @@ function trackHostedSiteDelete(): (result: HostedSiteDeleteResult) => void {
     });
 }
 
-/**
- * Application settings, shown as a page of the window. The only overlay without a
- * `<Show>`: the settings own their open state and wait for the page placement.
- */
 function AppSettings(props: AccountProps) {
   const windowPage = useWindowPage();
   const platform = usePlatform();
   const auth = useAuth();
+  const accountDeletion = {
+    status: auth.getAccountDeletion,
+    schedule: auth.scheduleAccountDeletion,
+    cancel: auth.cancelAccountDeletion,
+  };
   const updates = useUpdates();
   const whatsNew = useWhatsNew();
-  const { servers, setAddServerOpen, setServerMuted, setServerNotificationLevel } = useServers();
+  const { servers, activeServer, setAddServerOpen, setServerMuted, setServerNotificationLevel } = useServers();
+  const { agentStatus, agentList, userHiddenAgentIds } = useAgents();
+  const { sidebarLayout, pinnedSidebarItems, folderPinnedSidebarItems } = useSidebar();
+  const { openServerSettings } = useServerSettings();
+  const [extensionSignInChanges, setExtensionSignInChanges] = createSignal(0);
+  onCleanup(appPort().auth.onExtensionSignInRequestsChanged(() => setExtensionSignInChanges((count) => count + 1)));
+  const agentDockSettings = createMemo(() => {
+    const server = activeServer();
+    return {
+      server: server ? { id: server.id, name: server.name } : null,
+      agents: sidebarAgentOrder(agentList(), {
+        layout: sidebarLayout(),
+        pinnedItems: pinnedSidebarItems(),
+        folderPinnedItems: folderPinnedSidebarItems(),
+        hiddenAgentIds: userHiddenAgentIds(),
+      }),
+      hiddenAgentIds: userHiddenAgentIds(),
+    };
+  });
+  const codexLiveAccess = () =>
+    activeServer()?.kind === "local" ? codexLiveAccessOf(agentStatus().providers) : undefined;
+  const { providerAccounts } = useProviders();
+  const liveVoiceAccount = () => {
+    const choose = providerAccounts()?.setLiveVoiceAccount;
+    const codex = agentStatus().providers?.find((row) => row.id === "codex");
+    if (!choose || !codex?.accounts) return undefined;
+    return {
+      accounts: codex.accounts,
+      accountId: codex.liveVoiceAccount ?? null,
+      defaultUsesKey: codex.apiKeyInUse === true,
+      choose,
+    };
+  };
   const {
     appSettingsOpen,
     notificationFocusRequest,
     setAppSettingsOpen,
     appSettingsTab,
+    appSettingsOpenRequest,
     hostedServerDeleteRequest,
+    mobileInstallRequest,
+    clearMobileInstallRequest,
     generalSettings,
     builtInDisplayGeometry,
     updateGeneralSettings,
@@ -884,21 +1282,27 @@ function AppSettings(props: AccountProps) {
     openNotificationSettings,
     preferencesLoadFailed,
     reloadPreferences,
+    telemetryOff,
+    setTelemetryOff,
   } = useSettings();
+  const appSettingsVisible = () => appSettingsOpen() && windowPage.settingsPlacement("personal") !== undefined;
   return (
     <Loading>
       <SettingsModal
-        // The settings show only as a page of the window, so they wait for the page.
-        open={appSettingsOpen() && windowPage.settingsPlacement("personal") !== undefined}
+        open={appSettingsVisible()}
         page={windowPage.settingsPlacement("personal")}
         value={generalSettings()}
         onValueChange={updateGeneralSettings}
         preferencesLoadFailed={preferencesLoadFailed()}
         onRetryPreferencesLoad={reloadPreferences}
+        telemetry={platform.landingPreview ? undefined : { off: telemetryOff(), setOff: setTelemetryOff }}
         appInfo={platform.appInfo()}
-        chatWindow={platform.chatWindow !== null}
+        chatWindow={platform.secondaryWindow}
         builtInDisplayGeometry={builtInDisplayGeometry()}
         servers={servers()}
+        activeServer={activeServer()}
+        followUpSettings={props.followUpSettings}
+        agentDock={agentDockSettings()}
         updateStatus={updates.status()}
         onUpdateAction={updates.runAction}
         onOpenWhatsNew={
@@ -912,28 +1316,44 @@ function AppSettings(props: AccountProps) {
         onCancelScheduledRestart={updates.cancelScheduledRestart}
         onRestartWhenIdle={updates.restartWhenIdle}
         onCancelIdleRestart={updates.cancelIdleRestart}
+        onRestartNow={updates.restartNow}
         account={props.account()}
         onUpdateAccountName={auth.updateAccountName}
         onUpdateAccountAvatar={auth.updateAccountAvatar}
+        onSetChatColor={auth.setChatColor}
         onCreateMobileConnect={auth.createMobileConnect}
         onCancelMobileConnect={auth.cancelMobileConnect}
         onGetMobileConnectLink={auth.getMobileConnectLink}
         onCreateMobileConnectLink={auth.createMobileConnectLink}
         onRevokeMobileConnectLink={auth.revokeMobileConnectLink}
-        onListMobileConnectedDevices={auth.listMobileConnectedDevices}
+        onListMobileConnectedDevices={() => auth.listMobileConnectedDevices(activeServer()?.id ?? LOCAL_SERVER_ID)}
         onRevokeMobileConnectedDevice={auth.revokeMobileConnectedDevice}
         onGetRemoteNetworkRoute={() => settingsPort().getRemoteNetworkRoute()}
         onSetRemoteNetworkRoute={(route) => settingsPort().setRemoteNetworkRoute({ route })}
         onListAccountSessions={auth.listAccountSessions}
         onRevokeAccountSession={auth.revokeAccountSession}
+        accountDeletion={platform.landingPreview ? undefined : accountDeletion}
         onSignOut={platform.landingPreview ? undefined : auth.logoutCentralAccount}
+        extensionSignIn={EXTENSION_SIGN_IN_SNOOZE_CALLS}
+        extensionSignInReloadKey={extensionSignInChanges()}
         billingApi={appPort().billing}
+        referralApi={appPort().referral}
         licenseApi={appPort().license}
+        creditsApi={appPort().credits}
+        onCreditsChange={windowPage.adoptCredits}
+        creditsChanges={windowPage.creditsChanges()}
+        onBuyCredits={(serverId) => windowPage.openCredits(serverId)}
         onContactUs={() => void appPort().openExternal("hosted-server-contact")}
         hostedServersApi={appPort().hostedServers}
         onAddHostedServer={() => {
           setAppSettingsOpen(false);
           setAddServerOpen(true, "settings_billing");
+        }}
+        codexLiveAccess={codexLiveAccess()}
+        liveVoiceAccount={liveVoiceAccount()}
+        onConnectCodex={() => {
+          setAppSettingsOpen(false);
+          openServerSettings(LOCAL_SERVER_ID, null, "providers");
         }}
         onTestNotification={sendTestNotification}
         onOpenNotificationSettings={openNotificationSettings}
@@ -942,31 +1362,40 @@ function AppSettings(props: AccountProps) {
         notificationFocusRequest={notificationFocusRequest()}
         restoreFocusTarget={appSettingsRestoreTarget()}
         openTab={appSettingsTab()}
+        openRequest={appSettingsOpenRequest()}
         hostedServerDeleteRequest={hostedServerDeleteRequest()}
+        mobileInstallRequest={mobileInstallRequest()}
+        onMobileInstallRequestHandled={clearMobileInstallRequest}
       />
     </Loading>
   );
 }
 
-/** Search across the agents, channels, conversations, routines and commands of the active server. */
-function GlobalMessageSearch() {
+function GlobalMessageSearch(props: { proactivity: boolean }) {
   const { agentList, userHiddenAgentIds } = useAgents();
-  const { sidebarLayout, pinnedSidebarItems } = useSidebar();
-  // In sidebar order, so that ⌘1-9 opens the agents the user put at the top.
+  const { sidebarLayout, pinnedSidebarItems, folderPinnedSidebarItems } = useSidebar();
   const agents = createMemo(() =>
     sidebarAgentOrder(agentList(), {
       layout: sidebarLayout(),
       pinnedItems: pinnedSidebarItems(),
+      folderPinnedItems: folderPinnedSidebarItems(),
       hiddenAgentIds: userHiddenAgentIds(),
     }),
   );
-  const { globalSearchOpen, searchGlobalMessages, setGlobalSearchVisibility, selectAgent, selectGlobalSearchMessage } =
-    useNavigation();
-  const sources = useGlobalSearchSources(globalSearchOpen);
+  const {
+    globalSearchOpen,
+    globalSearchOpenedByKeyboard,
+    searchGlobalMessages,
+    setGlobalSearchVisibility,
+    selectAgent,
+    selectGlobalSearchMessage,
+  } = useNavigation();
+  const sources = useGlobalSearchSources(globalSearchOpen, () => props.proactivity);
 
   return (
     <GlobalSearchOverlay
       open={globalSearchOpen()}
+      openedByKeyboard={globalSearchOpenedByKeyboard()}
       agents={agents()}
       channels={sources.channels()}
       routines={sources.routines()}
@@ -983,11 +1412,6 @@ function GlobalMessageSearch() {
   );
 }
 
-/**
- * The remote-desktop takeover. Keyed on the server so that connecting to a
- * different one rebuilds the viewer instead of repainting the previous
- * machine's last frame into it.
- */
 function RemoteDesktop() {
   const platform = usePlatform();
   const {
@@ -1004,29 +1428,42 @@ function RemoteDesktop() {
     selectRemoteDesktopDisplay,
   } = useRemoteDesktop();
 
+  const target = () => (platform.landingPreview ? undefined : remoteDesktopWorkspaceServer()?.id);
+  const viewerPlatform = () => platform.appInfo()?.platform ?? "darwin";
+  const actions = {
+    onHide: hideRemoteDesktopWorkspace,
+    onDisconnect: () => disconnectRemoteDesktopWorkspace(),
+    onRetry: retryRemoteDesktopWorkspace,
+    onSelectDisplay: selectRemoteDesktopDisplay,
+  };
+
+  function viewer(id: string) {
+    const initial = untrack(remoteDesktopWorkspaceServer);
+    if (!initial || initial.id !== id) return null;
+    const server = createMemo<ServerSummary>((last) => {
+      const current = remoteDesktopWorkspaceServer();
+      return current?.id === id ? current : (last ?? initial);
+    });
+    return (
+      <Loading>
+        <RemoteDesktopWorkspace
+          {...actions}
+          server={server()}
+          session={remoteDesktopWorkspaceSession()}
+          platform={viewerPlatform()}
+          visible={remoteDesktopWorkspaceVisible()}
+          connecting={id === remoteDesktopConnectingServerId()}
+          connectionErrorCode={remoteDesktopConnectionErrorCode()}
+          connectionError={remoteDesktopConnectionError()}
+          onViewerState={(state) => reportRemoteDesktopViewerFailed(state === "error")}
+        />
+      </Loading>
+    );
+  }
+
   return (
-    // Keyed by id: each server list update is a new object, and a new viewer frame cannot reuse the one-time grant.
-    <Show when={!platform.landingPreview && remoteDesktopWorkspaceServer()?.id} keyed>
-      <Show when={remoteDesktopWorkspaceServer()}>
-        {(server) => (
-          <Loading>
-            <RemoteDesktopWorkspace
-              visible={remoteDesktopWorkspaceVisible()}
-              platform={platform.appInfo()?.platform ?? "darwin"}
-              server={server()}
-              session={remoteDesktopWorkspaceSession()}
-              connecting={remoteDesktopConnectingServerId() === server().id}
-              connectionError={remoteDesktopConnectionError()}
-              connectionErrorCode={remoteDesktopConnectionErrorCode()}
-              onHide={hideRemoteDesktopWorkspace}
-              onViewerState={(state) => reportRemoteDesktopViewerFailed(state === "error")}
-              onDisconnect={() => disconnectRemoteDesktopWorkspace()}
-              onRetry={retryRemoteDesktopWorkspace}
-              onSelectDisplay={selectRemoteDesktopDisplay}
-            />
-          </Loading>
-        )}
-      </Show>
+    <Show keyed when={target()}>
+      {viewer}
     </Show>
   );
 }

@@ -1,10 +1,5 @@
-// One agent's memories: the standing notes it carries into every turn.
-//
-// `memoryId` is decoded by `pathIdentifier` on the first line of the parametric branch, before any
-// method is matched, so a malformed id is a 400 and not a 404. That ordering is the released
-// behaviour and the status-contract test pins it.
-
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import type { AgentMemory } from "@openbot/contracts/ipc";
 import {
   AGENT_MEMORIES_CAPABILITY,
   AGENT_MEMORIES_PAGE_ROUTE,
@@ -12,7 +7,15 @@ import {
   AGENT_MEMORY_INCLUSION_ROUTE,
   AGENT_MEMORY_SELECTION_PAGE_ROUTE,
 } from "@openbot/contracts/team-protocol/agent-memories-v1";
+import {
+  AGENT_MEMORY_ARCHIVE_CAPABILITY,
+  AGENT_MEMORY_ARCHIVE_ROUTE,
+  AGENT_MEMORY_ARCHIVED_PAGE_ROUTE,
+  AGENT_MEMORY_ARCHIVED_PAGE_SIZE,
+  AGENT_MEMORY_RESTORE_ROUTE,
+} from "@openbot/contracts/team-protocol/agent-memory-archive-v1";
 import { sourceText } from "@openbot/i18n/source";
+import { AgentMemorySelectionError } from "../../backend/agent-memory-store";
 import { parseSetAgentMemoryInclusion } from "../ipc/agent-inputs";
 import type { TeamApiAgents } from "./dependencies";
 import { HttpError } from "./http-error";
@@ -21,6 +24,10 @@ import { pathIdentifier, readJson, requireAgentLevel, stringField } from "./requ
 
 export interface AgentMemoryRouteDependencies {
   agents: Pick<TeamApiAgents, "listMemories" | "createMemory" | "updateMemory" | "deleteMemory" | "clearMemories">;
+}
+
+function releasedMemory({ site: _site, ...memory }: AgentMemory): Omit<AgentMemory, "site"> {
+  return memory;
 }
 
 export async function routeAgentMemories(
@@ -32,16 +39,18 @@ export async function routeAgentMemories(
 
   if (action === "memories") {
     if (method === "GET") {
-      return json(200, agents.listMemories(agentId));
+      return json(200, agents.listMemories(agentId).map(releasedMemory));
     }
     if (method === "POST") {
       const body = await readJson(request);
       return json(
         201,
-        agents.createMemory({
-          agentId,
-          text: stringField(body, "text", false, INPUT_LIMITS.agentMemoryText),
-        }),
+        releasedMemory(
+          agents.createMemory({
+            agentId,
+            text: stringField(body, "text", false, INPUT_LIMITS.agentMemoryText),
+          }),
+        ),
       );
     }
     if (method === "DELETE") {
@@ -56,11 +65,13 @@ export async function routeAgentMemories(
       const body = await readJson(request);
       return json(
         200,
-        agents.updateMemory({
-          agentId,
-          memoryId,
-          text: stringField(body, "text", false, INPUT_LIMITS.agentMemoryText),
-        }),
+        releasedMemory(
+          agents.updateMemory({
+            agentId,
+            memoryId,
+            text: stringField(body, "text", false, INPUT_LIMITS.agentMemoryText),
+          }),
+        ),
       );
     }
     if (method === "DELETE") {
@@ -72,7 +83,6 @@ export async function routeAgentMemories(
   return "unmatched";
 }
 
-/** A separate optional route keeps the released full-list response unchanged. */
 export async function routeAgentMemoryPage(
   context: TeamApiRequestContext,
   agents: Pick<TeamApiAgents, "listMemories" | "listAgents" | "getMemorySelection" | "setMemoryInclusion">,
@@ -122,9 +132,54 @@ export async function routeAgentMemoryPage(
     .listMemories(agentId)
     .filter((memory) => after === null || memory.id > after)
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
-  const memories = remaining.slice(0, AGENT_MEMORIES_PAGE_SIZE);
+  const memories = remaining.slice(0, AGENT_MEMORIES_PAGE_SIZE).map(releasedMemory);
   return json(200, {
     memories,
     nextCursor: remaining.length > memories.length ? (memories.at(-1)?.id ?? null) : null,
   });
+}
+
+export async function routeAgentMemoryArchive(
+  context: TeamApiRequestContext,
+  agents: Pick<TeamApiAgents, "listAgents" | "listArchivedMemories" | "archiveMemory" | "restoreMemory">,
+  hiddenAgentIds: ReadonlySet<string>,
+): Promise<RouteOutcome> {
+  const { method, url, capabilities, request, json } = context;
+  if (
+    method !== "POST" ||
+    ![AGENT_MEMORY_ARCHIVED_PAGE_ROUTE, AGENT_MEMORY_ARCHIVE_ROUTE, AGENT_MEMORY_RESTORE_ROUTE].includes(
+      url.pathname,
+    ) ||
+    !capabilities.has(AGENT_MEMORY_ARCHIVE_CAPABILITY)
+  )
+    return "unmatched";
+  const body = await readJson(request);
+  const agentId = stringField(body, "agentId");
+  if (hiddenAgentIds.has(agentId) || !agents.listAgents().some((agent) => agent.id === agentId))
+    throw new HttpError(404, sourceText("error.team.agentNotFound"));
+  if (url.pathname === AGENT_MEMORY_ARCHIVED_PAGE_ROUTE) {
+    const after = body.after === null ? null : stringField(body, "after");
+    const remaining = agents
+      .listArchivedMemories(agentId)
+      .filter((memory) => after === null || memory.id > after)
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    const memories = remaining.slice(0, AGENT_MEMORY_ARCHIVED_PAGE_SIZE);
+    return json(200, {
+      memories,
+      nextCursor: remaining.length > memories.length ? (memories.at(-1)?.id ?? null) : null,
+    });
+  }
+  requireAgentLevel(context, agentId, "manage");
+  const input = { agentId, memoryId: stringField(body, "memoryId") };
+  try {
+    if (url.pathname === AGENT_MEMORY_ARCHIVE_ROUTE) agents.archiveMemory(input);
+    else agents.restoreMemory(input);
+  } catch (error) {
+    if (error instanceof AgentMemorySelectionError) {
+      if (error.code === "missing") throw new HttpError(404, error.message);
+      if (error.code === "full") throw new HttpError(409, error.message);
+    }
+    throw error;
+  }
+  return json(200, {});
 }

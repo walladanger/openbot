@@ -1,15 +1,12 @@
 import type { UpdateStatus } from "@openbot/contracts/ipc";
 import { isUpdateActivePhase, isUpdateBusyPhase } from "@openbot/contracts/ipc";
-import { Button, Download, RefreshCw, Spinner } from "@openbot/ui";
-import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
+import { Button, Clock3, Download, RefreshCw, Spinner } from "@openbot/ui";
+import { createEffect, createMemo, createSignal, For, Match, Show, Switch, untrack } from "solid-js";
 import { createDigitRoll } from "../../digit-roll";
 import { useText } from "../../text";
 import { rendererDuration } from "../conversation/activity-timing";
+import { needsManualDownload, waitsForIdleInstall } from "../updates/update-status";
 
-// `--panel-close-dur` is a calc() on the island itself, so it cannot be read off
-// the document root the way `rendererDuration` reads a token. Sum the two tokens
-// it is built from; keep this in step with `--panel-close-dur` in
-// account-update-island.css.
 function islandCloseDuration(): number {
   return rendererDuration("--openbot-duration-slow", 200) + rendererDuration("--openbot-duration-normal", 160);
 }
@@ -17,7 +14,9 @@ function islandCloseDuration(): number {
 interface AccountUpdateIslandProps {
   updateStatus: UpdateStatus;
   errorMessage?: string | null;
-  onUpdateAction: () => Promise<void>;
+  onUpdateAction: (button: HTMLButtonElement) => Promise<void>;
+  onOpenUpdateSettings: (button: HTMLButtonElement) => void;
+  actionRef?: (button: HTMLButtonElement) => void;
 }
 
 interface UpdateProgressValueProps {
@@ -56,33 +55,41 @@ export function AccountUpdateIsland(props: AccountUpdateIslandProps) {
   const { t, errorMessage: formatErrorMessage } = useText();
   const [actionPending, setActionPending] = createSignal(false);
   const phase = () => props.updateStatus.phase;
+  const manualDownload = () => needsManualDownload(props.updateStatus);
+  const waiting = createMemo(() => waitsForIdleInstall(props.updateStatus));
   const errorMessage = createMemo(() => {
-    const message = props.errorMessage?.trim() || props.updateStatus.message?.trim();
+    const message = manualDownload()
+      ? props.updateStatus.message
+      : props.errorMessage?.trim() || props.updateStatus.message?.trim();
     return formatErrorMessage(message, t("account.update.failedRetry"));
   });
-  const failed = createMemo(() => Boolean(props.errorMessage) || phase() === "error");
-  // The island is a single nowrap line that ellipsizes, so it can only carry a failure short enough
-  // to read at a glance. A failed check found no update, which leaves it nothing to offer beyond a
-  // sentence it would cut in half - that belongs in the Updates settings, where the text wraps. A failed
-  // download or install keeps the island: an update is in play and the action that retries it is here.
+  const failed = createMemo(() => !waiting() && (Boolean(props.errorMessage) || phase() === "error"));
   const open = createMemo(
     () => isUpdateActivePhase(phase()) || (failed() && props.updateStatus.errorCode !== "check_failed"),
   );
   const downloading = createMemo(() => phase() === "downloading");
-  const busy = createMemo(() => actionPending() || isUpdateBusyPhase(phase()));
-  // Host-managed tenants watch the status but never act on it.
+  const busy = createMemo(() => !waiting() && (actionPending() || isUpdateBusyPhase(phase())));
   const managed = createMemo(() => props.updateStatus.managedByHost === true);
   const ready = createMemo(() => !failed() && (phase() === "ready" || phase() === "installing"));
+  const notInstalledMessage = createMemo(() =>
+    phase() === "ready" && !waiting() && !managed() && props.updateStatus.message?.trim()
+      ? formatErrorMessage(props.updateStatus.message, t("account.update.notInstalled"))
+      : undefined,
+  );
   const progress = createMemo(() => {
     const value = props.updateStatus.progress;
     return value === null ? null : Math.min(100, Math.max(0, Math.round(value)));
   });
   const actionLabel = createMemo(() => {
     if (managed()) return t("account.update.managedByHost");
+    if (waiting()) return t("account.update.details");
+    if (manualDownload()) return t("common.download");
     if (failed()) return t("common.retry");
     return ready() ? t("account.update.restart") : t("common.download");
   });
   const busyLabel = createMemo(() => {
+    if (waiting()) return actionLabel();
+    if (manualDownload()) return t("account.update.starting");
     if (actionPending() && failed()) return t("account.update.retrying");
     if (downloading() && progress() !== null) return null;
     if (phase() === "installing" || (actionPending() && ready())) return t("account.update.restarting");
@@ -90,12 +97,21 @@ export function AccountUpdateIsland(props: AccountUpdateIslandProps) {
   });
   const accessibleActionLabel = createMemo(() => {
     if (managed()) return t("account.update.managedByHostLabel");
+    if (waiting()) return t("account.update.detailsLabel");
+    if (manualDownload()) return t("update.required.download");
     if (actionPending() && failed()) return t("account.update.retryingLabel");
     const percent = progress();
     if (downloading() && percent !== null) return t("account.update.downloadingLabel", { percent });
     if (phase() === "installing" || (actionPending() && ready())) return t("account.update.restartingLabel");
     if (failed()) return t("account.update.retryLabel", { reason: errorMessage() });
+    const notInstalled = notInstalledMessage();
+    if (notInstalled) return t("account.update.retryLabel", { reason: notInstalled });
     return ready() ? t("account.update.restartLabel") : t("account.update.downloadLabel");
+  });
+
+  const readyText = createMemo(() => {
+    if (waiting()) return t("account.update.waiting");
+    return notInstalledMessage() ? t("account.update.notInstalled") : t("account.update.ready");
   });
 
   createEffect(
@@ -105,11 +121,6 @@ export function AccountUpdateIsland(props: AccountUpdateIslandProps) {
     },
   );
 
-  // Closed, the island is `opacity: 0` but still a composited layer carrying a
-  // 12px backdrop-filter and a spinner on an infinite `ui-spin`. That rotation
-  // invalidates the backdrop every frame, so an island nobody can see measured
-  // ~10% of a core, forever. Keep it out of the DOM instead, held only for as
-  // long as the slide-out needs it.
   const [present, setPresent] = createSignal(false);
   createEffect(
     () => open(),
@@ -129,11 +140,15 @@ export function AccountUpdateIsland(props: AccountUpdateIslandProps) {
     },
   );
 
-  async function runUpdateAction(): Promise<void> {
+  async function runUpdateAction(button: HTMLButtonElement): Promise<void> {
     if (!open() || busy() || managed()) return;
+    if (waiting()) {
+      props.onOpenUpdateSettings(button);
+      return;
+    }
     setActionPending(true);
     try {
-      await props.onUpdateAction();
+      await props.onUpdateAction(button);
     } finally {
       setActionPending(false);
     }
@@ -157,8 +172,12 @@ export function AccountUpdateIsland(props: AccountUpdateIslandProps) {
           <strong data-text="available" aria-hidden={ready() || failed() ? "true" : undefined}>
             {t("account.update.available")}
           </strong>
-          <strong data-text="ready" aria-hidden={ready() && !failed() ? undefined : "true"}>
-            {t("account.update.ready")}
+          <strong
+            data-text="ready"
+            aria-hidden={ready() && !failed() ? undefined : "true"}
+            title={notInstalledMessage()}
+          >
+            {readyText()}
           </strong>
           <strong data-text="error" aria-hidden={failed() ? undefined : "true"} title={errorMessage()}>
             {errorMessage()}
@@ -169,17 +188,25 @@ export function AccountUpdateIsland(props: AccountUpdateIslandProps) {
             type="button"
             size="xs"
             class="account-update-island__action"
+            ref={(element: HTMLButtonElement) => props.actionRef?.(element)}
             aria-label={accessibleActionLabel()}
             aria-busy={busy() ? "true" : undefined}
             disabled={!open() || busy() || managed()}
-            onClick={() => void runUpdateAction()}
+            onClick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
+              void runUpdateAction(event.currentTarget)
+            }
           >
             <span class="account-update-island__action-content">
               <span class="account-update-island__icon t-icon-swap" data-state={busy() ? "b" : "a"}>
                 <span class="t-icon" data-icon="a" aria-hidden="true">
-                  <Show when={failed() || ready()} fallback={<Download />}>
-                    <RefreshCw />
-                  </Show>
+                  <Switch fallback={<Download />}>
+                    <Match when={waiting()}>
+                      <Clock3 />
+                    </Match>
+                    <Match when={!manualDownload() && (failed() || ready())}>
+                      <RefreshCw />
+                    </Match>
+                  </Switch>
                 </span>
                 <span class="t-icon" data-icon="b" aria-hidden="true">
                   <Spinner size="sm" />

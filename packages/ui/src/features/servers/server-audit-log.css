@@ -1,14 +1,28 @@
 .server-audit-controls {
   display: flex;
+  max-width: 100%;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--openbot-space-2);
+}
+
+.server-audit-controls > :not(.server-settings-search) {
+  width: auto;
+  flex: none;
+}
+
+.server-audit-controls > .server-settings-search {
+  min-width: 0;
+  max-width: 188px;
+  flex: 1 1 8rem;
 }
 
 .server-audit-time {
   white-space: nowrap;
 }
 
-/* The words between keywords step back, so the keywords carry the line. */
 .server-audit-row .server-audit-title {
   color: var(--openbot-text-secondary);
   font-weight: var(--openbot-weight-regular);
@@ -19,7 +33,6 @@
   font-weight: var(--openbot-weight-medium);
 }
 
-/* The danger tone takes access away, success lets the member chat, warning gives full control. */
 .server-audit-key[data-level="none"] {
   color: var(--openbot-danger);
 }
@@ -41,7 +54,10 @@
   vertical-align: -2px;
 }
 
-/* The change mark at the start of the row: success adds, danger takes away, accent changes. */
+.server-audit-arrow svg:dir(rtl) {
+  transform: scaleX(-1);
+}
+
 .server-audit-mark {
   display: inline-flex;
   width: 32px;

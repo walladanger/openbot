@@ -47,8 +47,6 @@ export const messages = {
   "error.marketplace.linkInvalid": "Der Agentenlink ist ungültig.",
   "error.marketplace.changedSinceOpened":
     "Dieser Agent wurde geändert, nachdem du ihn geöffnet hast. Öffne den Link erneut, um die neue Version zu prüfen.",
-  "error.marketplace.skillNameConflict":
-    "Du hast bereits eine andere lokale Fähigkeit mit dem Namen „{name}“. Benenne sie um oder entferne sie und füge diesen Agenten erneut hinzu.",
   "error.marketplace.avatarInvalid": "Der Agentenavatar ist ungültig.",
   "error.marketplace.secretInName":
     "Entferne das Geheimnis oder die E-Mail-Adresse aus dem Namen, bevor du veröffentlichst.",
@@ -60,6 +58,16 @@ export const messages = {
     "Entferne das Geheimnis oder die E-Mail-Adresse aus der Routine „{name}“, bevor du veröffentlichst.",
   "error.marketplace.secretInSkill":
     "Entferne das Geheimnis oder die E-Mail-Adresse aus der Fähigkeit „{name}“, bevor du veröffentlichst.",
+  "error.marketplace.savedSecretInName":
+    "Ein Wort im Namen ist ein Passwort oder ein anderes Geheimnis, das OpenBot speichert, oder enthält eines. Ändere dieses Wort oder dieses Geheimnis und veröffentliche dann erneut.",
+  "error.marketplace.savedSecretInTitle":
+    "Ein Wort im Titel ist ein Passwort oder ein anderes Geheimnis, das OpenBot speichert, oder enthält eines. Ändere dieses Wort oder dieses Geheimnis und veröffentliche dann erneut.",
+  "error.marketplace.savedSecretInInstructions":
+    "Ein Wort in den Anweisungen ist ein Passwort oder ein anderes Geheimnis, das OpenBot speichert, oder enthält eines. Ändere dieses Wort oder dieses Geheimnis und veröffentliche dann erneut.",
+  "error.marketplace.savedSecretInRoutine":
+    "Ein Wort in der Routine „{name}“ ist ein Passwort oder ein anderes Geheimnis, das OpenBot speichert, oder enthält eines. Ändere dieses Wort oder dieses Geheimnis und veröffentliche dann erneut.",
+  "error.marketplace.savedSecretInSkill":
+    "Ein Wort in der Fähigkeit „{name}“ ist ein Passwort oder ein anderes Geheimnis, das OpenBot speichert, oder enthält eines. Ändere dieses Wort oder dieses Geheimnis und veröffentliche dann erneut.",
   "error.marketplace.catalogLoadFailed": "Der Marketplace konnte nicht geladen werden. Versuche es erneut.",
   "error.marketplace.templateUnreadable":
     "Dieser geteilte Agent konnte nicht gelesen werden. Sein Eigentümer hat ihn möglicherweise entfernt.",

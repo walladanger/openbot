@@ -1,25 +1,38 @@
-// Putting one Team API call on the wire, and reading what came back off it.
-//
-// HTTP uses the adapter for the negotiated protocol: V6 adds Cursor and Cline, V5 adds Gemini and
-// custom ACP agents, V4 adds OpenCode, V3 adds duplication, and V1 serves older hosts. The WebRTC
-// transport retains its released V2 framing.
-//
-// Nothing here knows a server exists. It takes a URL, a token and a protocol number, and it either
-// returns a decoded value or throws one of `remote-server-errors.ts`. Deciding what a throw means for
-// the user is `remote-server-connection-status.ts`; deciding which server to ask is the caller's.
-
 import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
-import type { TeamCurrentCapability } from "@openbot/contracts/team-protocol/current";
-import { teamHttpCodec } from "@openbot/contracts/team-protocol/http-codecs";
-import { teamSideRouteCodec } from "@openbot/contracts/team-protocol/side-routes";
+import { addAttachmentDimensions } from "@openbot/contracts/team-protocol/attachment-dimensions-v1";
+import { TEAM_CLIENT_KIND_HEADER } from "@openbot/contracts/team-protocol/client-kind-v1";
 import {
-  TEAM_APP_VERSION_HEADER,
-  TEAM_CAPABILITIES_HEADER,
-  TEAM_PROTOCOL_VERSION_HEADER,
-} from "@openbot/contracts/team-protocol/v1";
+  CONDITIONAL_READ_NOT_MODIFIED,
+  conditionalReadEntityTag,
+  conditionalReadRevisionFromEntityTag,
+} from "@openbot/contracts/team-protocol/conditional-read-v1";
+import { type TeamCurrentCapability, teamCapabilityHeaders } from "@openbot/contracts/team-protocol/current";
+import { teamHttpCodec } from "@openbot/contracts/team-protocol/http-codecs";
+import {
+  addPromptCloseReasons,
+  TEAM_PROMPT_CLOSE_REASON_CAPABILITY,
+} from "@openbot/contracts/team-protocol/prompt-close-reason-v1";
+import {
+  addPromptQuestionDetails,
+  TEAM_PROMPT_DETAIL_CAPABILITY,
+} from "@openbot/contracts/team-protocol/prompt-detail-v1";
+import { addReplySteps, TEAM_REPLY_STEPS_CAPABILITY } from "@openbot/contracts/team-protocol/reply-steps-v1";
+import { type TeamSideRouteOptions, teamSideRouteCodec } from "@openbot/contracts/team-protocol/side-routes";
+import { addSkillSuggestionNames, SKILL_LEARNING_CAPABILITY } from "@openbot/contracts/team-protocol/skill-learning-v1";
+import {
+  addUiBlockAdminActions,
+  TEAM_UI_BLOCK_ADMIN_ACTIONS_CAPABILITY,
+} from "@openbot/contracts/team-protocol/ui-block-admin-actions-v1";
+import { TEAM_APP_VERSION_HEADER, TEAM_PROTOCOL_VERSION_HEADER } from "@openbot/contracts/team-protocol/v1";
 import { decodeTeamProtocolV1CurrentHttpResponse } from "@openbot/contracts/team-protocol/v1-adapter";
 import { decodeTeamProtocolV2Json, type TeamProtocolV2Json } from "@openbot/contracts/team-protocol/v2";
+import { addVoiceRecordings } from "@openbot/contracts/team-protocol/voice-message-audio-v1";
 import { sourceText } from "@openbot/i18n/source";
+import {
+  type ConditionalReadCache,
+  conditionalReadBody,
+  startConditionalRead,
+} from "@openbot/team-client/conditional-read";
 import { startRemoteRequest } from "@openbot/team-client/sync-profile";
 import { Effect, Result, Schema } from "effect";
 import type { ResponseDecoder } from "./remote-host-decoding";
@@ -34,9 +47,11 @@ export interface RemoteJsonRequestOptions {
   protocol?: number | undefined;
   appVersion?: string | undefined;
   capabilities?: readonly TeamCurrentCapability[] | undefined;
+  queueWelcome?: boolean | undefined;
   preserveSemanticTags?: boolean | undefined;
   agentCreateModel?: boolean | undefined;
   timeoutMs?: number | undefined;
+  conditionalReads?: ConditionalReadCache | undefined;
 }
 
 export const requestJson = Effect.fn("RemoteHttp.requestJson")(function* <T>(
@@ -56,13 +71,25 @@ export const requestJson = Effect.fn("RemoteHttp.requestJson")(function* <T>(
     options.body === undefined
       ? undefined
       : sideRoute
-        ? JSON.stringify(sideRoute.request(path, options.body))
+        ? JSON.stringify(
+            sideRoute.request(path, options.body, {
+              channelIsolation: true,
+              channelPicture: true,
+              channelBrowser: true,
+              channelTaskRetry: true,
+              channelParallelLimit: true,
+              providerManyAccounts: true,
+              providerManyAccountsV2: true,
+            }),
+          )
         : codec.encodeRequest(method, path, options.body, {
             ...(options.preserveSemanticTags === undefined
               ? {}
               : { preserveSemanticTags: options.preserveSemanticTags }),
             ...(options.agentCreateModel === undefined ? {} : { agentCreateModel: options.agentCreateModel }),
           });
+  const conditional = startConditionalRead(options.conditionalReads, method, path, body ?? "");
+  const held = conditional?.held;
   const profile = yield* Effect.acquireRelease(
     Effect.sync(() => startRemoteRequest(method, path, body ?? "", "http")),
     (profile, exit) => Effect.sync(() => profile?.end(exit)),
@@ -75,57 +102,76 @@ export const requestJson = Effect.fn("RemoteHttp.requestJson")(function* <T>(
       headers: {
         Accept: "application/json",
         ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
-        ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+        ...(options.token ? { Authorization: `Bearer ${options.token}`, [TEAM_CLIENT_KIND_HEADER]: "desktop" } : {}),
         ...(options.protocol ? { [TEAM_PROTOCOL_VERSION_HEADER]: String(options.protocol) } : {}),
         ...(options.appVersion ? { [TEAM_APP_VERSION_HEADER]: options.appVersion } : {}),
-        ...(options.capabilities ? { [TEAM_CAPABILITIES_HEADER]: options.capabilities.join(",") } : {}),
+        ...(options.capabilities ? teamCapabilityHeaders(options.protocol, options.capabilities) : {}),
+        ...(held === undefined ? {} : { "If-None-Match": conditionalReadEntityTag(held.revision) }),
       },
       ...(body === undefined ? {} : { body }),
     },
     options.timeoutMs,
   );
-  // Only a development profile reads the body twice: the host sends no length for a JSON body.
   if (profile)
     profile.responded(
       yield* Effect.tryPromise(() => response.clone().arrayBuffer()).pipe(
         Effect.match({ onFailure: () => 0, onSuccess: (buffer) => buffer.byteLength }),
       ),
     );
-  let value: unknown;
-  if (response.status !== 204) {
+  const unchanged =
+    response.status === CONDITIONAL_READ_NOT_MODIFIED && held !== undefined ? conditionalReadBody(held) : undefined;
+  if (response.status === CONDITIONAL_READ_NOT_MODIFIED && unchanged === undefined)
+    return yield* Effect.fail(new RemoteProtocolError("protocol_error", sourceText("error.remote.invalidData"), null));
+  const status = unchanged === undefined ? response.status : 200;
+  const ok = unchanged !== undefined || response.ok;
+  let value: unknown = unchanged;
+  if (unchanged === undefined && response.status !== 204) {
     const decoded = yield* Effect.result(
       Effect.tryPromise({
         try: () => response.json(),
         catch: (cause) =>
-          new RemoteProtocolError("protocol_error", sourceText("error.remote.invalidData"), null, { cause }),
+          isJsonContentType(response.headers.get("content-type"))
+            ? new RemoteProtocolError("protocol_error", sourceText("error.remote.invalidData"), null, { cause })
+            : new RemoteTransportError({ cause: new TypeError("The reply did not come from the host.", { cause }) }),
       }),
     );
     if (Result.isFailure(decoded)) {
       if (response.ok) return yield* Effect.fail(decoded.failure);
     } else value = decoded.success;
+    if (conditional && response.status === 200) {
+      const raw = value;
+      const revision = conditionalReadRevisionFromEntityTag(response.headers.get("etag"));
+      const stored = revision === null ? null : Result.try(() => decodeTeamProtocolV2Json(raw));
+      if (revision !== null && stored && Result.isSuccess(stored))
+        conditional.cache.store(conditional.key, revision, stored.success);
+      else conditional.cache.forget(conditional.key);
+    }
   }
   if (value !== undefined) {
     const input = value;
     value = yield* Effect.try({
       try: () =>
-        sideRoute
-          ? sideRoute.response(path, response.status, input, {
-              historyExtent: true,
-              channelAttention: true,
-              agentTaskUiBlocks: true,
-            })
-          : codec.decodeResponse(method, path, response.status, input),
+        decodeRemoteBody(
+          method,
+          path,
+          status,
+          input,
+          options.protocol,
+          options.capabilities,
+          (body) => body,
+          options.queueWelcome,
+        ),
       catch: (cause) =>
         new RemoteProtocolError("protocol_error", sourceText("error.remote.unsafeData"), null, { cause }),
     });
   }
-  if (!response.ok) {
+  if (!ok) {
     const message =
       isDynamicRecord(value) && isString(value.error)
         ? value.error
-        : sourceText("error.remote.requestFailedStatus", { status: response.status });
+        : sourceText("error.remote.requestFailedStatus", { status });
     const code = isDynamicRecord(value) && isString(value.code) ? value.code : null;
-    return yield* Effect.fail(new RemoteRequestError(response.status, message, code));
+    return yield* Effect.fail(new RemoteRequestError(status, message, code));
   }
   return yield* Effect.try({
     try: () => decoder(value),
@@ -133,12 +179,64 @@ export const requestJson = Effect.fn("RemoteHttp.requestJson")(function* <T>(
   });
 }, Effect.scoped);
 
+const SIDE_ROUTE_RESPONSE_OPTIONS: TeamSideRouteOptions = {
+  historyExtent: true,
+  channelAttention: true,
+  routineCards: true,
+  agentTaskUiBlocks: true,
+  promptMultiSelect: true,
+  channelIsolation: true,
+  channelPicture: true,
+  channelBrowser: true,
+  channelTaskRetry: true,
+  channelParallelLimit: true,
+  channelSeenSubtasks: true,
+  channelTaskWaits: true,
+  channelTaskWaitsV2: true,
+  channelTaskWaitsV3: true,
+  channelTaskStarts: true,
+  mcpManyServers: true,
+  providerManyAccounts: true,
+  providerManyAccountsV2: true,
+  providerAccountUsage: "receive",
+  routineResultsWhatsApp: true,
+  storageWorkflowFiles: true,
+};
+
+export function decodeRemoteBody<T>(
+  method: string,
+  path: string,
+  status: number,
+  input: unknown,
+  protocol: number | undefined,
+  capabilities: readonly TeamCurrentCapability[] | undefined,
+  decoder: ResponseDecoder<T>,
+  queueWelcome = false,
+): T {
+  const sideRoute = teamSideRouteCodec(path);
+  const decoded = sideRoute
+    ? sideRoute.response(path, status, input, SIDE_ROUTE_RESPONSE_OPTIONS)
+    : teamHttpCodec(protocol).decodeResponse(method, path, status, input, queueWelcome);
+  if (capabilities?.includes(SKILL_LEARNING_CAPABILITY)) addSkillSuggestionNames(decoded, input);
+  if (capabilities?.includes(TEAM_PROMPT_DETAIL_CAPABILITY)) addPromptQuestionDetails(decoded, input);
+  if (capabilities?.includes(TEAM_PROMPT_CLOSE_REASON_CAPABILITY)) addPromptCloseReasons(decoded, input);
+  if (capabilities?.includes(TEAM_UI_BLOCK_ADMIN_ACTIONS_CAPABILITY)) addUiBlockAdminActions(decoded, input);
+  if (capabilities?.includes(TEAM_REPLY_STEPS_CAPABILITY)) addReplySteps(decoded, input);
+  addVoiceRecordings(decoded, input);
+  addAttachmentDimensions(decoded, input);
+  return decoder(decoded);
+}
+
+function isJsonContentType(contentType: string | null | undefined): boolean {
+  const mimeType = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+  return mimeType === "application/json" || mimeType?.endsWith("+json") === true;
+}
+
 export function webRtcRequestBody(
   body: RequestInit["body"],
   contentType: string | undefined,
 ): RequestInit["body"] | TeamProtocolV2Json {
-  const mimeType = contentType?.split(";", 1)[0]?.trim().toLowerCase();
-  if (!body || (mimeType !== "application/json" && !mimeType?.endsWith("+json"))) return body;
+  if (!body || !isJsonContentType(contentType)) return body;
   let text: string;
   if (isString(body)) text = body;
   else if (body instanceof ArrayBuffer) text = new TextDecoder().decode(body);
@@ -152,10 +250,6 @@ export function webRtcRequestBody(
   }
 }
 
-// The `!response.ok` half of a raw fetch, split out so the authenticated fetch in the manager and
-// `requestJson` above agree on what a failing host response means. A host that answers with a JSON
-// error envelope produces a `RemoteRequestError` carrying its own message and code; a host that
-// claims JSON and does not send it is a protocol failure, not a request failure.
 export const throwRemoteResponseError = Effect.fn("RemoteHttp.responseError")(function* (
   response: Response,
   method: string,

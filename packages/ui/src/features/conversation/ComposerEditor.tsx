@@ -1,11 +1,15 @@
 import { rankAgentMentions } from "@openbot/contracts/agent-mention-rank";
-import { attachmentReferenceIds } from "@openbot/contracts/attachment-references";
-import { EVERYONE_MENTION, serializeChatTagReference } from "@openbot/contracts/chat-tag-references";
+import { attachmentReferenceIds, expandAttachmentReferences } from "@openbot/contracts/attachment-references";
+import {
+  EVERYONE_MENTION,
+  expandChatTagReferences,
+  serializeChatTagReference,
+} from "@openbot/contracts/chat-tag-references";
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import type { DraftAttachment } from "@openbot/contracts/ipc";
-import { Badge, Blocks, Listbox, Puzzle, UsersRound } from "@openbot/ui";
+import { AppWindow, ArrowRightToLine, Badge, Blocks, Button, Listbox, Puzzle, Split, UsersRound } from "@openbot/ui";
 import { usesTouchLayout } from "@openbot/ui/utils";
-import { Dynamic, Portal } from "@solidjs/web";
+import { Dynamic, type JSX, Portal } from "@solidjs/web";
 import {
   createEffect,
   createMemo,
@@ -17,10 +21,20 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { createScrollFades } from "../../components/createScrollFades";
-import type { ComposerAgent, ComposerMcpServer, ComposerSkill } from "../../data";
+import { normalizedSearchText, snippetAround } from "../../components/global-search-text";
+import { plainTextDirectionOverride } from "../../content-direction";
+import type {
+  ComposerAgent,
+  ComposerApp,
+  ComposerBrowserTab,
+  ComposerMcpServer,
+  ComposerSkill,
+  ComposerThread,
+  ComposerThreadMessageMatch,
+} from "../../data";
 import { useText } from "../../text";
 import { AgentAvatar } from "../agents/AgentAvatar";
+import { PluginIcon } from "../marketplace/PluginIcon";
 import { AnchoredTooltip } from "./AnchoredTooltip";
 import { AttachmentReferenceVisual } from "./AttachmentReference";
 import {
@@ -29,9 +43,12 @@ import {
   type ComposerSelection,
   editorText,
   editorTextOffset,
+  indentListItems,
   insertLineBreak,
   insertPlainText,
+  isEditCommandRunning,
   mentionTokenAtCaretBoundary,
+  moveRangeOutOfText,
   placeCaretAtChildOffset,
   placeCaretAtEnd,
   placeSerializedCaret,
@@ -43,14 +60,17 @@ import {
 } from "./composer-dom";
 import { shouldRestoreComposerFocus } from "./composer-focus";
 import {
+  appMatchRank,
   measurePickerFrame,
   type PickerFrame,
   type PickerOption,
+  type PickerSection,
   pickerOptionBadge,
   pickerOptionDescription,
   pickerOptionKey,
   pickerOptionName,
   pickerOptionText,
+  referenceMatches,
   skillMatchRank,
 } from "./composer-picker";
 import {
@@ -60,78 +80,66 @@ import {
   createMentionToken,
   createQuoteToken,
   createSkillToken,
+  createTabToken,
+  createThreadToken,
+  type EditorTagSources,
   MENTION_PATTERN,
   renderEditorValue,
   syncAttachmentTokens,
   syncMcpTokens,
+  syncReferenceTokens,
   syncSkillTokens,
   truncateComposerValue,
 } from "./composer-tokens";
-import { isSendShortcutKey, type SendShortcut } from "./send-shortcut";
+import { matchParts, trackEnteringPickerRows, trackPickerScrollFades } from "./mention-picker-motion";
+import { type SendShortcut, submitsOnEnter } from "./send-shortcut";
+
+type PendingPaste = Promise<ComposerPasteResult | undefined> | undefined;
+type PasteHandler<Payload> = (payload: Payload, selection: ComposerSelection) => PendingPaste;
 
 interface ComposerEditorProps {
   agentId: string | undefined;
   agents: ComposerAgent[];
   skills?: ComposerSkill[] | undefined;
-  /** The host's MCP servers, offered by the same `$` the skills answer. */
   mcpServers?: ComposerMcpServer[] | undefined;
+  apps?: ComposerApp[] | undefined;
+  onConnectApp?: ((appId: string) => void) | undefined;
   attachments?: DraftAttachment[] | undefined;
+  browserTabs?: ComposerBrowserTab[] | undefined;
+  threads?: ComposerThread[] | undefined;
+  onSearchThreads?: ((query: string) => Promise<ComposerThreadMessageMatch[]>) | undefined;
+  onOpenTag?: ((kind: "tab" | "thread", id: string) => void) | undefined;
   value: string;
   placeholder: string;
+  suggestion?: string | null | undefined;
+  onDismissSuggestion?: (() => void) | undefined;
   ariaLabel: string;
   disabled: boolean;
-  /** `compact` is one short line, as in the floating composer over a browser page. */
   size?: "default" | "compact";
   focusRequest?: number | undefined;
-  /** Raised by one to open the skill picker at the caret, as a typed `$` does. */
   skillPickerRequest?: number;
-  /** A new id puts a quote chip for the text at the caret, or at the end when the caret is unknown. */
   quoteRequest?: QuoteRequest | undefined;
-  /** Opens the passage that a quote chip in the draft points to. */
   onOpenQuote?: ((messageId: string, text: string) => void) | undefined;
-  /** The last skill list request failed, so an empty picker says so instead of "no skills". */
   skillsLoadFailed?: boolean | undefined;
   onValueChange: (value: string) => void;
   onSubmit: () => void;
-  /** Tab sends the message into the agent's running turn. Absent, Tab moves the focus as usual. */
   onSteer?: (() => void) | undefined;
-  /**
-   * Which chord sends the message. Enter keeps the current behavior; the platform modifier with
-   * Enter sends and plain Enter adds a line. The renderer resolves the platform and passes it.
-   */
   sendShortcut?: SendShortcut | undefined;
   onOpenAttachment?: ((attachment: DraftAttachment) => void) | undefined;
-  /** Receives pasted files. Without it, a file paste does nothing here; the desktop preload imports it. */
-  onPasteFiles?:
-    | ((files: File[], selection: ComposerSelection) => undefined | Promise<ComposerPasteResult | undefined>)
-    | undefined;
-  onPasteAttachments?: (
-    clipboard: DataTransfer,
-    selection: ComposerSelection,
-  ) => Promise<ComposerPasteResult | undefined> | undefined;
-  /**
-   * Writes a copy or cut that includes attachments. Other selections use the native copy. After a cut
-   * removed the selection, `remaining` is the value that stays, so the draft can let go of the files
-   * that the cut moved.
-   */
+  onPasteFiles?: ((files: File[], selection: ComposerSelection, text?: string) => PendingPaste) | undefined;
+  onPasteAttachments?: PasteHandler<DataTransfer>;
   onCopyAttachments?: (
     clipboard: DataTransfer,
     text: string,
     attachments: DraftAttachment[],
     remaining: string | undefined,
   ) => void;
-  /** Offers `@everyone` in the mention picker, which a channel reads as a message to each member. */
   everyoneMention?: boolean | undefined;
-  /** Told when the mention picker opens or closes, so the queue panel can give up the same space. */
-  onPickerOpenChange?: (open: boolean) => void;
-  /**
-   * The words heard so far while the user dictates. `final` is set while the recording turns into
-   * the final text. See `dictationWords` for how they show.
-   */
   dictation?: { text: string; final: boolean };
 }
 
-export type { ComposerPasteResult, ComposerSelection } from "./composer-dom";
+export { insertAtSelection, insertPastedText } from "./composer-dom";
+export type { ComposerPasteResult, ComposerSelection };
 
 export interface QuoteRequest {
   id: number;
@@ -147,6 +155,62 @@ interface MentionContext {
 }
 
 const DICTATION_INTERIM_WORDS = 2;
+const EMPTY_TABS: ComposerBrowserTab[] = [];
+const EMPTY_THREADS: ComposerThread[] = [];
+const THREAD_SEARCH_MIN_QUERY = 3;
+const THREAD_SEARCH_DELAY_MS = 150;
+const THREAD_SEARCH_ROWS = 5;
+const APP_ROWS = 3;
+const PASTED_TEXT_FILE_NAME = "pasted-text.txt";
+const OFFICE_CLIPBOARD_HTML_MARKER = "urn:schemas-microsoft-com:office";
+
+const PICKER_EXIT_FALLBACK_MS = 300;
+
+function sameReferenceIds(previous: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
+  if (previous.size !== next.size) return false;
+  for (const id of previous) if (!next.has(id)) return false;
+  return true;
+}
+
+function isOfficeTextPaste(clipboard: DataTransfer, files: File[]): boolean {
+  return (
+    files.every((file) => file.type.startsWith("image/")) &&
+    clipboard.getData("text/plain").trim().length > 0 &&
+    clipboard.getData("text/html").includes(OFFICE_CLIPBOARD_HTML_MARKER)
+  );
+}
+
+function leavePicker(picker: HTMLElement, parent: HTMLElement): void {
+  if (!parent.isConnected || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const copy = picker.cloneNode(true);
+  if (!(copy instanceof HTMLElement)) return;
+  const scrollTop = picker.querySelector(".mention-picker-list")?.scrollTop ?? 0;
+  copy.dataset.leaving = "";
+  copy.inert = true;
+  copy.setAttribute("aria-hidden", "true");
+  for (const element of copy.querySelectorAll("[id]"))
+    if (!(element instanceof SVGElement)) element.removeAttribute("id");
+  parent.append(copy);
+  const list = copy.querySelector(".mention-picker-list");
+  if (list) list.scrollTop = scrollTop;
+  const remove = () => copy.remove();
+  copy.addEventListener("animationend", (event) => {
+    if (event.target === copy) remove();
+  });
+  window.setTimeout(remove, PICKER_EXIT_FALLBACK_MS);
+}
+
+function PickerExit(props: { picker: () => HTMLElement | undefined }): JSX.Element {
+  let parent: HTMLElement | null = null;
+  queueMicrotask(() => {
+    parent = props.picker()?.parentElement ?? null;
+  });
+  onCleanup(() => {
+    const picker = props.picker();
+    if (picker && parent) leavePicker(picker, parent);
+  });
+  return undefined;
+}
 
 export function expandComposerMentions(value: string): string {
   return value.replace(MENTION_PATTERN, (match, name: string, target: string) => {
@@ -156,21 +220,20 @@ export function expandComposerMentions(value: string): string {
 }
 
 export function ComposerEditor(props: ComposerEditorProps) {
-  const { t, format } = useText();
+  const { t, format, sourceText, resolve } = useText();
+  const tokenText = createMemo(resolve);
   const [mention, setMention] = createSignal<MentionContext | null>(null);
   const [activeOption, setActiveOption] = createSignal(0);
-  /* Where the `$` that the add menu wrote starts, so that picker can say why it is empty. */
   const [requestedMentionStart, setRequestedMentionStart] = createSignal<number | null>(null);
   const [attachmentTooltip, setAttachmentTooltip] = createSignal<{
     anchor: HTMLElement;
     content: string;
   } | null>(null);
   const attachmentTooltipId = `composer-file-tooltip-${createUniqueId()}`;
-  /*
-   * Measured again on every keystroke, and almost always the same two values. Without this
-   * comparison each measurement is a new object, which moves the picker to a new portal and
-   * replays its entrance animation: the panel appears to jump for each character typed.
-   */
+  const pickerListId = `composer-picker-${createUniqueId()}`;
+  const suggestionId = `composer-suggestion-${createUniqueId()}`;
+  const pickerOptionId = (option: PickerOption) =>
+    `${pickerListId}-${encodeURIComponent(JSON.stringify(pickerOptionKey(option)))}`;
   const [pickerFrame, setPickerFrame] = createSignal<PickerFrame>(
     { mount: undefined, bottom: 0 },
     { equals: (previous, next) => previous.mount === next.mount && previous.bottom === next.bottom },
@@ -195,15 +258,26 @@ export function ComposerEditor(props: ComposerEditorProps) {
     );
   });
   const usableSkills = createMemo(() =>
-    (props.skills ?? []).filter((skill) => skill.state !== "needs-repair" && skill.enabled !== false),
+    (props.skills ?? []).filter(
+      (skill) => skill.state !== "needs-repair" && skill.enabled !== false && skill.problem === undefined,
+    ),
   );
+  const skillProblems = createMemo(() => {
+    const context = mention();
+    if (context?.trigger !== "$") return [];
+    const query = context.query.trim().toLocaleLowerCase();
+    return (props.skills ?? []).flatMap(({ problem, ...skill }) =>
+      problem !== undefined && skill.enabled !== false && skillMatchRank(skill, query) !== null
+        ? [{ name: skill.name, problem }]
+        : [],
+    );
+  });
   const matchingSkills = createMemo(() => {
     const query = mention()?.query.trim().toLocaleLowerCase() ?? "";
     const ranked = usableSkills().flatMap((skill) => {
       const rank = skillMatchRank(skill, query);
       return rank === null ? [] : [{ skill, rank }];
     });
-    // Array sort is stable, so skills of one rank keep the host's order.
     ranked.sort((left, right) => left.rank - right.rank);
     const nameCounts = new Map<string, number>();
     for (const { skill } of ranked) {
@@ -221,66 +295,183 @@ export function ComposerEditor(props: ComposerEditorProps) {
       (server) => server.enabled && (!query || server.name.toLocaleLowerCase().includes(query)),
     );
   });
-  const matchingOptions = createMemo<PickerOption[]>(() => {
+  const matchingApps = createMemo(() => {
+    const query = mention()?.query.trim().toLocaleLowerCase() ?? "";
+    if (!query || !props.onConnectApp) return [];
+    const ranked = (props.apps ?? []).flatMap((app) => {
+      const rank = appMatchRank(app, query);
+      return rank === null ? [] : [{ app, rank }];
+    });
+    ranked.sort((left, right) => left.rank - right.rank);
+    return ranked.slice(0, APP_ROWS).map(({ app }) => app);
+  });
+  const browserTabs = () => props.browserTabs ?? EMPTY_TABS;
+  const threads = () => props.threads ?? EMPTY_THREADS;
+  const references = createMemo(
+    () => ({
+      tabIds: new Set(browserTabs().map((tab) => tab.id)),
+      threadIds: new Set(threads().map((thread) => thread.id)),
+    }),
+    {
+      equals: (previous, next) =>
+        sameReferenceIds(previous.tabIds, next.tabIds) && sameReferenceIds(previous.threadIds, next.threadIds),
+    },
+  );
+  const matchingTabs = createMemo(() => {
+    const query = mention()?.query.trim().toLocaleLowerCase() ?? "";
+    return browserTabs().filter((tab) => referenceMatches({ tab }, query));
+  });
+  const matchingThreads = createMemo(() => {
+    const query = mention()?.query.trim().toLocaleLowerCase() ?? "";
+    return threads().filter((thread) => referenceMatches({ thread }, query));
+  });
+  const threadSearchQuery = createMemo(() => {
+    const context = mention();
+    const query = context?.trigger === "@" ? context.query.trim() : "";
+    return query.length >= THREAD_SEARCH_MIN_QUERY ? query : "";
+  });
+  const [threadMessageMatches, setThreadMessageMatches] = createSignal<ComposerThreadMessageMatch[]>([]);
+  let threadSearchRequest = 0;
+  const hasListedThreads = createMemo(() => threads().length > 0);
+  createEffect(
+    () => ({ query: threadSearchQuery(), search: props.onSearchThreads, listed: hasListedThreads() }),
+    ({ query, search, listed }) => {
+      const request = ++threadSearchRequest;
+      if (!query || !search || !listed) {
+        setThreadMessageMatches([]);
+        return;
+      }
+      const timer = setTimeout(() => {
+        search(query).then(
+          (matches) => {
+            if (request === threadSearchRequest) setThreadMessageMatches(matches);
+          },
+          () => {
+            if (request === threadSearchRequest) setThreadMessageMatches([]);
+          },
+        );
+      }, THREAD_SEARCH_DELAY_MS);
+      return () => clearTimeout(timer);
+    },
+  );
+  const matchingThreadMessages = createMemo(() => {
+    const query = threadSearchQuery();
+    const needle = normalizedSearchText(query);
+    if (!needle) return [];
+    const titled = new Set(matchingThreads().map((thread) => thread.id));
+    const listed = new Map(threads().map((thread) => [thread.id, thread]));
+    const rows: { thread: ComposerThread; snippet: string }[] = [];
+    for (const match of threadMessageMatches()) {
+      if (rows.length === THREAD_SEARCH_ROWS) break;
+      const thread = listed.get(match.threadId);
+      if (!thread || titled.has(thread.id) || rows.some((row) => row.thread.id === thread.id)) continue;
+      const text = threadMessagePreview(match.body);
+      if (!normalizedSearchText(text).includes(needle)) continue;
+      rows.push({ thread, snippet: snippetAround(text, query) });
+    }
+    return rows;
+  });
+  const pickerSections = createMemo<PickerSection[]>(() => {
     const trigger = mention()?.trigger;
-    /* Skills first: a skill is what the user writes with, and a server is what one of them reaches. */
     if (trigger === "$")
       return [
-        ...matchingSkills().map((match) => ({ type: "skill" as const, ...match })),
-        ...matchingMcpServers().map((server) => ({ type: "mcp" as const, server })),
-      ];
+        {
+          id: "skills",
+          title: null,
+          options: [
+            ...matchingSkills().map((match) => ({ type: "skill" as const, ...match })),
+            ...matchingMcpServers().map((server) => ({ type: "mcp" as const, server })),
+          ],
+        },
+      ].filter((section) => section.options.length > 0);
     if (trigger !== "@") return [];
-    return [
-      ...matchingAgents().map((agent) => ({ type: "agent" as const, agent })),
-      ...(matchesEveryone() ? [{ type: "everyone" as const }] : []),
-      ...matchingAttachments().map((attachment) => ({
-        type: "attachment" as const,
-        attachment,
-      })),
+    const sections: PickerSection[] = [
+      {
+        id: "agents",
+        title: "composer.picker.section.agents",
+        options: [
+          ...matchingAgents().map((agent) => ({ type: "agent" as const, agent })),
+          ...(matchesEveryone() ? [{ type: "everyone" as const }] : []),
+        ],
+      },
+      {
+        id: "files",
+        title: "composer.picker.section.files",
+        options: matchingAttachments().map((attachment) => ({ type: "attachment" as const, attachment })),
+      },
+      {
+        id: "tabs",
+        title: "composer.picker.section.tabs",
+        options: matchingTabs().map((tab) => ({ type: "tab" as const, tab })),
+      },
+      {
+        id: "threads",
+        title: "composer.picker.section.threads",
+        options: matchingThreads().map((thread) => ({ type: "thread" as const, thread })),
+      },
+      {
+        id: "messages",
+        title: "composer.picker.section.messages",
+        options: matchingThreadMessages().map((row) => ({ type: "thread" as const, ...row })),
+      },
+      {
+        id: "apps",
+        title: "marketplace.tab.apps",
+        options: matchingApps().map((app) => ({ type: "app" as const, app })),
+      },
     ];
+    return sections.filter((section) => section.options.length > 0);
   });
+  const titledSections = () => (pickerSections().length > 1 ? pickerSections().length : 0);
+  const matchingOptions = createMemo(() => pickerSections().flatMap((section) => section.options));
   const activePickerValue = createMemo(() => {
     const option = matchingOptions()[activeOption()];
     return option ? new Set([pickerOptionKey(option)]) : new Set<string>();
   });
-  /*
-   * A `$` with no match says why only when the user asked for skills: after the add menu, or a
-   * bare `$`. A price such as "$5" in a sentence keeps the picker closed.
-   */
   const pickerStatus = createMemo(() => {
     const context = mention();
-    if (context?.trigger !== "$" || matchingOptions().length > 0) return null;
+    if (context?.trigger !== "$" || matchingOptions().length > 0 || skillProblems().length > 0) return null;
     if (requestedMentionStart() !== context.start && context.query.trim()) return null;
     if (usableSkills().length === 0)
       return t(props.skillsLoadFailed ? "composer.picker.skillsLoadFailed" : "composer.picker.noSkills");
     return t("composer.picker.noSkillMatch", { query: context.query.trim() });
   });
-  const pickerOpen = createMemo(() => mention() !== null && (matchingOptions().length > 0 || pickerStatus() !== null));
-  createEffect(
-    () => pickerOpen(),
-    (open) => {
-      props.onPickerOpenChange?.(open);
-    },
+  const pickerOpen = createMemo(
+    () => mention() !== null && (matchingOptions().length > 0 || pickerStatus() !== null || skillProblems().length > 0),
   );
-  const pickerOptionElements = new Map<string, HTMLElement>();
-  const pickerFades = createScrollFades();
-  onCleanup(pickerFades.stop);
-  // The list has no scrollbar, so the fade is the only sign that more options wait below it.
-  createEffect(
-    () => matchingOptions().length,
-    () => pickerFades.remeasure(),
-  );
+  const activePickerOptionId = createMemo(() => {
+    if (!pickerOpen() || pickerStatus() !== null) return undefined;
+    const option = matchingOptions()[activeOption()];
+    return option ? pickerOptionId(option) : undefined;
+  });
+  const pickerQuery = () => mention()?.query.trim() ?? "";
+  const descriptionMatchQuery = (option: PickerOption) =>
+    option.type === "tab" || (option.type === "thread" && option.snippet !== undefined) ? pickerQuery() : "";
+  let releasePickerList: (() => void) | undefined;
+  const bindPickerList = (list: HTMLElement) => {
+    releasePickerList?.();
+    const stops = [trackPickerScrollFades(list), trackEnteringPickerRows(list)];
+    releasePickerList = () => {
+      for (const stop of stops) stop();
+    };
+  };
+  onCleanup(() => releasePickerList?.());
   let editor: HTMLDivElement | undefined;
+  createEffect(activePickerOptionId, (optionId) => {
+    if (optionId) editor?.setAttribute("aria-activedescendant", optionId);
+    else editor?.removeAttribute("aria-activedescendant");
+  });
+  let pickerElement: HTMLDivElement | undefined;
   let lastAgentId: string | undefined;
   let lastAttachmentKey = "";
   let lastSkillKey = "";
   let lastMcpKey = "";
+  let lastReferences: EditorTagSources["references"] | undefined;
+  let lastTokenText: EditorTagSources["text"] | undefined;
   let lastEmittedValue = "";
   let lastFocusRequest = 0;
   let lastSkillPickerRequest = 0;
-  // A request made before this editor existed belongs to an earlier one, which inserted it.
   let lastQuoteRequest = untrack(() => props.quoteRequest?.id ?? 0);
-  /* Where the caret was when the editor last had it. A selection in a message takes the caret away. */
   let savedCaret: number | null = null;
   let isComposing = false;
   const [compositionRevision, setCompositionRevision] = createSignal(0);
@@ -318,6 +509,8 @@ export function ComposerEditor(props: ComposerEditorProps) {
       skills: props.skills ?? [],
       mcpServers: props.mcpServers ?? [],
       attachments: props.attachments ?? [],
+      references: references(),
+      text: tokenText(),
       focusRequest: props.focusRequest ?? 0,
       skillPickerRequest: props.skillPickerRequest ?? 0,
       quoteRequest: props.quoteRequest,
@@ -330,13 +523,13 @@ export function ComposerEditor(props: ComposerEditorProps) {
       skills,
       mcpServers,
       attachments,
+      references,
+      text,
       focusRequest,
       skillPickerRequest,
       quoteRequest,
       disabled,
     }) => {
-      // An owner can set its counter back to 0 after this editor read it, for example when the chat that it
-      // leaves closes after the next one opens. The next request after that must focus this editor.
       if (focusRequest < lastFocusRequest) lastFocusRequest = focusRequest;
       if (!editor || (isComposing && agentId === lastAgentId)) return;
       const attachmentKey = attachments.map((attachment) => `${attachment.id}:${attachment.name}`).join("|");
@@ -357,12 +550,20 @@ export function ComposerEditor(props: ComposerEditorProps) {
         [...attachmentReferenceIds(value)].some(
           (id) => attachments.some((attachment) => attachment.id === id) && !renderedAttachments.has(id),
         );
-      const contentChanged = draftChanged || value !== lastEmittedValue || attachmentResolved;
+      const contentChanged =
+        draftChanged ||
+        value !== lastEmittedValue ||
+        attachmentResolved ||
+        (text !== lastTokenText && value.includes("@["));
       const skillsChanged = skillKey !== lastSkillKey;
       const mcpChanged = mcpKey !== lastMcpKey;
-      const editorChanges = contentChanged || attachmentsChanged || skillsChanged || mcpChanged;
-      // Only a change of the editor's content can move its caret or scroll position. A read of either
-      // lays out the page, and this effect runs for each list that loads while a conversation opens.
+      const referencesChanged = references !== lastReferences;
+      const tagsChange =
+        (attachmentsChanged && renderedAttachments.size > 0) ||
+        (skillsChanged && editor.querySelector("[data-skill-id]") !== null) ||
+        (mcpChanged && editor.querySelector("[data-mcp-id]") !== null) ||
+        (referencesChanged && editor.querySelector("[data-tab-id], [data-thread-id]") !== null);
+      const editorChanges = contentChanged || tagsChange;
       const selection =
         editorChanges && !draftChanged && editor.ownerDocument.activeElement === editor
           ? readEditorSelection(editor)
@@ -374,12 +575,18 @@ export function ComposerEditor(props: ComposerEditorProps) {
         lastAgentId = agentId;
         lastEmittedValue = value;
         setAttachmentTooltip(null);
-        renderEditorValue(editor, value, agents, skills, mcpServers, attachments, attachmentTokenActions);
+        renderEditorValue(
+          editor,
+          value,
+          { agents, skills, mcpServers, attachments, references, text },
+          attachmentTokenActions,
+        );
         setMention(null);
       } else {
-        if (attachmentsChanged) syncAttachmentTokens(editor, attachments, attachmentTokenActions);
-        if (skillsChanged) syncSkillTokens(editor, skills);
-        if (mcpChanged) syncMcpTokens(editor, mcpServers);
+        if (attachmentsChanged) syncAttachmentTokens(editor, attachments, attachmentTokenActions, text);
+        if (skillsChanged) syncSkillTokens(editor, skills, text.t);
+        if (mcpChanged) syncMcpTokens(editor, mcpServers, text.t);
+        if (referencesChanged) syncReferenceTokens(editor, references, text.t);
       }
       if (selection) {
         restoreEditorSelection(editor, selection);
@@ -389,9 +596,10 @@ export function ComposerEditor(props: ComposerEditorProps) {
       lastAttachmentKey = attachmentKey;
       lastSkillKey = skillKey;
       lastMcpKey = mcpKey;
+      lastReferences = references;
+      lastTokenText = text;
       if (focusRequested) {
         lastFocusRequest = focusRequest;
-        // Text that the user selected in the draft stays selected, for example when they click Reply on a message.
         const draftSelection = contentChanged ? null : readEditorSelection(editor);
         editor.focus({ preventScroll: true });
         if (!draftSelection || draftSelection.anchor === draftSelection.focus) placeCaretAtEnd(editor);
@@ -401,19 +609,13 @@ export function ComposerEditor(props: ComposerEditorProps) {
         lastSkillPickerRequest = skillPickerRequest;
         openSkillPicker();
       }
-      // A locked composer keeps the quote until it opens again.
       if (quoteRequest && quoteRequest.id > lastQuoteRequest && !disabled) {
         lastQuoteRequest = quoteRequest.id;
-        insertQuote(quoteRequest.messageId, quoteRequest.text);
+        insertQuote(quoteRequest.messageId, quoteRequest.text, text.t);
       }
     },
   );
 
-  /*
-   * Live dictation continues the draft's last line, where the final text lands, so nothing moves
-   * when the recording finishes. The editor's text offsets and serializer must never see these
-   * words, so a read-only copy of the draft takes the editor's place while they show.
-   */
   const dictationWords = createMemo(() => props.dictation?.text.trim().split(/\s+/u).filter(Boolean) ?? []);
   const dictating = () => dictationWords().length > 0;
   let dictationView: HTMLDivElement | undefined;
@@ -426,11 +628,12 @@ export function ComposerEditor(props: ComposerEditorProps) {
       skills: props.skills ?? [],
       mcpServers: props.mcpServers ?? [],
       attachments: props.attachments ?? [],
+      references: references(),
+      text: tokenText(),
     }),
-    ({ shown, value, agents, skills, mcpServers, attachments }) => {
+    ({ shown, value, ...sources }) => {
       if (!shown || !dictationDraft) return;
-      renderEditorValue(dictationDraft, value, agents, skills, mcpServers, attachments, attachmentTokenActions);
-      // The editor needs a closing <br> to show an empty last line; inline, it would push the words a line down.
+      renderEditorValue(dictationDraft, value, sources, attachmentTokenActions);
       if (value.endsWith("\n")) dictationDraft.lastChild?.remove();
     },
   );
@@ -438,9 +641,6 @@ export function ComposerEditor(props: ComposerEditorProps) {
     if (dictationView) dictationView.scrollTop = dictationView.scrollHeight;
   });
 
-  // Coming back to the window puts the caret back here, so the first keys are not lost. A touch
-  // device would open its keyboard instead, and focus leaving an embedded frame (an HTML preview)
-  // also fires `focus` here without the window having been away.
   onSettled(() => {
     const view = editor?.ownerDocument.defaultView;
     if (!view) return;
@@ -494,7 +694,6 @@ export function ComposerEditor(props: ComposerEditorProps) {
     const view = document.defaultView;
     const selectionChanged = () => {
       if (editor && document.activeElement === editor) savedCaret = readEditorSelection(editor)?.focus ?? savedCaret;
-      // A dismissed picker stays closed until the user types or clicks again.
       if (mention()) updateMention();
     };
     document.addEventListener("selectionchange", selectionChanged);
@@ -507,21 +706,24 @@ export function ComposerEditor(props: ComposerEditorProps) {
     };
   });
 
+  function tagSources(): EditorTagSources {
+    return {
+      agents: props.agents,
+      skills: props.skills ?? [],
+      mcpServers: props.mcpServers ?? [],
+      attachments: props.attachments ?? [],
+      references: references(),
+      text: tokenText(),
+    };
+  }
+
   function emitValue() {
     if (!editor) return;
     let value = serializeEditor(editor);
     if (value.length > INPUT_LIMITS.messageText) {
       value = truncateComposerValue(value, INPUT_LIMITS.messageText);
       setAttachmentTooltip(null);
-      renderEditorValue(
-        editor,
-        value,
-        props.agents,
-        props.skills ?? [],
-        props.mcpServers ?? [],
-        props.attachments ?? [],
-        attachmentTokenActions,
-      );
+      renderEditorValue(editor, value, tagSources(), attachmentTokenActions);
       placeCaretAtEnd(editor);
     }
     lastEmittedValue = value;
@@ -529,16 +731,8 @@ export function ComposerEditor(props: ComposerEditorProps) {
     scheduleCaretScroll();
   }
 
-  /*
-   * Every plain character takes the same road: this handler cancels the native insert and asks the
-   * browser to insert the text. Letting the default action write some characters and the editor
-   * write the rest raced, and a native insert that landed a task late, or one reported with a
-   * composition input type, was read as "no native input" and the character went in twice.
-   * The text comes from the input event, not from the key: an input method that picks a phrase
-   * with Shift+1 sends the "!" key, and Chromium delivers the phrase as that key's text.
-   */
   function handleBeforeInput(event: InputEvent) {
-    if (!editor || props.disabled || isComposing || event.isComposing) return;
+    if (!editor || props.disabled || isComposing || event.isComposing || isEditCommandRunning()) return;
     const lineBreak = event.inputType === "insertLineBreak" || event.inputType === "insertParagraph";
     if (!lineBreak && (event.inputType !== "insertText" || !event.data)) return;
     event.preventDefault();
@@ -575,14 +769,12 @@ export function ComposerEditor(props: ComposerEditorProps) {
     setActiveOption(0);
   }
 
-  /* Writes a `$` at the caret, as if typed, so the picker and its query work as for a typed one. */
   function openSkillPicker() {
     if (!editor || props.disabled) return;
     editor.focus();
     ensureEditorSelection();
     const selection = window.getSelection();
     if (!selection?.rangeCount) return;
-    // Keep selected text: put the `$` after it.
     if (!selection.isCollapsed) selection.collapseToEnd();
     const beforeCaret = editorText(editor).slice(
       0,
@@ -601,16 +793,26 @@ export function ComposerEditor(props: ComposerEditorProps) {
     const range = rangeFromTextOffsets(editor, context.start, context.end);
     if (!range) return;
     range.deleteContents();
+    if (option.type === "app") {
+      setMention(null);
+      emitValue();
+      props.onConnectApp?.(option.app.id);
+      return;
+    }
     const token =
       option.type === "agent"
-        ? createMentionToken(option.agent)
+        ? createMentionToken(option.agent, t)
         : option.type === "everyone"
           ? document.createTextNode(EVERYONE_MENTION)
           : option.type === "skill"
-            ? createSkillToken(option.skill)
+            ? createSkillToken(option.skill, t)
             : option.type === "mcp"
-              ? createMcpToken(option.server)
-              : createAttachmentToken(option.attachment, attachmentTokenActions);
+              ? createMcpToken(option.server, t)
+              : option.type === "tab"
+                ? createTabToken(option.tab, t)
+                : option.type === "thread"
+                  ? createThreadToken(option.thread, t)
+                  : createAttachmentToken(option.attachment, attachmentTokenActions, { t, format });
     const trailingSpace = document.createTextNode(" ");
     range.insertNode(trailingSpace);
     range.insertNode(token);
@@ -624,19 +826,20 @@ export function ComposerEditor(props: ComposerEditorProps) {
     editor.focus();
   }
 
-  function insertQuote(messageId: string, text: string) {
-    if (!editor || props.disabled) return;
+  function insertQuote(messageId: string, text: string, translate: EditorTagSources["text"]["t"]) {
+    if (!editor) return;
     editor.focus({ preventScroll: true });
     const value = editorText(editor);
     const offset = savedCaret !== null && savedCaret <= value.length ? savedCaret : value.length;
     const range = rangeFromTextOffsets(editor, offset, offset);
     if (!range) return;
+    moveRangeOutOfText(range);
     const trailingSpace = document.createTextNode(" ");
     range.insertNode(trailingSpace);
-    range.insertNode(createQuoteToken(messageId, text));
+    range.insertNode(createQuoteToken(messageId, text, translate));
     const beforeCaret = value.slice(0, offset);
     if (beforeCaret && !/\s$/u.test(beforeCaret)) range.insertNode(document.createTextNode(" "));
-    range.setStartAfter(trailingSpace);
+    range.setStart(trailingSpace, trailingSpace.length);
     range.collapse(true);
     const selection = window.getSelection();
     selection?.removeAllRanges();
@@ -647,7 +850,16 @@ export function ComposerEditor(props: ComposerEditorProps) {
   }
 
   function handleEditorClick(event: MouseEvent) {
-    const quote = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-quote-message-id]") : null;
+    const target = event.target instanceof Element ? event.target : null;
+    const reference = target?.closest<HTMLElement>(".reference-chip[data-tab-id], .reference-chip[data-thread-id]");
+    const tabId = reference?.dataset.tabId;
+    const threadId = reference?.dataset.threadId;
+    if (reference && props.onOpenTag && (tabId || threadId)) {
+      if (tabId) props.onOpenTag("tab", tabId);
+      else if (threadId) props.onOpenTag("thread", threadId);
+      return;
+    }
+    const quote = target?.closest<HTMLElement>("[data-quote-message-id]") ?? null;
     const messageId = quote?.dataset.quoteMessageId;
     if (messageId && props.onOpenQuote) {
       props.onOpenQuote(messageId, quote.dataset.quoteText ?? "");
@@ -666,11 +878,16 @@ export function ComposerEditor(props: ComposerEditorProps) {
       const next = (current + delta + optionCount) % optionCount;
       const option = matchingOptions()[next];
       if (option) {
-        queueMicrotask(() => pickerOptionElements.get(pickerOptionKey(option))?.scrollIntoView?.({ block: "nearest" }));
+        const id = pickerOptionId(option);
+        queueMicrotask(() =>
+          editor?.ownerDocument.getElementById(id)?.scrollIntoView({ block: "nearest", behavior: "instant" }),
+        );
       }
       return next;
     });
   }
+
+  let enterPickedMention = false;
 
   function handleMentionPickerKeyDown(event: KeyboardEvent): boolean {
     const context = mention();
@@ -702,8 +919,16 @@ export function ComposerEditor(props: ComposerEditorProps) {
       event.preventDefault();
       const option = options[activeOption()];
       if (option) insertOption(option);
+      if (event.key === "Enter") enterPickedMention = true;
       return true;
     }
+    return false;
+  }
+
+  function isHeldEnterAfterMention(event: KeyboardEvent): boolean {
+    if (event.key !== "Enter" || !enterPickedMention) return false;
+    if (event.repeat) return true;
+    enterPickedMention = false;
     return false;
   }
 
@@ -746,15 +971,67 @@ export function ComposerEditor(props: ComposerEditorProps) {
     return true;
   }
 
+  function shownSuggestion(): string | null {
+    const suggestion = props.suggestion?.trim();
+    return suggestion && !props.disabled && !props.value && !dictating() && (props.attachments?.length ?? 0) === 0
+      ? suggestion
+      : null;
+  }
+
+  function acceptSuggestion(suggestion: string) {
+    if (!editor) return;
+    setAttachmentTooltip(null);
+    renderEditorValue(editor, suggestion, tagSources(), attachmentTokenActions);
+    editor.focus({ preventScroll: true });
+    placeCaretAtEnd(editor);
+    emitValue();
+    updateMention();
+  }
+
+  function acceptShownSuggestion() {
+    const suggestion = shownSuggestion();
+    if (suggestion) acceptSuggestion(suggestion);
+  }
+
+  function handleSuggestionKeyDown(event: KeyboardEvent): boolean {
+    const suggestion = shownSuggestion();
+    if (!suggestion || mention() || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return false;
+    if (event.key === "Tab" || event.key === "ArrowRight") {
+      event.preventDefault();
+      acceptSuggestion(suggestion);
+      return true;
+    }
+    if (event.key === "Escape" && props.onDismissSuggestion) {
+      event.preventDefault();
+      event.stopPropagation();
+      props.onDismissSuggestion();
+      return true;
+    }
+    return false;
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
     if (props.disabled) return;
-    const sendShortcut: SendShortcut = props.sendShortcut ?? "enter";
-    /*
-     * The browser owns the IME composition buffer. The key that starts a composition comes before
-     * `compositionstart` and without `isComposing`; Chromium marks it with keyCode 229 ("Process").
-     */
     if (isComposing || event.isComposing || event.keyCode === 229 || event.key === "Process") return;
+    if (isHeldEnterAfterMention(event)) {
+      event.preventDefault();
+      return;
+    }
     if (handleMentionPickerKeyDown(event)) return;
+    if (handleSuggestionKeyDown(event)) return;
+    if (
+      event.key === "Tab" &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      editor &&
+      indentListItems(editor, event.shiftKey ? "out" : "in")
+    ) {
+      event.preventDefault();
+      emitValue();
+      updateMention();
+      return;
+    }
     if (event.key === "Tab" && props.onSteer && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
       event.preventDefault();
       props.onSteer();
@@ -786,25 +1063,14 @@ export function ComposerEditor(props: ComposerEditorProps) {
       return;
     }
 
-    if (event.key === "Enter" && event.shiftKey) {
-      event.preventDefault();
-      if (!editor) return;
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    if (submitsOnEnter(event, props.sendShortcut)) {
+      props.onSubmit();
+    } else if (editor) {
       insertLineBreak(editor);
       emitValue();
       updateMention();
-      return;
-    }
-    if (event.key === "Enter") {
-      if (sendShortcut !== "enter" && !isSendShortcutKey(event, sendShortcut)) {
-        event.preventDefault();
-        if (!editor) return;
-        insertLineBreak(editor);
-        emitValue();
-        updateMention();
-        return;
-      }
-      event.preventDefault();
-      props.onSubmit();
     }
   }
 
@@ -832,12 +1098,12 @@ export function ComposerEditor(props: ComposerEditorProps) {
     const clipboard = event.clipboardData;
     if (!clipboard) return;
     const selection = serializedEditorSelection(editor);
-    const pasted = props.onPasteAttachments?.(clipboard, selection);
-    if (pasted) {
+    const paste = (pending: PendingPaste) => {
       event.stopPropagation();
-      finishPaste(pasted);
-      return;
-    }
+      if (pending && editor) void restorePasteCaret(pending, editor, props.agentId);
+    };
+    const fragment = props.onPasteAttachments?.(clipboard, selection);
+    if (fragment) return paste(fragment);
     const files =
       clipboard.files.length > 0
         ? Array.from(clipboard.files)
@@ -845,79 +1111,120 @@ export function ComposerEditor(props: ComposerEditorProps) {
             const file = item.kind === "file" ? item.getAsFile() : null;
             return file ? [file] : [];
           });
-    if (files.length > 0) {
-      if (props.onPasteFiles) {
-        event.stopPropagation();
-        finishPaste(props.onPasteFiles(files, selection));
-      }
+    if (files.length > 0 && !isOfficeTextPaste(clipboard, files)) {
+      if (props.onPasteFiles) paste(props.onPasteFiles(files, selection));
       return;
     }
+    if (files.length > 0) event.stopPropagation();
 
-    const text = clipboard.getData("text/plain").replace(/\r\n?/g, "\n").slice(0, INPUT_LIMITS.messageText);
+    const pastedText = clipboard.getData("text/plain");
+    const normalized = pastedText.replace(/\r\n?/g, "\n");
+    const text = normalized.slice(0, INPUT_LIMITS.messageText);
     if (!text) return;
+    if (normalized.length > INPUT_LIMITS.pastedText && props.onPasteFiles) {
+      const file = new File([pastedText], PASTED_TEXT_FILE_NAME, { type: "text/plain" });
+      paste(props.onPasteFiles([file], selection, text));
+      return;
+    }
 
     insertPlainText(editor, text);
     emitValue();
     updateMention();
   }
 
-  function finishPaste(pasted: undefined | Promise<ComposerPasteResult | undefined>) {
-    if (!pasted) return;
-    const agentId = props.agentId;
-    const surface = editor;
-    void pasted.then((result) => {
-      if (!result) return;
-      onSettled(() => {
-        if (!surface?.isConnected || editor !== surface || props.agentId !== agentId || props.value !== result.value)
-          return;
-        if (surface.ownerDocument.activeElement !== surface) return;
-        placeSerializedCaret(surface, result.caret);
-        scheduleCaretScroll();
-      });
+  async function restorePasteCaret(
+    pending: NonNullable<PendingPaste>,
+    destination: HTMLDivElement,
+    agent: string | undefined,
+  ) {
+    const inserted = await pending;
+    if (!inserted) return;
+    onSettled(() => {
+      if (destination !== editor || !destination.isConnected || destination.ownerDocument.activeElement !== destination)
+        return;
+      if (agent !== props.agentId || inserted.value !== props.value) return;
+      placeSerializedCaret(destination, inserted.caret);
+      scheduleCaretScroll();
     });
   }
 
-  function handleCopy(event: ClipboardEvent, cut = false) {
-    if (!editor || !event.clipboardData || !props.onCopyAttachments) return;
-    const selection = serializedEditorSelection(editor);
-    if (selection.start === selection.end) return;
-    const value = serializeEditor(editor);
-    const text = value.slice(selection.start, selection.end);
-    const ids = attachmentReferenceIds(text);
-    const all = selection.start === 0 && selection.end === value.length;
-    const attachments = (props.attachments ?? []).filter((attachment) => all || ids.has(attachment.id));
-    // Without an attachment, the copy goes to the next listeners, as any page text does.
-    if (!attachments.length) return;
+  function copySelection(event: ClipboardEvent) {
+    const copy = props.onCopyAttachments;
+    const clipboard = event.clipboardData;
+    if (!copy || !clipboard || !editor || !props.attachments?.length) return;
+    const { start, end } = serializedEditorSelection(editor);
+    if (start === end) return;
+    const body = serializeEditor(editor);
+    const selected = body.slice(start, end);
+    const referenced = attachmentReferenceIds(selected);
+    const files =
+      start === 0 && end === body.length
+        ? props.attachments.slice()
+        : props.attachments.filter(({ id }) => referenced.has(id));
+    if (!files.length) return;
     event.preventDefault();
-    let remaining: string | undefined;
-    if (cut && !props.disabled) {
+    if (event.type === "cut" && !props.disabled) {
       insertPlainText(editor, "");
       emitValue();
       updateMention();
-      remaining = serializeEditor(editor);
+      copy(clipboard, selected, files, serializeEditor(editor));
+    } else {
+      copy(clipboard, selected, files, undefined);
     }
-    props.onCopyAttachments(event.clipboardData, text, attachments, remaining);
   }
 
   return (
     <div class="composer-editor-root" data-size={props.size ?? "default"} data-dictating={dictating() ? "" : undefined}>
       <Show when={!props.value && !dictating()}>
-        <span class="composer-editor-placeholder" aria-hidden="true">
-          {props.placeholder}
-        </span>
+        <Show
+          when={shownSuggestion()}
+          fallback={
+            <span class="composer-editor-placeholder" aria-hidden="true">
+              {props.placeholder}
+            </span>
+          }
+        >
+          <span class="composer-editor-placeholder composer-editor-suggestion">
+            <span class="composer-editor-suggestion-text" aria-hidden="true">
+              {shownSuggestion()}
+            </span>
+            <Button
+              variant="outline"
+              size="xs"
+              class="composer-editor-suggestion-key"
+              tabindex={-1}
+              aria-label={t("composer.suggestion.use")}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={acceptShownSuggestion}
+            >
+              <ArrowRightToLine aria-hidden="true" />
+              <span aria-hidden="true">{t("composer.suggestion.key")}</span>
+            </Button>
+            <span id={suggestionId} hidden>
+              {t("composer.suggestion.description", { text: shownSuggestion() ?? "" })}
+            </span>
+          </span>
+        </Show>
       </Show>
       {/* biome-ignore lint/a11y/useSemanticElements: contenteditable is required for inline agent chips. */}
       {/* biome-ignore lint/a11y/useFocusableInteractive: Solid 2 uses the lowercase tabindex DOM attribute. */}
       <div
         ref={(element) => (editor = element)}
         class="composer-editor-surface"
+        data-open-tag={props.onOpenTag ? "" : undefined}
+        data-open-quote={props.onOpenQuote ? "" : undefined}
+        dir={plainTextDirectionOverride(props.value)}
         contenteditable={props.disabled ? "false" : "true"}
         role="textbox"
         tabindex={props.disabled ? -1 : 0}
         aria-label={props.ariaLabel}
         aria-disabled={props.disabled ? "true" : "false"}
         aria-multiline="true"
-        aria-keyshortcuts={props.onSteer ? "Tab" : undefined}
+        aria-autocomplete={props.disabled ? undefined : "list"}
+        aria-haspopup={props.disabled ? undefined : "listbox"}
+        aria-controls={activePickerOptionId() ? pickerListId : undefined}
+        aria-keyshortcuts={props.onSteer || shownSuggestion() ? "Tab" : undefined}
+        aria-describedby={shownSuggestion() ? suggestionId : undefined}
         spellcheck="true"
         data-cuelume-type=""
         onFocus={ensureEditorSelection}
@@ -936,11 +1243,10 @@ export function ComposerEditor(props: ComposerEditorProps) {
           setCompositionRevision((revision) => revision + 1);
         }}
         onPaste={handlePaste}
-        onCopy={(event) => handleCopy(event)}
-        onCut={(event) => handleCopy(event, true)}
+        onCopy={copySelection}
+        onCut={copySelection}
         onBlur={() => {
           isComposing = false;
-          // A menu can return the focus to the editor within this delay; keep the picker it opened.
           window.setTimeout(() => {
             const ownerDocument = editor?.ownerDocument;
             if (!ownerDocument?.hasFocus() || ownerDocument.activeElement !== editor) setMention(null);
@@ -952,7 +1258,6 @@ export function ComposerEditor(props: ComposerEditorProps) {
           ref={(element) => (dictationView = element)}
           class="composer-editor-surface composer-dictation"
           data-final={props.dictation?.final ? "" : undefined}
-          // The editor under this copy takes the keys, so a click here gives it the focus.
           onPointerDown={(event) => {
             event.preventDefault();
             if (!editor) return;
@@ -972,7 +1277,6 @@ export function ComposerEditor(props: ComposerEditorProps) {
               {(word, index) => (
                 <span
                   class="composer-dictation-word"
-                  // The last words are the ones the next live pass is most likely to change.
                   data-interim={
                     !props.dictation?.final && index() >= dictationWords().length - DICTATION_INTERIM_WORDS
                       ? ""
@@ -990,12 +1294,17 @@ export function ComposerEditor(props: ComposerEditorProps) {
       <Show when={pickerOpen()}>
         <Portal mount={pickerFrame().mount ?? document.body}>
           <div
+            ref={(element) => {
+              pickerElement = element;
+            }}
             class="mention-picker"
             style={{
               "--mention-picker-bottom": `${pickerFrame().bottom}px`,
               "--mention-picker-rows": pickerStatus() === null ? matchingOptions().length : 1,
+              "--mention-picker-sections": pickerStatus() === null ? titledSections() : 0,
             }}
           >
+            <PickerExit picker={() => pickerElement} />
             <Show when={pickerStatus()}>
               {(status) => (
                 <p class="mention-picker-status" role="status">
@@ -1003,16 +1312,27 @@ export function ComposerEditor(props: ComposerEditorProps) {
                 </p>
               )}
             </Show>
-            <Show when={pickerStatus() === null}>
-              <Listbox.Root<PickerOption>
+            <Show when={pickerStatus() === null && matchingOptions().length > 0}>
+              <Listbox.Root<PickerOption, PickerSection>
                 as="div"
-                ref={pickerFades.bind}
-                class={["mention-picker-list", pickerFades.classes()]}
-                onScroll={pickerFades.measure}
+                id={pickerListId}
+                ref={bindPickerList}
+                class="mention-picker-list"
                 aria-label={t(
                   mention()?.trigger === "$" ? "composer.picker.skillLabel" : "composer.picker.mentionLabel",
                 )}
-                options={matchingOptions()}
+                options={pickerSections()}
+                optionGroupChildren="options"
+                renderSection={(section) => (
+                  <Show when={titledSections() > 0 ? section.rawValue.title : null}>
+                    {(title) => (
+                      <Listbox.Section class="mention-picker-section">
+                        <span>{t(title())}</span>
+                        <span class="mention-picker-section-count">{section.rawValue.options.length}</span>
+                      </Listbox.Section>
+                    )}
+                  </Show>
+                )}
                 optionValue={pickerOptionKey}
                 optionTextValue={(option) => pickerOptionText(option, t)}
                 selectionMode="single"
@@ -1034,8 +1354,10 @@ export function ComposerEditor(props: ComposerEditorProps) {
                   const badge = pickerOptionBadge(option, t);
                   return (
                     <Listbox.Item
-                      ref={(element) => pickerOptionElements.set(pickerOptionKey(option), element)}
                       item={item}
+                      id={pickerOptionId(option)}
+                      data-option-key={pickerOptionKey(option)}
+                      data-filtering={pickerQuery() ? "" : undefined}
                       aria-label={pickerOptionText(option, t)}
                       class={[
                         "mention-picker-option",
@@ -1046,10 +1368,11 @@ export function ComposerEditor(props: ComposerEditorProps) {
                       ]}
                       onPointerDown={(event) => {
                         event.preventDefault();
-                        // The composer focuses its editor on any pointerdown that is not a control.
                         event.stopPropagation();
                       }}
-                      onMouseEnter={() => setActiveOption(optionIndex())}
+                      onMouseEnter={() => {
+                        setActiveOption(optionIndex());
+                      }}
                     >
                       {option.type === "agent" ? (
                         <AgentAvatar agent={option.agent} />
@@ -1065,24 +1388,64 @@ export function ComposerEditor(props: ComposerEditorProps) {
                         <span class="mention-picker-skill-icon" aria-hidden="true">
                           <Blocks />
                         </span>
+                      ) : option.type === "tab" ? (
+                        <span class="mention-picker-skill-icon" aria-hidden="true">
+                          <AppWindow />
+                        </span>
+                      ) : option.type === "thread" ? (
+                        <span class="mention-picker-skill-icon" aria-hidden="true">
+                          <Split />
+                        </span>
+                      ) : option.type === "app" ? (
+                        <span class="mention-picker-skill-icon mention-picker-app-icon" aria-hidden="true">
+                          <Show when={option.app.mark} fallback={<PluginIcon iconUrl={option.app.iconUrl} />}>
+                            {(mark) => mark()()}
+                          </Show>
+                        </span>
                       ) : (
                         <AttachmentReferenceVisual name={option.attachment.name} />
                       )}
-                      <strong>{pickerOptionName(option, t)}</strong>
+                      <strong>
+                        <MatchedText text={pickerOptionName(option, t)} query={pickerQuery()} />
+                      </strong>
                       <Show when={option.type === "skill" && option.showSlug ? option.skill.slug : undefined}>
                         {(slug) => <span class="mention-picker-slug">{slug()}</span>}
                       </Show>
                       <Show when={pickerOptionDescription(option, t, format)}>
-                        {(description) => <span class="mention-picker-description">{description()}</span>}
+                        {(description) => (
+                          <span class="mention-picker-description">
+                            <MatchedText text={description()} query={descriptionMatchQuery(option)} />
+                          </span>
+                        )}
                       </Show>
-                      <Badge class="mention-picker-badge" variant="ghost">
-                        <Dynamic component={badge.icon} aria-hidden="true" />
-                        {badge.label}
-                      </Badge>
+                      <Show when={badge}>
+                        {(shown) => (
+                          <Badge class="mention-picker-badge" variant="ghost">
+                            <Show when={shown().icon}>
+                              {(icon) => <Dynamic component={icon()} aria-hidden="true" />}
+                            </Show>
+                            {shown().label}
+                          </Badge>
+                        )}
+                      </Show>
                     </Listbox.Item>
                   );
                 }}
               />
+            </Show>
+            <Show when={skillProblems().length > 0}>
+              <div class="mention-picker-problems" role="status">
+                <For each={skillProblems()}>
+                  {(skill) => (
+                    <p class="mention-picker-skill-problem">
+                      {t("composer.picker.skillProblem", {
+                        name: skill.name,
+                        problem: sourceText(skill.problem),
+                      })}
+                    </p>
+                  )}
+                </For>
+              </div>
             </Show>
           </div>
         </Portal>
@@ -1093,5 +1456,21 @@ export function ComposerEditor(props: ComposerEditorProps) {
         )}
       </Show>
     </div>
+  );
+}
+
+function threadMessagePreview(body: string): string {
+  return expandAttachmentReferences(
+    expandChatTagReferences(body, (reference) => (reference.kind === "quote" ? `“${reference.name}”` : undefined)),
+  )
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function MatchedText(props: { text: string; query: string }) {
+  return (
+    <For each={matchParts(props.text, props.query)}>
+      {(part) => (part.match ? <mark class="mention-picker-match">{part.text}</mark> : part.text)}
+    </For>
   );
 }

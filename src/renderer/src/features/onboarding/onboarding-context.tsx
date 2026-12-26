@@ -2,37 +2,62 @@ import type { AgentModelId, AgentProviderId, AppSetupState } from "@openbot/cont
 import { errorReference } from "@openbot/user-errors";
 import { createSignal, createStore, onSettled } from "solid-js";
 import { type DesktopAnalyticsProperties, desktopAnalytics } from "../../analytics";
+import { usePlatform } from "../../platform";
 import { createSimpleContext } from "../../simple-context";
+import type { FirstRunAnswers, FirstRunDraft } from "./first-run-profile";
+import { clearSetupDraft, readFirstChat, saveFirstChat } from "./first-run-storage";
 import { firstRunTransition } from "./first-run-transition";
 import { onboardingPort } from "./onboarding-port";
 
-/** How first run went: the path the user took, and whether they skipped a step. */
 export type OnboardingJourney = Pick<DesktopAnalyticsProperties<"onboarding_completed">, "path" | "skipped">;
 
-/** The first read of the saved setup. */
+export type FirstChat = {
+  accountId: string;
+  serverId: string;
+  agentId: string;
+  threadId: string | null;
+} & (
+  | {
+      action: "resume" | "resuming";
+      historyProvider: AgentProviderId | null;
+      draft?: FirstRunDraft | undefined;
+      reviewOnly?: boolean | undefined;
+    }
+  | {
+      action: "start";
+      answers: FirstRunAnswers;
+      specialistIds: string[];
+      reviewOnly?: boolean | undefined;
+      askNotify?: boolean | undefined;
+      after?: string | undefined;
+    }
+);
+
 interface SetupRead {
-  /** The read has ended, with a state or with a failure. */
   loaded: boolean;
-  /** The last read failed, so the saved setup is unknown rather than empty. */
   failed: boolean;
   retrying: boolean;
-  /** The support code of the last failure. */
   reference: string | null;
 }
 
-/** The saved local default, first-run state, and pending server invitation. */
 const Setup = createSimpleContext({
   name: "Setup",
   init: () => {
+    const platform = usePlatform();
+    const firstChatStored = !platform.secondaryWindow && !platform.landingPreview;
     const [setupState, setSetupState] = createSignal<AppSetupState | null>(null);
     const [read, setRead] = createStore<SetupRead>({ loaded: false, failed: false, retrying: false, reference: null });
     const [pendingInviteUrl, setPendingInviteUrl] = createSignal("");
+    const [firstChat, showFirstChat] = createSignal<FirstChat | undefined>(
+      firstChatStored ? readFirstChat() : undefined,
+    );
+    const [startingLocalFor, setStartingLocalFor] = createSignal<string>();
 
-    /**
-     * A failed read ends the loading screen, but it is not "not configured yet": a brief IPC failure
-     * must not send a configured user into first-run setup. The view shows the read error until a
-     * retry succeeds or the user chooses to set up again.
-     */
+    function setFirstChat(target: FirstChat | undefined): void {
+      if (firstChatStored) saveFirstChat(target);
+      showFirstChat(target);
+    }
+
     async function readSetupState(): Promise<void> {
       try {
         const state = await onboardingPort().getSetupState();
@@ -53,7 +78,6 @@ const Setup = createSimpleContext({
 
     onSettled(() => {
       void readSetupState();
-      // A joined owner or admin can change the default provider of this computer from a phone.
       return onboardingPort().onSetupState(setSetupState);
     });
 
@@ -68,7 +92,6 @@ const Setup = createSimpleContext({
       });
     }
 
-    /** Leaves the read error for first-run setup with no saved state, as before the read error existed. */
     function setUpAgain(): void {
       setRead((current) => {
         current.failed = false;
@@ -76,25 +99,17 @@ const Setup = createSimpleContext({
       });
     }
 
-    /**
-     * The model a save keeps when the caller names none. Provider settings and the join-a-server flow
-     * choose a provider alone, and a model belongs to the provider that serves it, so the saved
-     * model survives only while the provider is unchanged.
-     */
     function keptModel(preferredProvider: AgentProviderId): AgentModelId | null {
       const previous = setupState();
       if (!previous || previous.preferredProvider !== preferredProvider) return null;
       return previous.preferredModel ?? null;
     }
 
-    /**
-     * An omitted model keeps the current provider's model; null clears it. `journey` tells analytics
-     * how first run went.
-     */
     async function saveSetup(
       preferredProvider: AgentProviderId,
       preferredModel?: AgentModelId | null,
       journey: OnboardingJourney = {},
+      beforeOpen?: () => void,
     ) {
       const wasCompleted = setupState()?.completed === true;
       const analytics = desktopAnalytics.scope();
@@ -102,16 +117,17 @@ const Setup = createSimpleContext({
         preferredProvider,
         preferredModel: preferredModel === undefined ? keptModel(preferredProvider) : preferredModel,
       });
-      // Only the first completion is onboarding; later saves are a review. It opens the app, so the
-      // setup screen fades into it.
+      setStartingLocalFor(undefined);
       if (!wasCompleted && state.completed) {
         await firstRunTransition("open", () => {
+          beforeOpen?.();
           setSetupState(state);
         });
         analytics.track("onboarding_completed", { preferred_provider: preferredProvider, ...journey });
       } else {
         setSetupState(state);
       }
+      if (state.completed) clearSetupDraft();
     }
 
     async function previewInvite(input: { inviteUrl: string }) {
@@ -128,6 +144,10 @@ const Setup = createSimpleContext({
       setUpAgain,
       pendingInviteUrl,
       setPendingInviteUrl,
+      firstChat,
+      setFirstChat,
+      startingLocalFor,
+      setStartingLocalFor,
       saveSetup,
       previewInvite,
     };

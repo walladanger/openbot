@@ -1,12 +1,3 @@
-// Runs the real desktop account client against the real account service on a migrated SQLite database
-// (#2356). The desktop signs in with an email code, a joined server ("contabo-bot") shows a Mobile
-// Connect code, and a phone redeems it. The Connected devices list of the local computer must not show
-// that phone while the local computer is not in the account directory, because the phone cannot open
-// it. The list must show the phone for the joined server and after the local computer is published, and
-// the desktop must still revoke it.
-//
-// Run: bun run test:mobile-connected-devices
-// It writes .openbot-build/mobile-connected-devices-e2e/report.json and exits non-zero on a failure.
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -18,19 +9,22 @@ import { type MobileConnectHostBinding, parseMobileConnectUrl } from "@openbot/c
 import { isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
 import { runCauseEffect } from "../src/backend/effect-boundary";
 import { CentralAuthManager } from "../src/main/central-auth-manager";
+import { RemoteServerManager } from "../src/main/remote-server-manager";
+import { RemoteServerStore } from "../src/main/remote-server-store";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const OUT = join(ROOT, ".openbot-build", "mobile-connected-devices-e2e");
 const MIGRATIONS = join(ROOT, "apps", "auth-api", "migrations");
 const SERVER = join(ROOT, "apps", "auth-api", "scripts", "mobile-connected-devices-server.ts");
 const START_LIMIT_MS = 20_000;
+const COMPUTER_CLOCK_AHEAD_MS = 10 * 60_000;
+const MOBILE_TICKET_LIFETIME_LIMIT_MS = 2 * 60_000 + 2_000;
 
 const checks: { name: string; passed: boolean; detail?: unknown }[] = [];
 function check(name: string, passed: boolean, detail?: unknown) {
   checks.push({ name, passed, ...(detail === undefined ? {} : { detail }) });
 }
 
-/** The session IDs of a device list answer. */
 function sessionIdsOf(body: unknown): string[] {
   if (!isDynamicRecord(body) || !Array.isArray(body.devices)) return [];
   return body.devices.flatMap((device) =>
@@ -38,24 +32,20 @@ function sessionIdsOf(body: unknown): string[] {
   );
 }
 
-/** A string field of a JSON object, or an empty string. */
 function stringField(value: unknown, key: string): string {
   if (!isDynamicRecord(value)) return "";
   const field = value[key];
   return isString(field) ? field : "";
 }
 
-/** The error code of an error answer. */
 function errorCodeOf(body: unknown): string | null {
   return isDynamicRecord(body) && isDynamicRecord(body.error) && isString(body.error.code) ? body.error.code : null;
 }
 
-/** A host identity as the desktop keeps it: the fingerprint is the SHA-256 of the device public key. */
 function hostIdentity(deviceKey: string): MobileConnectHostBinding {
   return { hostId: randomUUID(), fingerprint: createHash("sha256").update(deviceKey).digest("base64url") };
 }
 
-/** Adds a host to the account directory, as a publish does: an active owner membership and a key. */
 function publishHost(database: DatabaseSync, input: { hostId: string; deviceKey: string; userId: string }) {
   const now = Date.now();
   database
@@ -74,7 +64,6 @@ function publishHost(database: DatabaseSync, input: { hostId: string; deviceKey:
     .run(randomUUID(), input.hostId, input.userId, now, now);
 }
 
-/** Starts the account service over the database file and resolves with its port. */
 function startAccountServer(databasePath: string): Promise<{ child: ChildProcess; port: number }> {
   const child = spawn(process.execPath, [SERVER, databasePath], { stdio: ["ignore", "pipe", "inherit"] });
   return new Promise((resolvePort, reject) => {
@@ -116,17 +105,46 @@ try {
     if (signedIn.status !== "signed_in") throw new Error("The desktop did not sign in.");
     const userId = signedIn.user.id;
 
-    // The joined server is in the account directory. The local computer has a host identity, but it is
-    // not published, so the phone cannot open it.
     const joinedKey = "joined-device-public-key";
     const localKey = "local-device-public-key";
     const joined = hostIdentity(joinedKey);
     const local = hostIdentity(localKey);
     publishHost(database, { hostId: joined.hostId, deviceKey: joinedKey, userId });
 
-    // The joined server shows a code that is bound to its host key, with the account session of this
-    // account. The phone redeems it as the phone app does.
-    const code = await runCauseEffect(desktop.createMobileConnect(joined));
+    const file = join(root, "servers.json");
+    const cipher = { encrypt: (value: string) => Buffer.from(value), decrypt: (value: Buffer) => value.toString() };
+    const store = new RemoteServerStore({ path: file, cipher, defaultServerDeleted: true });
+    await runCauseEffect(
+      store.replaceServers([
+        {
+          id: joined.hostId,
+          name: "Joined",
+          apiUrl: `webrtc://${joined.hostId}`,
+          username: signedIn.user.email,
+          encryptedToken: "",
+          transport: "webrtc-v2",
+          role: "owner",
+          publicKey: joinedKey,
+          fingerprint: joined.fingerprint,
+          remoteDesktopAvailable: false,
+        },
+      ]),
+    );
+    const servers = new RemoteServerManager(
+      file,
+      cipher,
+      { createTeamAuthTicket: desktop.createTeamAuthTicket, getEmail: () => desktop.getSignedInUser().email },
+      { defaultServerDeleted: true },
+    );
+    await runCauseEffect(servers.initialize());
+    const selected = servers.mobileConnectHost();
+    await runCauseEffect(servers.stop());
+    if (!selected || selected.hostId !== joined.hostId) throw new Error("Missing pairing host after deletion.");
+    const code = await runCauseEffect(desktop.createMobileConnect(selected));
+    check(
+      "the QR code uses the selected owner server after default server deletion",
+      parseMobileConnectUrl(code.qrData)?.host?.hostId === joined.hostId,
+    );
     const ticket = parseMobileConnectUrl(code.qrData)?.ticket;
     if (!ticket) throw new Error("The Mobile Connect code has no ticket.");
     const redeem = await fetch(`${apiUrl}/v1/mobile-auth/redeem`, {
@@ -143,9 +161,10 @@ try {
     if (!isString(phoneSessionId)) throw new Error("The phone session is missing in the database.");
 
     const ids = async (host: MobileConnectHostBinding | null) =>
-      (await runCauseEffect(desktop.listMobileConnectedDevices(host))).map((device) => device.sessionId);
+      (await runCauseEffect(desktop.listMobileConnectedDevices(host?.hostId ?? null))).map(
+        (device) => device.sessionId,
+      );
     const accountToken = async () => {
-      // The desktop keeps its token in the session file; the identity encryption above makes it readable.
       const stored = Buffer.from(await readFile(join(root, "session.bin"), "utf8"), "base64").toString();
       return stringField(JSON.parse(stored), "sessionToken");
     };
@@ -159,7 +178,6 @@ try {
     const noIdentity = await ids(null);
     check("a computer with no host identity lists no phones", noIdentity.length === 0, noIdentity);
 
-    // An earlier desktop sends no host and still gets every phone of the account.
     const token = await accountToken();
     const earlier = await fetch(`${apiUrl}/v1/mobile-auth/devices`, { headers: { Authorization: `Bearer ${token}` } });
     const earlierIds = sessionIdsOf(await earlier.json());
@@ -178,7 +196,6 @@ try {
       code: invalidCode,
     });
 
-    // A host with a key but a revoked membership is not in the directory of this account.
     database
       .prepare("UPDATE remote_memberships SET status = 'revoked' WHERE host_id = ? AND user_id = ?")
       .run(joined.hostId, userId);
@@ -188,13 +205,11 @@ try {
       .prepare("UPDATE remote_memberships SET status = 'active' WHERE host_id = ? AND user_id = ?")
       .run(joined.hostId, userId);
 
-    // A registered host with an owner membership but no key is not in the directory yet.
     publishHost(database, { hostId: local.hostId, deviceKey: localKey, userId });
     database.prepare("UPDATE remote_hosts SET device_public_key = NULL WHERE host_id = ?").run(local.hostId);
     const noKey = await ids(local);
     check("a local host with no device key lists no phones", noKey.length === 0, noKey);
 
-    // After the local computer is published, the phone can open it, so the list shows it.
     publishHost(database, { hostId: local.hostId, deviceKey: localKey, userId });
     const published = await ids(local);
     check(
@@ -216,13 +231,89 @@ try {
     );
     const phoneMe = await fetch(`${apiUrl}/v1/me`, { headers: { Authorization: `Bearer ${phoneToken}` } });
     check("the revoked phone cannot use its session", phoneMe.status === 401, phoneMe.status);
+
+    const joinedLink = await runCauseEffect(desktop.createMobileConnectLink(joined));
+    const localLink = await runCauseEffect(desktop.createMobileConnectLink(local));
+    check(
+      "links remain bound to their own servers",
+      desktop.getMobileConnectLink(joined)?.url === joinedLink.url &&
+        desktop.getMobileConnectLink(local)?.url === localLink.url,
+    );
+    for (const link of [joinedLink, localLink]) {
+      const response = await fetch(`${apiUrl}/v1/mobile-auth/redeem`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ticket: parseMobileConnectUrl(link.url)?.ticket,
+          deviceId: randomUUID(),
+          deviceName: "Phone",
+          platform: "ios",
+        }),
+      });
+      if (!response.ok) throw new Error(`The phone could not use a link (${response.status}).`);
+    }
+    const linked = await runCauseEffect(desktop.listMobileConnectedDevices(joined.hostId));
+    check(
+      "each phone identifies its own permanent link",
+      linked.length === 2 &&
+        [local, joined].every((host) =>
+          linked.some((device) => device.via === "link" && device.connectLinkHostId === host.hostId),
+        ),
+    );
+    await runCauseEffect(desktop.revokeMobileConnectLink(joined));
+    const remaining = await runCauseEffect(desktop.listMobileConnectedDevices(local.hostId));
+    check(
+      "revoking a link disconnects only its phone",
+      remaining.length === 1 && remaining[0]?.connectLinkHostId === local.hostId,
+    );
+    check(
+      "revoking a link preserves the other server link",
+      !desktop.getMobileConnectLink(joined) && desktop.getMobileConnectLink(local)?.url === localLink.url,
+    );
+    const cancelCode = await runCauseEffect(desktop.createMobileConnect(joined));
+    await runCauseEffect(desktop.cancelMobileConnect(local));
+    const cancelled = await fetch(`${apiUrl}/v1/mobile-auth/redeem`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticket: parseMobileConnectUrl(cancelCode.qrData)?.ticket,
+        deviceId: randomUUID(),
+        deviceName: "iPhone",
+        platform: "ios",
+      }),
+    });
+    check("cancelling after a server switch invalidates the original ticket", cancelled.status === 401);
+    const realNow = Date.now;
+    const computerNow = () => realNow() + COMPUTER_CLOCK_AHEAD_MS;
+    Date.now = computerNow;
+    const aheadCode = await runCauseEffect(desktop.createMobileConnect(joined)).then(
+      (value) => value,
+      (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+    );
+    Date.now = realNow;
+    const aheadRemainingMs = typeof aheadCode === "string" ? null : aheadCode.expiresAt - computerNow();
+    check(
+      "a computer clock 10 minutes ahead gets a code that stays valid for its full time on that clock",
+      aheadRemainingMs !== null && aheadRemainingMs > 60_000 && aheadRemainingMs <= MOBILE_TICKET_LIFETIME_LIMIT_MS,
+      typeof aheadCode === "string" ? { error: aheadCode } : { remainingMs: aheadRemainingMs },
+    );
+    const aheadTicket = typeof aheadCode === "string" ? null : parseMobileConnectUrl(aheadCode.qrData)?.ticket;
+    const aheadRedeem = aheadTicket
+      ? await fetch(`${apiUrl}/v1/mobile-auth/redeem`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ticket: aheadTicket, deviceId: randomUUID(), deviceName: "iPhone", platform: "ios" }),
+        })
+      : null;
+    check("the phone can use the code from the computer with the clock ahead", aheadRedeem?.status === 200, {
+      status: aheadRedeem?.status ?? null,
+    });
   } finally {
     await runCauseEffect(desktop.dispose());
   }
 } catch (cause) {
   error = cause instanceof Error ? cause.message : String(cause);
 } finally {
-  // Stop only the account server that this script started.
   if (server && server.exitCode === null) {
     const stopped = new Promise((done) => server?.once("exit", done));
     server.kill("SIGTERM");

@@ -1,0 +1,26 @@
+{
+  "upstream": "https://github.com/nightly-labs/openbot.git",
+  "branch": "main",
+  "remove": [".github/"],
+  "removeExcept": [
+    ".github/actions/",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/status-incident.yml",
+    ".github/dependabot.yml",
+    ".github/release-announcement.json",
+    ".github/workflows/ci.yml",
+    ".github/workflows/windows-installer-e2e.yml"
+  ],
+  "own": [
+    ".fork/",
+    ".github/CODEOWNERS",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/workflows/quality-checks.yml",
+    ".github/workflows/remote-desktop-runtime.yml",
+    ".github/workflows/upstream-sync.yml",
+    "FORK.md"
+  ],
+  "check": "bun run desktop:typecheck"
+}

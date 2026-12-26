@@ -2,32 +2,40 @@ import {
   type AgentAccessChange,
   type AgentAccessSnapshot,
   type BrowserProfileSummary,
+  type BrowserProxyComputer,
+  type BrowserProxySummary,
+  type ClientAgentModelOption,
+  type ClientAgentSummary,
   type HostStatus,
   type HostUpdateStatus,
-  type McpServerConfig,
-  type McpSignInState,
-  type McpTestResult,
   nextBrowserProfileHue,
+  parseBrowserProxyAddress,
   type ServerAuditEntry,
+  type SidebarLayoutSnapshot,
 } from "@openbot/contracts/ipc";
+import type { OwnerTransfer } from "@openbot/contracts/owner-transfer";
 import { sourceText } from "@openbot/i18n/source";
+import { Toaster } from "@openbot/ui";
 import { createSignal, createStore } from "solid-js";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import type { ServerBrowserProfilesOptions } from "../src/features/browser/ServerBrowserProfilesPanel";
+import { desktopEmailHost } from "../src/features/email/email-port";
+import { OwnerTransferPrompt } from "../src/features/servers/OwnerTransferPrompt";
 import type { ServerAuditOptions } from "../src/features/servers/ServerAuditSection";
-import type { McpPanelSignIn } from "../src/features/servers/ServerMcpPanel";
+import type { OwnerTransferCalls } from "../src/features/servers/ServerOwnerTransferSection";
 import type { ServerAgentAccessOptions } from "../src/features/servers/ServerRolesSection";
 import { ServerSettingsModal, type ServerSettingsModalProps } from "../src/features/servers/ServerSettingsModal";
 import {
+  STORY_AGENT_STATUS,
   STORY_AGENT_SUMMARIES,
   STORY_HOST_STATUS,
   STORY_HOSTED_SITES,
-  STORY_MCP_SERVERS,
+  STORY_MODELS,
   STORY_PRESENCE,
   STORY_SERVER_AUDIT_ENTRIES,
 } from "../src/preview/fixtures";
-import { createSignInHost } from "./mcp-sign-in-host";
+import { MANY_AGENTS } from "./marketplace-story-support";
 import {
   ServerSettingsStory,
   STORY_LOCAL_SERVER,
@@ -87,6 +95,7 @@ export const LocalFirstSetup: Story = {
       apiOnline: false,
       remoteDesktopReady: false,
       remoteDesktopScreenRecordingDenied: false,
+      remoteDesktopNeedsX11Session: false,
       remoteDesktopUnattended: false,
       remoteDesktopActiveSessions: 0,
       remoteDesktopMaxSessions: 4,
@@ -103,7 +112,6 @@ export const FirstSetupInvalidNameSmallViewport: Story = {
   },
 };
 
-/** Members of a server with no name yet: publishing generates one, so the switch is ready. */
 export const LocalFirstPublication: Story = {
   args: { ...LocalFirstSetup.args, initialSection: "members" },
 };
@@ -139,10 +147,29 @@ export const LocalOnline: Story = {
   },
 };
 
+export const EmailSetting: Story = {
+  args: { initialSection: "general", email: desktopEmailHost(localServer.id) },
+};
+
 export const ActionError: Story = {
   args: {
     loadError: "The server did not respond. Check the connection and try again.",
   },
+};
+
+export const RemoteOwnerInBrowser: Story = {
+  args: {
+    server: remoteServer,
+    hostStatus: null,
+    initialSection: "members",
+    onDownloadDesktopApp: fn(),
+  },
+  render: (args) => (
+    <>
+      <ServerSettingsStory settings={args} />
+      <Toaster />
+    </>
+  ),
 };
 
 export const RemoteAdministrator: Story = {
@@ -160,156 +187,6 @@ export const RemoteMember: Story = {
   },
 };
 
-/**
- * A joined server's MCP list. Granola asks for a sign-in on Test connection; Linear is signed in
- * already. Sign in shows the server's page from the host's browser: Allow finishes the sign-in, and
- * Cancel sign-in stops it.
- */
-const REMOTE_MCP_SERVERS: McpServerConfig[] = [
-  {
-    id: "mcp-granola",
-    name: "Granola",
-    transport: "http",
-    enabled: true,
-    command: "",
-    args: [],
-    env: [],
-    envPassthrough: [],
-    workingDirectory: "",
-    url: "https://mcp.granola.ai/mcp",
-    headers: [],
-  },
-  ...STORY_MCP_SERVERS.filter((config) => config.id === "mcp-linear" || config.id === "mcp-sqlite").map((config) => ({
-    ...config,
-    headers: [],
-  })),
-];
-
-export const RemoteMcpSignIn: Story = {
-  args: {
-    server: { ...remoteServer, role: "admin" },
-    hostStatus: null,
-    initialSection: "mcp",
-    mcpServers: REMOTE_MCP_SERVERS,
-  },
-  render: (args) => <McpSignInStory settings={args} />,
-};
-
-export const RemoteMcpMember: Story = {
-  args: {
-    server: { ...remoteServer, role: "member" },
-    hostStatus: null,
-    invites: [],
-    initialSection: "mcp",
-    mcpServers: REMOTE_MCP_SERVERS,
-  },
-  render: (args) => <McpSignInStory settings={args} />,
-};
-
-/**
- * This computer's MCP list after Granola refused its saved sign-in. The row asks for a new sign-in
- * with no test, and Sign in finishes at once. A joined host never reports a lost sign-in.
- */
-export const LocalMcpSignInNeeded: Story = {
-  args: {
-    initialSection: "mcp",
-    mcpServers: REMOTE_MCP_SERVERS,
-  },
-  render: (args) => (
-    <McpSignInStory
-      settings={args}
-      initial={{ "mcp-granola": { mcpServerId: "mcp-granola", signedIn: false, needsSignIn: true } }}
-    />
-  ),
-};
-
-/**
- * This computer's MCP list, to connect Granola. In Connect a custom MCP, paste
- * `https://mcp.granola.ai/mcp` into Command to launch: the form moves to Streamable HTTP. Save
- * tests the server, which asks for a sign-in, signs in, and then saves the row.
- */
-export const LocalMcpConnect: Story = {
-  args: {
-    initialSection: "mcp",
-    mcpServers: REMOTE_MCP_SERVERS.filter((config) => config.id !== "mcp-granola"),
-  },
-  render: (args) => <McpSignInStory settings={args} />,
-};
-
-function McpSignInStory(props: { settings: ServerSettingsModalProps; initial?: Record<string, McpSignInState> }) {
-  const [states, setStates] = createStore<Record<string, McpSignInState>>({
-    "mcp-linear": { mcpServerId: "mcp-linear", signedIn: true },
-    ...props.initial,
-  });
-  const [servers, setServers] = createSignal(props.settings.mcpServers ?? []);
-  const save = async (config: McpServerConfig) => {
-    const id = config.id || `mcp-${config.name.toLowerCase().replaceAll(" ", "-")}`;
-    // A draft signs in before it has an id: the new row keeps that sign-in.
-    if (!config.id && states[""]?.signedIn)
-      setStates((current) => {
-        current[id] = { mcpServerId: id, signedIn: true };
-        delete current[""];
-      });
-    setServers((list) =>
-      list.some((server) => server.id === id)
-        ? list.map((server) => (server.id === id ? { ...config, id } : server))
-        : [...list, { ...config, id }],
-    );
-  };
-  const local = props.settings.server.kind === "local";
-  const host = createSignInHost();
-  const waiting = new Map<string, (result: McpTestResult) => void>();
-  const finish = (url: string, result: McpTestResult) => {
-    host.close(url);
-    waiting.get(url)?.(result);
-    waiting.delete(url);
-  };
-  const signIn: McpPanelSignIn = {
-    states,
-    ...(local
-      ? {}
-      : {
-          remote: { hostName: props.settings.server.name, runtime: host.runtime, clipboard: true, pages: host.pages },
-        }),
-    start: (config) =>
-      new Promise((resolve) => {
-        waiting.set(config.url, (result) => {
-          if (!result.error)
-            setStates((current) => {
-              current[config.id] = { mcpServerId: config.id, signedIn: true };
-            });
-          resolve(result);
-        });
-        if (local) finish(config.url, { toolCount: 6, error: null });
-        else host.open(config.url, config.name, () => finish(config.url, { toolCount: 6, error: null }));
-      }),
-    cancel: async (url) => finish(url, { toolCount: 0, error: sourceText("error.backend.mcpSignInCancelled") }),
-    signOut: async (id) =>
-      setStates((current) => {
-        delete current[id];
-      }),
-  };
-  const test = async (config: McpServerConfig): Promise<McpTestResult> => {
-    if (config.transport === "http" && !states[config.id]?.signedIn)
-      return { toolCount: 0, error: sourceText("error.backend.mcpSignInRequired") };
-    return { toolCount: 6, error: null };
-  };
-  return (
-    <ServerSettingsStory
-      settings={{
-        ...props.settings,
-        get mcpServers() {
-          return servers();
-        },
-        mcpSignIn: signIn,
-        onTestMcpServer: test,
-        onSaveMcpServer: save,
-      }}
-    />
-  );
-}
-
-/** A Starter server with one site of its own and one unlinked site from before it was registered. */
 export const Sites: Story = {
   args: {
     initialSection: "sites",
@@ -329,14 +206,55 @@ const STORY_BROWSER_PROFILES: BrowserProfileSummary[] = [
   { id: "1b2c3d4e5f60718293a4b5c6d7e8f90a", name: "Personal", hue: 150, agentIds: [], tabCount: 0 },
 ];
 
-/** Profiles in memory, so add, rename, color, clear and delete change the list as the host does. */
-function storyBrowserProfiles(initial: readonly BrowserProfileSummary[]): ServerBrowserProfilesOptions {
-  // Five agents in all: the ones that no named profile has use the shared profile.
+const STORY_BROWSER_PROXIES: BrowserProxySummary[] = [
+  {
+    id: "5c6d7e8f90a1b2c3d4e5f60718293a4b",
+    scheme: "socks5",
+    host: "home.example.net",
+    port: 1080,
+    username: "agent",
+    hasPassword: true,
+    profileIds: ["0a1b2c3d4e5f60718293a4b5c6d7e8f9"],
+    failure: null,
+  },
+];
+
+const STORY_BROWSER_COMPUTERS: BrowserProxyComputer[] = [
+  {
+    id: "7e8f90a1b2c3d4e5f60718293a4b5c6d",
+    memberId: "member-ada",
+    name: "Ada Lovelace",
+    online: true,
+    mine: false,
+    profileIds: ["f9e8d7c6b5a4938271605f4e3d2c1b0a"],
+    failure: null,
+  },
+];
+
+interface StoryComputers {
+  computers: readonly BrowserProxyComputer[];
+  sharing: boolean;
+}
+
+function storyBrowserProfiles(
+  initial: readonly BrowserProfileSummary[],
+  initialProxies: readonly BrowserProxySummary[] = [],
+  initialComputers?: StoryComputers,
+): ServerBrowserProfilesOptions {
   const [state, setState] = createStore<{
     profiles: BrowserProfileSummary[] | undefined;
     sharedAgentIds: string[] | undefined;
+    proxies: BrowserProxySummary[] | undefined;
+    computers: BrowserProxyComputer[] | undefined;
+    sharing: boolean | undefined;
   }>({
     profiles: initial.map((profile) => ({ ...profile, agentIds: [...profile.agentIds] })),
+    proxies: initialProxies.map((proxy) => ({ ...proxy, profileIds: [...proxy.profileIds] })),
+    computers: (initialComputers?.computers ?? []).map((computer) => ({
+      ...computer,
+      profileIds: [...computer.profileIds],
+    })),
+    sharing: initialComputers?.sharing,
     sharedAgentIds: ["chief", "research", "sales", "writer", "support"].filter(
       (agentId) => !initial.some((profile) => profile.agentIds.includes(agentId)),
     ),
@@ -354,7 +272,6 @@ function storyBrowserProfiles(initial: readonly BrowserProfileSummary[]): Server
     store: {
       state,
       refresh: async () => undefined,
-      // The story is one window, so no other device changes the profiles.
       follow: () => () => undefined,
       create: async (name) => {
         if (state.profiles?.some((profile) => profile.name.toLowerCase() === name.toLowerCase()))
@@ -390,15 +307,72 @@ function storyBrowserProfiles(initial: readonly BrowserProfileSummary[]): Server
         setState((draft) => {
           const index = draft.profiles?.findIndex((item) => item.id === profileId) ?? -1;
           if (index < 0) return;
-          // A delete moves the agents of the profile to the shared profile.
           draft.sharedAgentIds?.push(...(draft.profiles?.[index]?.agentIds ?? []));
           draft.profiles?.splice(index, 1);
+        }),
+      saveProxy: async (input) => {
+        const parsed = parseBrowserProxyAddress(input.address);
+        if (parsed === null) throw new Error(sourceText("error.backend.browserProxyAddressInvalid"));
+        const { scheme, host, port, username, password } = parsed;
+        const id = input.proxyId ?? crypto.randomUUID().replaceAll("-", "");
+        setState((draft) => {
+          const proxies = draft.proxies ?? [];
+          const existing = proxies.find((proxy) => proxy.id === id);
+          const fields = {
+            scheme,
+            host,
+            port,
+            username,
+            hasPassword: password !== null || (existing?.hasPassword === true && input.keepPassword === true),
+          };
+          if (existing) Object.assign(existing, fields);
+          else proxies.push({ id, ...fields, profileIds: [], failure: null });
+          draft.proxies = proxies;
+          if (input.assignTo !== undefined) assignStoryProxy(draft, input.assignTo, id);
+        });
+      },
+      removeProxy: async (proxyId) =>
+        setState((draft) => {
+          draft.proxies = draft.proxies?.filter((proxy) => proxy.id !== proxyId);
+          draft.computers = draft.computers?.filter((computer) => computer.id !== proxyId);
+        }),
+      setProfileProxy: async (profileId, proxyId) => setState((draft) => assignStoryProxy(draft, profileId, proxyId)),
+      setSharing: async (sharing, assignTo) =>
+        setState((draft) => {
+          draft.sharing = sharing;
+          const computers = draft.computers ?? [];
+          let mine = computers.find((computer) => computer.mine);
+          if (sharing && !mine) {
+            mine = {
+              id: crypto.randomUUID().replaceAll("-", ""),
+              memberId: "member-you",
+              name: "You",
+              online: true,
+              mine: true,
+              profileIds: [],
+              failure: null,
+            };
+            computers.push(mine);
+          }
+          if (mine) mine.online = sharing;
+          draft.computers = computers;
+          if (mine && assignTo !== undefined) assignStoryProxy(draft, assignTo, mine.id);
         }),
     },
   };
 }
 
-/** The named browser profiles of this computer: a color, a name, and one menu for each profile. */
+function assignStoryProxy(
+  draft: { proxies: BrowserProxySummary[] | undefined; computers: BrowserProxyComputer[] | undefined },
+  profileId: string,
+  proxyId: string | null,
+): void {
+  for (const proxy of [...(draft.proxies ?? []), ...(draft.computers ?? [])]) {
+    proxy.profileIds = proxy.profileIds.filter((id) => id !== profileId);
+    if (proxy.id === proxyId) proxy.profileIds.push(profileId);
+  }
+}
+
 export const BrowserProfiles: Story = {
   args: { initialSection: "browser-profiles" },
   render: (args) => (
@@ -406,7 +380,75 @@ export const BrowserProfiles: Story = {
   ),
 };
 
-/** No named profile yet: the agents use the shared profile or their own. */
+export const BrowserProfilesWithProxies: Story = {
+  args: { initialSection: "browser-profiles" },
+  render: (args) => (
+    <ServerSettingsStory
+      settings={{ ...args, browserProfiles: storyBrowserProfiles(STORY_BROWSER_PROFILES, STORY_BROWSER_PROXIES) }}
+    />
+  ),
+};
+
+export const BrowserProfilesProxyFailing: Story = {
+  args: { initialSection: "browser-profiles" },
+  render: (args) => (
+    <ServerSettingsStory
+      settings={{
+        ...args,
+        browserProfiles: storyBrowserProfiles(
+          STORY_BROWSER_PROFILES,
+          STORY_BROWSER_PROXIES.map((proxy): BrowserProxySummary => ({ ...proxy, failure: "unreachable" })),
+        ),
+      }}
+    />
+  ),
+};
+
+export const BrowserProfilesProxySignInRefused: Story = {
+  args: { initialSection: "browser-profiles" },
+  render: (args) => (
+    <ServerSettingsStory
+      settings={{
+        ...args,
+        browserProfiles: storyBrowserProfiles(
+          STORY_BROWSER_PROFILES,
+          STORY_BROWSER_PROXIES.map((proxy): BrowserProxySummary => ({ ...proxy, failure: "signIn" })),
+        ),
+      }}
+    />
+  ),
+};
+
+export const BrowserProfilesWithComputers: Story = {
+  args: { initialSection: "browser-profiles" },
+  render: (args) => (
+    <ServerSettingsStory
+      settings={{
+        ...args,
+        browserProfiles: storyBrowserProfiles(STORY_BROWSER_PROFILES, STORY_BROWSER_PROXIES, {
+          computers: STORY_BROWSER_COMPUTERS,
+          sharing: false,
+        }),
+      }}
+    />
+  ),
+};
+
+export const BrowserProfilesComputerOffline: Story = {
+  args: { initialSection: "browser-profiles" },
+  render: (args) => (
+    <ServerSettingsStory
+      settings={{
+        ...args,
+        browserProfiles: storyBrowserProfiles(STORY_BROWSER_PROFILES, [], {
+          computers: STORY_BROWSER_COMPUTERS.map((computer) => ({ ...computer, online: false })),
+          sharing: false,
+        }),
+      }}
+    />
+  ),
+};
+
 export const BrowserProfilesEmpty: Story = {
   args: { initialSection: "browser-profiles" },
   render: (args) => <ServerSettingsStory settings={{ ...args, browserProfiles: storyBrowserProfiles([]) }} />,
@@ -525,22 +567,90 @@ export const ContainerReleaseAvailable: Story = {
   ),
 };
 
-/**
- * The roles of one story server: Research is closed to Everyone, Legal chats with it, and Finance
- * reads Sales. A save keeps its change until Storybook loads the story file again.
- */
+const STORY_ROLE_FOLDERS: SidebarLayoutSnapshot = {
+  revision: 1,
+  sections: [
+    { id: "folder-leadership", name: "Leadership" },
+    { id: "folder-operations", name: "Operations" },
+    { id: "folder-finance", name: "Finance", parentId: "folder-operations" },
+    { id: "folder-people", name: "People", parentId: "folder-operations" },
+    { id: "folder-quality", name: "Quality" },
+  ],
+  order: [
+    "people",
+    "folder-leadership",
+    "folder-operations",
+    "folder-finance",
+    "folder-people",
+    "folder-quality",
+    "unassigned",
+  ],
+  agentAssignments: {
+    chief: "folder-leadership",
+    "board-prep": "folder-leadership",
+    "investor-updates": "folder-leadership",
+    procurement: "folder-operations",
+    "it-helpdesk": "folder-operations",
+    billing: "folder-finance",
+    "finance-close": "folder-finance",
+    payroll: "folder-finance",
+    pricing: "folder-finance",
+    recruiting: "folder-people",
+    "hiring-pipeline": "folder-people",
+    qa: "folder-quality",
+    "mobile-qa": "folder-quality",
+    "web-qa": "folder-quality",
+    "code-review": "folder-quality",
+  },
+  agentOrder: [],
+};
+
 function storyAgentAccess(): ServerAgentAccessOptions {
   let stored: AgentAccessChange = {
     revision: 3,
-    everyone: { research: "none", sales: "view" },
+    everyone: {
+      research: "none",
+      sales: "view",
+      payroll: "none",
+      "finance-close": "none",
+      "board-prep": "none",
+      "investor-updates": "none",
+      recruiting: "none",
+      "hiring-pipeline": "none",
+      billing: "view",
+      pricing: "view",
+      procurement: "view",
+      "it-helpdesk": "chat",
+      "code-review": "chat",
+    },
     roles: [
+      {
+        id: "role-finance",
+        name: "Finance",
+        agents: {
+          sales: "manage",
+          payroll: "manage",
+          "finance-close": "manage",
+          billing: "manage",
+          pricing: "manage",
+          procurement: "manage",
+          "board-prep": "chat",
+          "investor-updates": "chat",
+        },
+        memberIds: ["member-jon", "member-maya"],
+      },
       { id: "role-legal", name: "Legal", agents: { research: "chat" }, memberIds: ["member-jon"] },
-      { id: "role-finance", name: "Finance", agents: { sales: "manage" }, memberIds: ["member-jon", "member-maya"] },
+      {
+        id: "role-engineering",
+        name: "Engineering",
+        agents: { "code-review": "manage", "it-helpdesk": "manage" },
+        memberIds: [],
+      },
     ],
   };
   const read = (): AgentAccessSnapshot => ({
     ...structuredClone(stored),
-    mine: Object.fromEntries(STORY_AGENT_SUMMARIES.map((agent) => [agent.id, "manage" as const])),
+    mine: Object.fromEntries(MANY_AGENTS.map((agent) => [agent.id, "manage" as const])),
   });
   return {
     calls: {
@@ -550,11 +660,11 @@ function storyAgentAccess(): ServerAgentAccessOptions {
         return read();
       },
     },
-    listAgents: async () => STORY_AGENT_SUMMARIES.slice(0, 3),
+    listAgents: async () => MANY_AGENTS,
+    folders: () => STORY_ROLE_FOLDERS,
   };
 }
 
-/** Everyone, then the custom roles. A role page sets the level of each agent. */
 export const Roles: Story = {
   args: { initialSection: "roles", agentAccess: storyAgentAccess() },
 };
@@ -566,10 +676,6 @@ function storyServerAudit(entries: ServerAuditEntry[]): ServerAuditOptions {
   };
 }
 
-/**
- * The changes to members, roles and agent access, newest first, with a filter and a search. The
- * story passes plain settings, not the Storybook args store, so the member list reaches the dialog.
- */
 export const AuditLog: Story = {
   render: () => (
     <ServerSettingsStory
@@ -583,7 +689,6 @@ export const AuditLog: Story = {
   ),
 };
 
-/** No change yet. */
 export const AuditLogEmpty: Story = {
   render: () => (
     <ServerSettingsStory
@@ -592,16 +697,138 @@ export const AuditLogEmpty: Story = {
   ),
 };
 
-/** The role menu of each member row holds the server role and the custom roles. */
 export const MembersWithRoles: Story = {
   args: { initialSection: "members", agentAccess: storyAgentAccess() },
 };
 
-/** Only the owner and no invitation: sample invitations land behind the invite action, one at a time. */
 export const MembersEmpty: Story = {
   args: {
     initialSection: "members",
     members: STORY_PRESENCE.members.filter((member) => member.role === "owner"),
     invites: [],
   },
+};
+
+const STORY_OWNER_TRANSFER: OwnerTransfer = {
+  transferId: "transfer-story",
+  hostId: remoteServer.id,
+  hostName: remoteServer.name,
+  fromEmail: "person@example.com",
+  fromName: "Norbert",
+  toEmail: "ada@example.com",
+  createdAt: Date.parse("2026-11-19T10:00:00.000Z"),
+  expiresAt: Date.parse("2026-11-26T10:00:00.000Z"),
+};
+
+function storyOwnerTransfer(pending: OwnerTransfer | null): OwnerTransferCalls {
+  let transfer = pending;
+  return {
+    getOwnerTransfer: async () => transfer,
+    startOwnerTransfer: async (email) => {
+      transfer = { ...STORY_OWNER_TRANSFER, toEmail: email };
+      return transfer;
+    },
+    cancelOwnerTransfer: async () => {
+      transfer = null;
+    },
+  };
+}
+
+export const OwnerTransferStart: Story = {
+  args: {
+    server: { ...remoteServer, role: "owner" },
+    hostStatus: null,
+    initialSection: "members",
+    ownerTransfer: storyOwnerTransfer(null),
+  },
+};
+
+export const OwnerTransferPending: Story = {
+  args: {
+    server: { ...remoteServer, role: "owner" },
+    hostStatus: null,
+    initialSection: "members",
+    ownerTransfer: storyOwnerTransfer(STORY_OWNER_TRANSFER),
+  },
+};
+
+export const OwnerTransferPendingForAdministrator: Story = {
+  args: {
+    server: { ...remoteServer, role: "admin" },
+    hostStatus: null,
+    initialSection: "members",
+    ownerTransfer: storyOwnerTransfer(STORY_OWNER_TRANSFER),
+  },
+};
+
+export const OwnerTransferIncoming: Story = {
+  render: () => (
+    <>
+      <OwnerTransferPrompt
+        calls={{
+          list: async () => [STORY_OWNER_TRANSFER],
+          accept: async () => ({ hostId: STORY_OWNER_TRANSFER.hostId, hostName: STORY_OWNER_TRANSFER.hostName }),
+          decline: async () => undefined,
+        }}
+        reloadKey={0}
+        onAccepted={fn()}
+      />
+      <Toaster />
+    </>
+  ),
+};
+
+export const Personality: Story = {
+  args: { initialSection: "personality", hostPersonality: {}, hostSharedInstructions: {} },
+};
+
+const STORY_NEWEST_MODEL: ClientAgentModelOption = {
+  provider: "claude",
+  id: "claude-opus-5-6",
+  name: "Claude Opus 5.6",
+  description: "Most capable Claude model for complex work.",
+  defaultReasoningEffort: "high",
+  supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+};
+
+const STORY_MODEL_MIX: ReadonlyArray<Pick<ClientAgentSummary, "provider" | "model" | "reasoningEffort">> = [
+  { provider: "claude", model: "claude-opus-5-5", reasoningEffort: "high" },
+  { provider: "claude", model: "claude-opus-5-5", reasoningEffort: "medium" },
+  { provider: "claude", model: "claude-sonnet-5", reasoningEffort: "high" },
+  { provider: "codex", model: "gpt-5.6-luna", reasoningEffort: "medium" },
+  { provider: "claude", model: "claude-haiku-5-5", reasoningEffort: "medium" },
+  { provider: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" },
+  { provider: "grok", model: "grok-4.7", reasoningEffort: "medium" },
+];
+
+function storyAgentModels(): NonNullable<ServerSettingsModalProps["agentDefaults"]> {
+  const agents = MANY_AGENTS.map((agent, index) => ({
+    ...agent,
+    ...STORY_MODEL_MIX[index % STORY_MODEL_MIX.length],
+  }));
+  return {
+    listAgents: async () => agents.map((agent) => ({ ...agent })),
+    models: {
+      calls: {
+        getStatus: async () => STORY_AGENT_STATUS,
+        listModels: async () => [STORY_NEWEST_MODEL, ...STORY_MODELS],
+        listAgents: async () => agents.map((agent) => ({ ...agent })),
+        updateAgent: async ({ agentId, provider, model, reasoningEffort }) => {
+          const agent = agents.find((item) => item.id === agentId);
+          if (!agent) return;
+          if (provider && model) Object.assign(agent, { provider, model });
+          if (reasoningEffort) agent.reasoningEffort = reasoningEffort;
+        },
+      },
+    },
+  };
+}
+
+export const AgentModels: Story = {
+  render: (args) => (
+    <>
+      <ServerSettingsStory settings={{ ...args, initialSection: "agents", agentDefaults: storyAgentModels() }} />
+      <Toaster />
+    </>
+  ),
 };

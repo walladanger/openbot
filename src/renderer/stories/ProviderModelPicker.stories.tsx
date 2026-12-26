@@ -25,7 +25,6 @@ export const Pill: Story = {
   args: { reasoningEffort: "medium", onReasoningEffortChange: fn() },
 };
 
-/** A Claude model with every effort level. */
 export const AllEffortLevels: Story = {
   args: {
     provider: "claude",
@@ -40,6 +39,65 @@ export const AllEffortLevels: Story = {
   },
 };
 
+export const CodexPersistent: Story = {
+  args: { value: "gpt-6.3-astra", reasoningEffort: "persistent", onReasoningEffortChange: fn() },
+};
+
+export const LimitedEffort: Story = {
+  args: {
+    provider: "claude",
+    value: "claude-opus-5-5",
+    modelOptions: STORY_MODELS.map((model) =>
+      model.id === "claude-opus-5-5" ? { ...model, supportedReasoningEfforts: ["low", "medium"] } : model,
+    ),
+    reasoningEffort: "medium",
+    onReasoningEffortChange: fn(),
+  },
+};
+
+export const Ultrafast: Story = {
+  args: {
+    value: "gpt-5.6-sol",
+    reasoningEffort: "high",
+    onReasoningEffortChange: fn(),
+    fastMode: true,
+    ultrafast: true,
+    onFastModeChange: fn(),
+  },
+};
+
+const openRouterModel = (id: string, name: string, speeds: "" | "fast" | "ultrafast") => ({
+  provider: "openrouter" as const,
+  id,
+  name,
+  description: "",
+  defaultReasoningEffort: "high" as const,
+  supportedReasoningEfforts: ["low" as const, "medium" as const, "high" as const],
+  ...(speeds ? { fastServiceTier: "fast" } : {}),
+  ...(speeds === "ultrafast" ? { ultrafastServiceTier: "ultrafast" } : {}),
+});
+
+export const OpenRouterSpeed: Story = {
+  args: {
+    provider: "openrouter",
+    value: "deepseek/deepseek-v4.1-flash-1214",
+    agentStatus: {
+      ...STORY_AGENT_STATUS,
+      providers: [{ id: "openrouter", state: "available", version: "1.10.0", message: null, email: null }],
+    },
+    modelOptions: [
+      openRouterModel("deepseek/deepseek-v4.1-flash-1214", "DeepSeek: DeepSeek V4.1 Flash (1214)", "ultrafast"),
+      openRouterModel("deepseek/deepseek-v4-pro", "DeepSeek: DeepSeek V4 Pro", "fast"),
+      openRouterModel("anthropic/claude-sonnet-5.5", "Anthropic: Claude Sonnet 5.5", ""),
+    ],
+    reasoningEffort: "high",
+    onReasoningEffortChange: fn(),
+    fastMode: true,
+    ultrafast: true,
+    onFastModeChange: fn(),
+  },
+};
+
 export const Field: Story = {
   args: { variant: "field", label: "Model" },
 };
@@ -48,7 +106,6 @@ export const Disabled: Story = {
   args: { disabled: true, disabledReason: "Choose a provider first." },
 };
 
-/** Providers that cannot run stay off the rail. The agent's own provider stays, with its message. */
 export const UnavailableProvidersOpen: Story = {
   args: {
     modelOptions: STORY_MODELS.filter((model) => model.provider === "claude"),
@@ -68,7 +125,6 @@ export const UnavailableProvidersOpen: Story = {
   },
 };
 
-/** Signed-out providers stay off the rail, and the plus opens the settings. */
 export const ConnectedProvidersOnly: Story = {
   args: {
     onManageProviders: fn(),
@@ -203,7 +259,6 @@ const customProviders = [
   },
 ];
 
-/** Nothing configured: the Custom tab is the one entry point, so it must not be a dead end. */
 export const CustomTabEmpty: Story = {
   args: {
     provider: "opencode",
@@ -231,10 +286,133 @@ export const CustomTabWithModels: Story = {
   },
 };
 
-/** The same catalog on the OpenCode tab, which must not list the two custom endpoints again. */
+export const CustomTabPending: Story = {
+  args: {
+    provider: "opencode",
+    value: "opencode/example",
+    agentStatus: { ...STORY_AGENT_STATUS, providers: [{ ...openCodeStatus.providers[0], endpointsPending: true }] },
+    customProviders,
+    onAddCustomProvider: fn(),
+    onManageProviders: fn(),
+    modelOptions: openCodeCatalog([["opencode/example", "OpenCode Zen/Example"]]),
+  },
+};
+
+export const CustomTabUnlisted: Story = {
+  args: {
+    ...CustomTabPending.args,
+    agentStatus: { ...STORY_AGENT_STATUS, providers: [{ ...openCodeStatus.providers[0], endpointsPending: false }] },
+  },
+};
+
+const qwenCodeAgent = {
+  id: "qwen-code",
+  name: "Qwen Code",
+  command: "qwen",
+  args: ["--acp"],
+  envNames: [],
+  resolvedCommand: "/usr/local/bin/qwen",
+};
+
+const qwenCodeModel = {
+  provider: "acp" as const,
+  id: "qwen-code/default",
+  name: "Qwen Code/Default",
+  description: "Custom agent model",
+  defaultReasoningEffort: "medium" as const,
+  supportedReasoningEfforts: ["medium" as const],
+};
+
+const acpStatus = { id: "acp" as const, state: "available" as const, version: null, message: null };
+
+export const CustomTabUnlistedWithAgent: Story = {
+  args: {
+    provider: "acp",
+    value: "qwen-code/default",
+    agentStatus: {
+      ...STORY_AGENT_STATUS,
+      providers: [{ ...openCodeStatus.providers[0], endpointsPending: false }, acpStatus],
+    },
+    customProviders,
+    customAgents: [qwenCodeAgent],
+    onManageProviders: fn(),
+    modelOptions: [qwenCodeModel],
+  },
+};
+
+export const CustomTabOpenCodeMissingWithAgent: Story = {
+  args: {
+    ...CustomTabUnlistedWithAgent.args,
+    agentStatus: {
+      ...STORY_AGENT_STATUS,
+      providers: [{ id: "opencode", state: "not-installed", version: null, message: null }, acpStatus],
+    },
+    runtimeStatuses: { opencode: { phase: "not-downloaded", progress: null, message: null, version: null } },
+    onDownloadProvider: fn(),
+  },
+};
+
 export const OpenCodeTabExcludesCustom: Story = {
   args: {
     ...CustomTabWithModels.args,
     value: "opencode/example-free",
+  },
+};
+
+const spentWeekResetsAt = Math.floor(Date.now() / 1_000) + 3 * 24 * 60 * 60;
+
+const usageLimitArgs: Parameters<typeof ProviderModelPicker>[0] = {
+  ...args,
+  provider: "claude",
+  value: "claude-opus-5-5",
+  reasoningEffort: "high",
+  onReasoningEffortChange: fn(),
+  accountUsage: {
+    limits: [
+      {
+        id: "claude",
+        primary: { usedPercent: 64, windowDurationMins: 300, resetsAt: spentWeekResetsAt - 2 * 24 * 60 * 60 },
+        secondary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: spentWeekResetsAt },
+      },
+      {
+        id: "codex",
+        primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: spentWeekResetsAt },
+        secondary: null,
+      },
+    ],
+  },
+};
+
+export const UsageLimitReached: Story = { render: () => <ProviderModelPicker {...usageLimitArgs} /> };
+
+const codexOllamaModels = ["gemma4:latest", "qwen3.6:latest", "glm-5.2:cloud", "kimi-k2.7-code:cloud"].map((id) => ({
+  provider: "codex" as const,
+  id,
+  name: id,
+  description: "Codex model discovered from the local CLI.",
+  defaultReasoningEffort: "medium" as const,
+  supportedReasoningEfforts: ["medium" as const],
+}));
+
+const codexStatusWithSource = (modelSource: { kind: "provider"; name: string } | { kind: "catalog" }) => ({
+  ...STORY_AGENT_STATUS,
+  providers: STORY_AGENT_STATUS.providers?.map((provider) =>
+    provider.id === "codex" ? { ...provider, modelSource } : provider,
+  ),
+});
+
+export const CodexModelProviderSource: Story = {
+  args: {
+    value: "gemma4:latest",
+    modelOptions: [...codexOllamaModels, ...STORY_MODELS.filter((model) => model.provider !== "codex")],
+    agentStatus: codexStatusWithSource({ kind: "provider", name: "Ollama" }),
+  },
+};
+
+export const CodexModelCatalogSource: Story = {
+  args: {
+    value: "gemma4:latest",
+    modelOptions: [...codexOllamaModels, ...STORY_MODELS.filter((model) => model.provider !== "codex")],
+    agentStatus: codexStatusWithSource({ kind: "catalog" }),
   },
 };

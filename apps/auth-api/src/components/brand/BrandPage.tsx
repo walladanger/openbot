@@ -12,14 +12,12 @@ import {
 } from "../../lib/brand-assets";
 import { BRAND_ROUTE } from "../../lib/brand-page";
 import { LandingFooter } from "../landing/LandingFooter";
+import { LandingIcon } from "../landing/LandingIcon";
 import { SiteHeader } from "../landing/SiteHeader";
 import { copyBrandSvg, saveBrandPng, saveBrandZip } from "./brand-files";
 
-/** How long "Copied" stays on a copy button. */
 const COPIED_MS = 1600;
 
-// The /brand page: the mark on a lilac panel, then every logo file in three groups. Each logo is an
-// <img> of its served SVG file, so a right-click opens the browser's own image menu.
 export function BrandPage() {
   onSettled(() => landingAnalytics.start(document, window.location.hostname, BRAND_ROUTE));
 
@@ -46,10 +44,6 @@ export function BrandPage() {
   );
 }
 
-/**
- * The face of the mark on a lilac panel. The eyes follow the pointer anywhere on the panel, a click
- * on it winks, and five fast clicks make the whole panel flash the brand colors.
- */
 function BrandStage() {
   const [panel, setPanel] = createSignal<HTMLDivElement>();
   return (
@@ -66,7 +60,6 @@ function DownloadAllButton() {
     try {
       await saveBrandZip();
     } catch {
-      // The browser could not draw a file. Nothing is saved, and the button can try again.
     } finally {
       setBusy(false);
     }
@@ -75,10 +68,10 @@ function DownloadAllButton() {
     <button
       type="button"
       class="landing-button landing-button-primary landing-button-md"
-      data-icon="download"
       disabled={busy()}
       onClick={() => void download()}
     >
+      <LandingIcon name="download" />
       {busy() ? "Preparing files…" : "Download all"}
     </button>
   );
@@ -151,18 +144,18 @@ function BrandAssetCard(props: { asset: BrandAsset }) {
         <div class="brand-card-actions">
           <a
             class="landing-button landing-button-secondary landing-button-sm"
-            data-icon="download"
             href={brandAssetPath(props.asset)}
             download={`${props.asset.file}.svg`}
           >
+            <LandingIcon name="download" />
             SVG
           </a>
           <button
             type="button"
             class="landing-button landing-button-secondary landing-button-sm"
-            data-icon="download"
             onClick={() => void saveBrandPng(props.asset).catch(() => undefined)}
           >
+            <LandingIcon name="download" />
             PNG
           </button>
           <CopySvgButton asset={props.asset} />
@@ -179,7 +172,6 @@ function CopySvgButton(props: { asset: BrandAsset }) {
     try {
       await copyBrandSvg(props.asset);
     } catch {
-      // The clipboard is not allowed. The SVG button still saves the file.
       return;
     }
     setCopied(true);
@@ -188,12 +180,8 @@ function CopySvgButton(props: { asset: BrandAsset }) {
   };
   onSettled(() => () => clearTimeout(timer));
   return (
-    <button
-      type="button"
-      class="landing-button landing-button-secondary landing-button-sm"
-      data-icon={copied() ? "check" : "copy"}
-      onClick={() => void copy()}
-    >
+    <button type="button" class="landing-button landing-button-secondary landing-button-sm" onClick={() => void copy()}>
+      <LandingIcon name={copied() ? "check" : "copy"} />
       {copied() ? "Copied" : "Copy SVG"}
     </button>
   );

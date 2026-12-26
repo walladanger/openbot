@@ -3,7 +3,13 @@ import {
   OPENBOT_AGENT_TEMPLATE_PATH_PREFIX,
   parseAgentTemplateUrl,
 } from "@openbot/contracts/agent-template-links";
+import { createWebAppEmailUrl, parseOpenBotEmailUrl } from "@openbot/contracts/email-links";
 import { parseInviteUrl, selfHostedApiOrigin } from "@openbot/contracts/invite-links";
+import {
+  type McpInstallRequest,
+  OPENBOT_MCP_INSTALL_PATH,
+  parseMcpInstallUrl,
+} from "@openbot/contracts/mcp-install-links";
 import { parseMobileConnectUrl } from "@openbot/contracts/mobile-connect";
 import { createPluginShareUrl, parsePluginUrl } from "@openbot/contracts/plugin-links";
 
@@ -12,17 +18,20 @@ export type IncomingLink =
   | { kind: "pairing"; url: string }
   | { kind: "plugin"; url: string }
   | { kind: "template"; url: string; templateId: string }
+  | { kind: "email"; url: string }
+  | { kind: "mcpInstall"; url: string; request: McpInstallRequest }
   | { kind: "invalid" };
 
 function parseIncomingLink(value: string): IncomingLink {
-  // The other link kinds have separate parsers and cannot weaken invitation validation.
   if (isInviteLink(value)) return { kind: "invite", url: value };
+  const email = parseOpenBotEmailUrl(value);
+  if (email) return { kind: "email", url: createWebAppEmailUrl(email) };
   try {
     const templateId = parseAgentTemplateUrl(value);
     return { kind: "template", url: createAgentTemplateShareUrl(templateId), templateId };
-  } catch {
-    // Not an agent link.
-  }
+  } catch {}
+  const mcpInstall = parseMcpInstallUrl(value);
+  if (mcpInstall) return { kind: "mcpInstall", url: value, request: mcpInstall };
   try {
     const url = new URL(value);
     const pairing = parseMobileConnectUrl(value);
@@ -35,18 +44,11 @@ function parseIncomingLink(value: string): IncomingLink {
   }
 }
 
-/**
- * The session is not loaded when the system opens a link, so an `openbot://join` link for any
- * self-hosted account service counts as an invitation here. The add-server screen checks it again
- * with the service of the session, and refuses a link for another service.
- */
 function isInviteLink(value: string): boolean {
   try {
     parseInviteUrl(value);
     return true;
-  } catch {
-    // Not an invitation for our service.
-  }
+  } catch {}
   try {
     const url = new URL(value);
     if (url.protocol !== "openbot:") return false;
@@ -57,8 +59,6 @@ function isInviteLink(value: string): boolean {
   }
 }
 
-// Bearer tokens never enter navigation params, persisted state, or analytics.
-// The bounded memory store also keeps an invitation through the QR sign-in flow.
 const requests = new Map<string, IncomingLink>();
 let sequence = 0;
 export function rememberIncomingLink(link: IncomingLink): string {
@@ -84,19 +84,25 @@ export function forgetIncomingLink(id: string | undefined): void {
   if (id) requests.delete(id);
 }
 
-/** The newest invitation or agent link, which the screen opens again after sign-in. */
 export function pendingSignInLinkId(): string | undefined {
-  return [...requests].reverse().find(([, link]) => link.kind === "invite" || link.kind === "template")?.[0];
+  return [...requests]
+    .reverse()
+    .find(
+      ([, link]) =>
+        link.kind === "invite" ||
+        link.kind === "template" ||
+        (link.kind === "mcpInstall" && link.request.status === "ready"),
+    )?.[0];
 }
 
-export function redirectIncomingLink(path: string): string {
-  if (path === "openbot://" || path === "openbot:///" || path === "openbot:") return "/";
-  // Expo Go and ordinary internal routes retain Expo Router's normal behavior.
+export function redirectIncomingLink(path: string, initial: boolean): string | null {
+  if (path === "openbot://" || path === "openbot:///" || path === "openbot:") return initial ? "/" : null;
   if (/^exps?:\/\//u.test(path)) return path;
   if (path.startsWith("/") && !path.startsWith("//")) {
     const url = new URL(path, "https://openbot.run");
     if (
       url.pathname !== "/join" &&
+      url.pathname !== OPENBOT_MCP_INSTALL_PATH &&
       !url.pathname.startsWith("/plugins/") &&
       !url.pathname.startsWith(OPENBOT_AGENT_TEMPLATE_PATH_PREFIX)
     )

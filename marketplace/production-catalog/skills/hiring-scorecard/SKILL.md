@@ -14,7 +14,8 @@ description: "Turn role requirements into competencies, structured questions for
 ## Inputs
 
 1. **Role requirements.** First look for a signed-in tab with the job description or the hiring plan
-   (`openbot_browser.list_tabs`), or an installed plugin such as Notion (`tool_search`). Else ask the user to
+   (`openbot_browser.list_tabs`), or the tools of an installed plugin such as Notion, which
+   `openbot.tool_search` does not list. Else ask the user to
    paste the job description and the level.
 2. **Real work.** Two or three tasks the person will do in the first 90 days. If the user gives none, ask once
    with `ask_user`. Competencies come from this work, not from the job title.
@@ -60,7 +61,9 @@ Rules: a score needs a quote or a concrete note from the interview. "Good cultur
 Role: <title, level> — loop of <n> interviews
 
 Competencies and coverage
+
 | Competency | From requirement | Interviewer |
+| --- | --- | --- |
 
 Prep pack — <interviewer>
 Focus: <competency 1>, <competency 2>
@@ -69,7 +72,10 @@ Anchors: 1 ... 2 ... 3 ... 4 ...
 Do not ask: age, family, health, religion, nationality, or plans outside work.
 
 Debrief — <candidate reference>
+
 | Competency | <Interviewer A> | <Interviewer B> | Evidence |
+| --- | --- | --- | --- |
+
 Disagreements: ...
 No evidence: <competency> — next question: ...
 Missing scorecards: <names>

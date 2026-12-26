@@ -3,6 +3,7 @@ import type {
   VaultCardSummary,
   VaultContactSummary,
   VaultHostImportResult,
+  VaultItemSummary,
   VaultLoginSummary,
 } from "@openbot/contracts/ipc";
 import { VAULT_IMPORT_CSV_LIMIT } from "@openbot/contracts/team-protocol/vault-import-v1";
@@ -10,25 +11,35 @@ import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
 import { router, useLocalSearchParams } from "expo-router";
 import { Typography } from "heroui-native";
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { showFailureAlert, showWarningAlert } from "@/features/analytics/failure-reports";
+import { ServerLoadFailedView } from "@/features/servers/components/server-load-failed-view";
+import { ServerUnavailablePage } from "@/features/servers/components/server-unavailable-page";
+import { TwoStepRowCode, useCopyTwoStepCode } from "@/features/servers/components/vault-two-step-code";
+import { useServerUnavailableCause } from "@/features/servers/model/server-unavailable-cause";
 import { useServerVault } from "@/features/servers/model/use-server-vault";
-import { vaultCardTitle, vaultContactTitle, vaultLoginTitle } from "@/features/servers/model/vault-items";
+import {
+  vaultAgentsSummary,
+  vaultCardDetail,
+  vaultCardTitle,
+  vaultContactTitle,
+  vaultLoginTitle,
+} from "@/features/servers/model/vault-items";
+import { useSecondClock, useServerVaultCodes } from "@/features/servers/model/vault-two-step";
 import {
   SettingsContent,
   SettingsNote,
   SettingsRow,
   SettingsSection,
 } from "@/features/settings/components/settings-content";
-import { useMobileWorkspaceActions } from "@/features/workspace/context/mobile-workspace-context";
+import {
+  useMobileWorkspaceActions,
+  useMobileWorkspaceSelector,
+} from "@/features/workspace/context/mobile-workspace-context";
 import { useText } from "@/shared/lib/text";
 
-/** The file types that a password export can have. Some providers name a CSV file plain text. */
 const CSV_TYPES = ["text/csv", "text/comma-separated-values", "text/plain"];
 
-/**
- * Reads a picked CSV file and deletes this phone's copy of it at once: the file holds passwords in
- * plain text. Null when the user closed the picker.
- */
 async function readPickedCsv(): Promise<string | null> {
   const result = await DocumentPicker.getDocumentAsync({
     type: CSV_TYPES,
@@ -45,43 +56,44 @@ async function readPickedCsv(): Promise<string | null> {
   }
 }
 
-/**
- * Server settings › Vault of a joined server (`vault-v1`), for an owner or admin. It lists the logins,
- * cards and contact info that the host's agents fill, and with `vault-v2` the API keys that they read,
- * adds and opens items, and imports a CSV password export. The host never sends a password, a card
- * number, a security code or an API key, so none shows here.
- */
 export function ServerVaultScreen() {
-  const { t, errorMessage } = useText();
+  const text = useText();
+  const { t, errorMessage } = text;
   const { serverId } = useLocalSearchParams<{ serverId: string }>();
   const vault = useServerVault(serverId);
+  const allAgents = useMobileWorkspaceSelector((workspace) => workspace.agents);
+  const agents = useMemo(() => allAgents.filter((agent) => agent.serverId === serverId), [allAgents, serverId]);
   const { importVaultCsv } = useMobileWorkspaceActions();
   const [importResult, setImportResult] = useState<VaultHostImportResult | null>(null);
-  const [importError, setImportError] = useState<string | null>(null);
+  const cause = useServerUnavailableCause(serverId, (checks) => checks.canManageVault(serverId));
   const { server, canManage, canImport, canManageApiKeys, query, action, perform } = vault;
+  const hasKeys = query.data?.items.some((item) => item.kind === "login" && item.hasTwoStep) ?? false;
+  const codes = useServerVaultCodes(serverId, hasKeys);
+  const now = useSecondClock(codes.query.data !== undefined && codes.query.data.size > 0);
+  const { copy: copyCode } = useCopyTwoStepCode();
   if (!server || !canManage)
     return (
-      <SettingsContent>
-        <SettingsNote>{t(server ? "mobile.server.vault.unavailable" : "mobile.server.unavailable")}</SettingsNote>
-      </SettingsContent>
+      <ServerUnavailablePage
+        serverId={serverId}
+        cause={cause}
+        message={cause === "permission" ? t("mobile.server.vault.unavailable") : undefined}
+      />
     );
   const host = server.name;
   const state = query.data;
   if (!state)
     return (
       <SettingsContent>
-        <SettingsNote>
-          {query.isError
-            ? errorMessage(query.error, t("mobile.server.vault.loadFailed"))
-            : t("mobile.server.vault.loading")}
-        </SettingsNote>
         {query.isError ? (
-          <SettingsSection>
-            <SettingsRow disclosure={false} disabled={query.isFetching} onPress={() => void query.refetch()}>
-              <Typography.Paragraph className="text-accent">{t("mobile.server.vault.retry")}</Typography.Paragraph>
-            </SettingsRow>
-          </SettingsSection>
-        ) : null}
+          <ServerLoadFailedView
+            title={t("mobile.server.vault.loadFailed")}
+            error={query.error}
+            retrying={query.isFetching}
+            onRetry={() => void query.refetch()}
+          />
+        ) : (
+          <SettingsNote>{t("mobile.server.vault.loading")}</SettingsNote>
+        )}
       </SettingsContent>
     );
   if (state.status !== "ready")
@@ -105,35 +117,46 @@ export function ServerVaultScreen() {
   const open = (params: { itemId: string } | { kind: "login" | "card" | "contact" | "apiKey" }) =>
     router.push({ pathname: "/server-settings/vault-item", params: { serverId, ...params } });
   const addedBy = (name: string | undefined) => (name ? t("mobile.server.vault.addedBy", { name }) : undefined);
+  const detail = (item: VaultItemSummary, text: string | undefined) =>
+    [text, item.agents && t("mobile.server.vault.agentsListed", { agents: vaultAgentsSummary(item.agents, agents, t) })]
+      .filter(Boolean)
+      .join(" · ") || undefined;
 
   const importCsv = async () => {
     setImportResult(null);
-    setImportError(null);
+    const title = t("mobile.server.vault.importFailedTitle");
     let csv: string | null;
     try {
       csv = await readPickedCsv();
-    } catch {
-      setImportError(t("mobile.server.vault.importReadFailed"));
+    } catch (caught) {
+      showFailureAlert(caught, "settings", title, t("mobile.server.vault.importReadFailed"));
       return;
     }
     if (csv === null) return;
     if (csv.length > VAULT_IMPORT_CSV_LIMIT) {
-      setImportError(t("mobile.server.vault.importTooLarge", { host }));
+      showWarningAlert("settings", title, t("mobile.server.vault.importTooLarge", { host }));
       return;
     }
-    const text = csv;
-    await perform(async () => {
-      setImportResult(await importVaultCsv(text, serverId));
-      // The answer has only the counts, so the list is read again.
-      await query.refetch();
-    });
+    const csvText = csv;
+    let failure: unknown;
+    const done = await perform(
+      async () => {
+        try {
+          setImportResult(await importVaultCsv(csvText, serverId));
+        } catch (caught) {
+          failure = caught;
+          throw caught;
+        }
+        await query.refetch();
+      },
+      { failureSheet: true },
+    );
+    if (!done && failure !== undefined)
+      showFailureAlert(failure, "settings", title, errorMessage(failure, t("mobile.server.vault.importFailed")));
   };
-  const importFooter = action.error
-    ? errorMessage(action.error, t("mobile.server.vault.importFailed"))
-    : (importError ??
-      (importResult
-        ? t("mobile.server.vault.importResult", { imported: importResult.imported, skipped: importResult.skipped })
-        : t("mobile.server.vault.importFooter", { host })));
+  const importFooter = importResult
+    ? t("mobile.server.vault.importResult", { imported: importResult.imported, skipped: importResult.skipped })
+    : t("mobile.server.vault.importFooter", { host });
   const empty = (
     <SettingsRow disclosure={false}>
       <Typography.Paragraph className="text-grouped-secondary">{t("mobile.server.vault.empty")}</Typography.Paragraph>
@@ -145,15 +168,27 @@ export function ServerVaultScreen() {
       <SettingsNote>{t("mobile.server.vault.description", { host })}</SettingsNote>
       <SettingsSection title={t("mobile.server.vault.logins")}>
         {logins.length === 0 ? empty : null}
-        {logins.map((login) => (
-          <SettingsRow
-            key={login.id}
-            supportingText={login.username || addedBy(login.addedBy)}
-            onPress={() => open({ itemId: login.id })}
-          >
-            <Typography.Paragraph numberOfLines={1}>{vaultLoginTitle(login)}</Typography.Paragraph>
-          </SettingsRow>
-        ))}
+        {logins.map((login) => {
+          const code = codes.code(login.id);
+          const site = vaultLoginTitle(login);
+          return (
+            <SettingsRow
+              key={login.id}
+              supportingText={detail(login, login.username || addedBy(login.addedBy))}
+              onPress={() => open({ itemId: login.id })}
+              trailing={code ? <TwoStepRowCode code={code} now={now} site={site} /> : undefined}
+              disclosure={!code}
+              accessibilityActions={
+                code ? [{ name: "copyCode", label: t("mobile.server.vault.twoStep.copy") }] : undefined
+              }
+              onAccessibilityAction={(event) => {
+                if (code && event.nativeEvent.actionName === "copyCode") void copyCode(code.code);
+              }}
+            >
+              <Typography.Paragraph numberOfLines={1}>{site}</Typography.Paragraph>
+            </SettingsRow>
+          );
+        })}
         <SettingsRow disclosure={false} onPress={() => open({ kind: "login" })}>
           <Typography.Paragraph className="text-accent">{t("mobile.server.vault.addLogin")}</Typography.Paragraph>
         </SettingsRow>
@@ -163,10 +198,7 @@ export function ServerVaultScreen() {
         {cards.map((card) => (
           <SettingsRow
             key={card.id}
-            supportingText={t("mobile.server.vault.cardSummary", {
-              last4: card.last4,
-              date: `${String(card.expMonth).padStart(2, "0")}/${card.expYear}`,
-            })}
+            supportingText={detail(card, vaultCardDetail(card, state.cardLimits === true, text))}
             onPress={() => open({ itemId: card.id })}
           >
             <Typography.Paragraph numberOfLines={1}>{vaultCardTitle(card, t)}</Typography.Paragraph>
@@ -181,7 +213,7 @@ export function ServerVaultScreen() {
         {contacts.map((contact) => (
           <SettingsRow
             key={contact.id}
-            supportingText={contact.email || contact.phone || addedBy(contact.addedBy)}
+            supportingText={detail(contact, contact.email || contact.phone || addedBy(contact.addedBy))}
             onPress={() => open({ itemId: contact.id })}
           >
             <Typography.Paragraph numberOfLines={1}>{vaultContactTitle(contact, t)}</Typography.Paragraph>
@@ -200,7 +232,7 @@ export function ServerVaultScreen() {
           {apiKeys.map((apiKey) => (
             <SettingsRow
               key={apiKey.id}
-              supportingText={apiKey.notes || undefined}
+              supportingText={detail(apiKey, apiKey.notes || undefined)}
               onPress={() => open({ itemId: apiKey.id })}
             >
               <Typography.Paragraph numberOfLines={1}>{apiKey.name}</Typography.Paragraph>
@@ -211,7 +243,6 @@ export function ServerVaultScreen() {
           </SettingsRow>
         </SettingsSection>
       ) : null}
-      {/* A host with the Vault but without the import keeps its CSV import on the host. */}
       {canImport ? (
         <SettingsSection footer={importFooter}>
           <SettingsRow disclosure={false} disabled={action.isPending} onPress={() => void importCsv()}>

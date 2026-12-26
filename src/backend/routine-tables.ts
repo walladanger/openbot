@@ -2,10 +2,6 @@ import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import { sourceText } from "@openbot/i18n/source";
 import type { RoutineTables } from "./routine-store";
 
-/**
- * The tables of each routine owner. They live apart from the stores so that the webhook routes,
- * which read both owners, can import them without an import cycle.
- */
 export const ROUTINE_TABLES = {
   agent: {
     ownerKind: "agent",
@@ -21,6 +17,9 @@ export const ROUTINE_TABLES = {
     eventPrefix: "routine",
     limit: INPUT_LIMITS.agentRoutines,
     limitMessage: sourceText("error.backend.agentRoutineLimit", { limit: INPUT_LIMITS.agentRoutines }),
+    runInColumn: true,
+    checkScriptColumn: true,
+    endTimeColumns: true,
   },
   channel: {
     ownerKind: "channel",
@@ -36,5 +35,8 @@ export const ROUTINE_TABLES = {
     eventPrefix: "channel-routine",
     limit: INPUT_LIMITS.agentRoutines,
     limitMessage: sourceText("error.backend.channelRoutineLimit", { limit: INPUT_LIMITS.agentRoutines }),
+    runInColumn: false,
+    checkScriptColumn: false,
+    endTimeColumns: false,
   },
 } satisfies { [Kind in RoutineTables["ownerKind"]]: RoutineTables & { ownerKind: Kind } };

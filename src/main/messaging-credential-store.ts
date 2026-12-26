@@ -1,8 +1,3 @@
-// The tokens of the messaging connections (a Slack bot token and app-level token per agent, or the
-// credentials of a managed Slack app), and the manager token of each connected Slack workspace,
-// encrypted at rest by the operating system. Every value is registered for redaction, including the
-// few that are not secret, such as a workspace name: none of them belongs in a log.
-
 import { readFile, rm } from "node:fs/promises";
 import type { MessagingCredentialState } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
@@ -16,11 +11,6 @@ import type { SecretCipher } from "./provider-credential-store";
 
 const { io: messagingIO, sync: messagingSync } = causeHelpers(MessagingOperationFailed);
 
-/**
- * One envelope with the tokens of every connection, each connection encrypted on its own. The
- * version is checked for the reason `ProviderCredentialStore` gives: an envelope that cannot be
- * read is not an empty one.
- */
 const envelopeSchema = z.object({
   version: z.literal(1),
   connections: z.record(z.string(), z.string()),
@@ -29,17 +19,38 @@ const valuesSchema = z.record(z.string(), z.string());
 
 const MAX_ENVELOPE_BYTES = 256 * 1024;
 
-/**
- * Reads and writes the connection tokens, holding the decrypted values only in memory. `electron`
- * is never imported here: the cipher arrives as callbacks. Only the state of a connection's tokens
- * (`missing`, `saved` or `unreadable`) leaves this class towards a client.
- */
+const DISPLAY_NAMES = new Set([
+  "chatTitle",
+  "botUsername",
+  "guildName",
+  "whatsappAgentWorkspaceId",
+  "whatsappAgentOffset",
+  "whatsappAgentOwnerId",
+  "whatsappFailureLanguage",
+]);
+
+function registerSecrets(values: Record<string, string>): void {
+  for (const [key, value] of Object.entries(values)) if (!DISPLAY_NAMES.has(key)) registerSecretValue(value);
+}
+
+function loadFailure(cause: unknown): Error {
+  return cause instanceof Error ? cause : new Error(sourceText("error.provider.credentialFileUnreadable"));
+}
+
+function deleteOthers(entries: Map<string, unknown>, keep: ReadonlySet<string>): boolean {
+  let removed = false;
+  for (const connectionId of [...entries.keys()])
+    if (!keep.has(connectionId)) removed = entries.delete(connectionId) || removed;
+  return removed;
+}
+
 export class MessagingCredentialStore implements MessagingCredentials {
   readonly #path: string;
   readonly #cipher: SecretCipher;
   #values = new Map<string, Record<string, string>>();
   #loaded = false;
   #loadError: Error | null = null;
+  #undecrypted: Map<string, string> | null = null;
   #writes = Semaphore.makeUnsafe(1);
 
   constructor(path: string, cipher: SecretCipher) {
@@ -47,17 +58,20 @@ export class MessagingCredentialStore implements MessagingCredentials {
     this.#cipher = cipher;
   }
 
-  /** Reads the envelope. A file that cannot be read does not stop startup, and stays until the user saves. */
   load(): Effect.Effect<Error | null> {
     return Effect.gen({ self: this }, function* () {
       this.#values = new Map();
       this.#loadError = null;
-      const result = yield* Effect.result(this.#read());
-      if (Result.isSuccess(result)) this.#values = result.success;
+      this.#undecrypted = null;
+      const envelope = yield* Effect.result(this.#readEnvelope());
+      if (Result.isFailure(envelope)) this.#loadError = loadFailure(envelope.failure.cause);
       else {
-        const error = result.failure.cause;
-        this.#loadError =
-          error instanceof Error ? error : new Error(sourceText("error.provider.credentialFileUnreadable"));
+        const read = yield* this.#decrypt(envelope.success);
+        this.#values = read.values;
+        if (read.undecrypted.size > 0) {
+          this.#undecrypted = read.undecrypted;
+          this.#loadError = loadFailure(read.failure);
+        }
       }
       this.#loaded = true;
       return this.#loadError;
@@ -77,49 +91,57 @@ export class MessagingCredentialStore implements MessagingCredentials {
 
   status(connectionId: string): MessagingCredentialState {
     if (this.get(connectionId) !== null) return "saved";
-    return this.#loadError ? "unreadable" : "missing";
+    if (!this.#loadError) return "missing";
+    return !this.#undecrypted || this.#undecrypted.has(connectionId) ? "unreadable" : "missing";
   }
 
   set(connectionId: string, values: Record<string, string>): Effect.Effect<void, MessagingOperationFailed> {
-    return this.#edit((next) => {
-      for (const value of Object.values(values)) registerSecretValue(value);
+    return this.#edit((next, undecrypted) => {
+      registerSecrets(values);
       next.set(connectionId, { ...values });
+      undecrypted.delete(connectionId);
       return true;
     });
   }
 
   clear(connectionId: string): Effect.Effect<void, MessagingOperationFailed> {
-    return this.#edit((next) => next.delete(connectionId));
-  }
-
-  retain(connectionIds: ReadonlySet<string>): Effect.Effect<void, MessagingOperationFailed> {
-    return this.#edit((next) => {
-      let changed = false;
-      for (const connectionId of [...next.keys()])
-        if (!connectionIds.has(connectionId)) changed = next.delete(connectionId) || changed;
-      return changed;
+    return this.#edit((next, undecrypted) => {
+      const removed = next.delete(connectionId);
+      return undecrypted.delete(connectionId) || removed;
     });
   }
 
-  /** One change after the previous one, each from the values the previous change committed. */
-  #edit(change: (next: Map<string, Record<string, string>>) => boolean): Effect.Effect<void, MessagingOperationFailed> {
-    return this.#writes.withPermit(
-      Effect.gen({ self: this }, function* () {
-        const next = yield* messagingSync(() => {
-          if (!this.#loaded) throw new Error("The messaging credential store is not loaded.");
-          const values = new Map(this.#loadError ? [] : this.#values);
-          return change(values) ? values : null;
-        });
-        if (!next) return;
-        if (next.size === 0) yield* messagingIO(() => rm(this.#path, { force: true }));
-        else yield* this.#write(next);
-        this.#values = next;
-        this.#loadError = null;
-      }).pipe(Effect.uninterruptible),
-    );
+  retain(connectionIds: ReadonlySet<string>): Effect.Effect<void, MessagingOperationFailed> {
+    return this.#edit((next, undecrypted) => {
+      const removed = deleteOthers(next, connectionIds);
+      return deleteOthers(undecrypted, connectionIds) || removed;
+    });
   }
 
-  #read = Effect.fn("MessagingCredentialStore.read")(function* (this: MessagingCredentialStore) {
+  #edit(
+    change: (next: Map<string, Record<string, string>>, undecrypted: Map<string, string>) => boolean,
+  ): Effect.Effect<void, MessagingOperationFailed> {
+    return this.#writes.withPermit(this.#apply(change).pipe(Effect.uninterruptible));
+  }
+
+  #apply = Effect.fn("MessagingCredentialStore.apply")(function* (
+    this: MessagingCredentialStore,
+    change: (next: Map<string, Record<string, string>>, undecrypted: Map<string, string>) => boolean,
+  ) {
+    const draft = yield* messagingSync(() => {
+      if (!this.#loaded) throw new Error("The messaging credential store is not loaded.");
+      const next = new Map(this.#values);
+      const undecrypted = new Map(this.#undecrypted ?? []);
+      return change(next, undecrypted) ? { next, undecrypted } : null;
+    });
+    if (!draft) return;
+    yield* this.#write(draft.next, draft.undecrypted);
+    this.#values = draft.next;
+    this.#undecrypted = draft.undecrypted.size > 0 ? draft.undecrypted : null;
+    if (!this.#undecrypted) this.#loadError = null;
+  });
+
+  #readEnvelope = Effect.fn("MessagingCredentialStore.readEnvelope")(function* (this: MessagingCredentialStore) {
     const source = yield* messagingIO(() => readFile(this.#path, "utf8")).pipe(
       Effect.catch(({ cause }) =>
         cause instanceof Error && "code" in cause && cause.code === "ENOENT"
@@ -127,30 +149,55 @@ export class MessagingCredentialStore implements MessagingCredentials {
           : Effect.fail(new MessagingOperationFailed({ cause })),
       ),
     );
-    if (source === null) return new Map<string, Record<string, string>>();
+    if (source === null) return null;
     return yield* messagingSync(() => {
       if (source.length > MAX_ENVELOPE_BYTES) throw new Error(sourceText("error.provider.credentialFileTooLarge"));
-      const envelope = envelopeSchema.parse(JSON.parse(source));
-      const values = new Map<string, Record<string, string>>();
-      for (const [connectionId, encrypted] of Object.entries(envelope.connections)) {
-        const decoded = valuesSchema.parse(JSON.parse(this.#cipher.decrypt(Buffer.from(encrypted, "base64"))));
-        for (const value of Object.values(decoded)) registerSecretValue(value);
-        values.set(connectionId, decoded);
-      }
-      return values;
+      return envelopeSchema.parse(JSON.parse(source));
     });
+  });
+
+  #decrypt = Effect.fn("MessagingCredentialStore.decrypt")(function* (
+    this: MessagingCredentialStore,
+    envelope: z.infer<typeof envelopeSchema> | null,
+  ) {
+    const values = new Map<string, Record<string, string>>();
+    const undecrypted = new Map<string, string>();
+    let failure: unknown = null;
+    for (const [connectionId, encrypted] of Object.entries(envelope?.connections ?? {})) {
+      const decoded = yield* Effect.result(
+        messagingSync(() => valuesSchema.parse(JSON.parse(this.#cipher.decrypt(Buffer.from(encrypted, "base64"))))),
+      );
+      if (Result.isSuccess(decoded)) {
+        registerSecrets(decoded.success);
+        values.set(connectionId, decoded.success);
+      } else {
+        undecrypted.set(connectionId, encrypted);
+        failure ??= decoded.failure.cause;
+      }
+    }
+    return { values, undecrypted, failure };
   });
 
   #write = Effect.fn("MessagingCredentialStore.write")(function* (
     this: MessagingCredentialStore,
     values: Map<string, Record<string, string>>,
+    undecrypted: Map<string, string>,
   ) {
-    const content = yield* messagingSync(() => {
-      const connections: Record<string, string> = {};
+    const connections = yield* messagingSync(() => {
+      const encrypted = new Map(undecrypted);
       for (const [connectionId, value] of values)
-        connections[connectionId] = this.#cipher.encrypt(JSON.stringify(value)).toString("base64");
-      return `${JSON.stringify({ version: 1, connections })}\n`;
+        encrypted.set(connectionId, this.#cipher.encrypt(JSON.stringify(value)).toString("base64"));
+      return encrypted;
     });
+    yield* this.#writeEnvelope(connections);
+  });
+
+  #writeEnvelope = Effect.fn("MessagingCredentialStore.writeEnvelope")(function* (
+    this: MessagingCredentialStore,
+    connections: Map<string, string>,
+  ) {
+    if (connections.size === 0) return yield* messagingIO(() => rm(this.#path, { force: true }));
+    const content = `${JSON.stringify({ version: 1, connections: Object.fromEntries(connections) })}\n`;
     yield* writeFileAtomically(this.#path, content, { createDirectory: true }).pipe(
       Effect.mapError(({ cause }) => new MessagingOperationFailed({ cause })),
     );

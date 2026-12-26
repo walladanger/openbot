@@ -2,6 +2,15 @@ import type { PartialTranslation } from "../../message";
 import type { messages as source } from "../en/common";
 
 export const messages = {
+  "common.statusMessages.title": "Statusmeldungen",
+  "common.statusMessages.working": "In Arbeit",
+  "common.statusMessages.queued": "Warten",
+  "common.statusMessages.busy": "Warteschlange voll",
+  "common.statusMessages.delegated": "An ein Teammitglied übergeben",
+  "common.statusMessages.stopped": "Gestoppt",
+  "common.statusMessages.failed": "Fehlgeschlagen",
+  "common.statusMessages.noAnswer": "Keine schriftliche Antwort",
+  "common.statusMessages.hint": "Lass ein Feld leer, um die Standardmeldung zu verwenden.",
   "common.cancel": "Abbrechen",
   "common.save": "Speichern",
   "common.close": "Schließen",
@@ -10,6 +19,9 @@ export const messages = {
   "common.edit": "Bearbeiten",
   "common.rename": "Umbenennen",
   "common.retry": "Wiederholen",
+  "common.refresh": "Aktualisieren",
+  "common.refreshed": "Aktualisiert",
+  "common.refreshFailed": "Aktualisierung fehlgeschlagen",
   "common.copy": "Kopieren",
   "common.copied": "Kopiert",
   "common.done": "Fertig",
@@ -27,4 +39,8 @@ export const messages = {
   "common.download": "Herunterladen",
   "common.removing": "Wird entfernt…",
   "common.sending": "Wird gesendet…",
+  "common.scrollLeft": "Nach links scrollen",
+  "common.scrollRight": "Nach rechts scrollen",
+  "common.scrollUp": "Nach oben scrollen",
+  "common.scrollDown": "Nach unten scrollen",
 } as const satisfies PartialTranslation<typeof source>;

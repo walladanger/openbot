@@ -1,15 +1,13 @@
-/* Sonner gives an unstyled toast no width, so the host takes the toaster width. */
 .github-star-toast-host {
   width: var(--width);
 }
 
-/* The raised toast surface with the 1px ring only. */
 .github-star-toast {
   position: relative;
   display: grid;
   gap: var(--openbot-space-2);
   padding: var(--openbot-space-4);
-  border-radius: var(--openbot-radius-lg);
+  border-radius: var(--openbot-radius-card);
   background: var(--openbot-bg-surface-raised);
   box-shadow: 0 0 0 1px var(--openbot-border);
   color: var(--openbot-text-primary);
@@ -18,23 +16,20 @@
   line-height: var(--openbot-leading-md);
 }
 
-.github-star-toast-close {
-  position: absolute;
-  top: var(--openbot-space-2);
-  right: var(--openbot-space-2);
-  color: var(--openbot-text-muted);
+.github-star-toast:has(.github-star-toast-actions) {
+  padding-bottom: var(--openbot-space-2);
 }
 
-/* The end padding keeps the title clear of the close button. */
 .github-star-toast-head {
   display: flex;
   align-items: center;
   gap: var(--openbot-space-2);
-  padding-right: var(--openbot-space-6);
+  padding-inline-end: var(--openbot-space-1);
 }
 
 .github-star-toast-head > strong {
   font-weight: var(--openbot-weight-semibold);
+  text-wrap: balance;
 }
 
 .github-star-toast-mark {
@@ -43,7 +38,6 @@
   flex: none;
 }
 
-/* A full star fill with a darker edge, so the star also reads on the light main button. */
 .github-star-toast-star {
   color: var(--openbot-star-edge);
   fill: var(--openbot-star);
@@ -51,17 +45,13 @@
 
 .github-star-toast-body {
   margin: 0;
+  padding-inline-start: calc(var(--openbot-icon-lg) + var(--openbot-space-2));
   color: var(--openbot-text-secondary);
   font-size: var(--openbot-text-sm);
   line-height: var(--openbot-leading-sm);
   text-wrap: pretty;
 }
 
-/* A long label in a translation moves the buttons to a new line, not past the edge. */
 .github-star-toast-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: var(--openbot-space-1-5);
   margin-top: var(--openbot-space-1);
 }

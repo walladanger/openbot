@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { isMessagingStatusTexts, type MessagingStatusTexts } from "@openbot/contracts/ipc";
 import { createOpenBotLogger } from "@openbot/logging";
 import { Effect, Schema, Semaphore } from "effect";
 import { writeJsonFileAtomically } from "../atomic-json-file";
@@ -7,15 +8,23 @@ const logger = createOpenBotLogger("messaging-status-posts");
 
 const Target = Schema.Struct({ platformChannelId: Schema.String, replyThreadId: Schema.NullOr(Schema.String) });
 
-/**
- * The last post of a turn that did not reach the platform. It is sent when the connection is back.
- * The text is the one that would have gone out, so a secret is already taken out of an answer.
- */
 const PendingFinal = Schema.Struct({
   answer: Schema.Boolean,
   text: Schema.String,
-  /** The reaction that shows on the person's message, or null for a follow-up turn. */
   reaction: Schema.NullOr(Schema.Literals(["done", "stopped", "failed"])),
+  status: Schema.optional(Schema.Literals(["failed", "noAnswer", "stopped", "delegated"])),
+  replacesAnswer: Schema.optional(Schema.Boolean),
+  clearsReceived: Schema.optional(Schema.Boolean),
+  files: Schema.optional(
+    Schema.Array(Schema.Struct({ name: Schema.String, path: Schema.String, mimeType: Schema.String })),
+  ),
+  whatsappFailure: Schema.optional(
+    Schema.Struct({
+      at: Schema.Finite,
+      destination: Schema.Literals(["self", "chat", "quiet"]),
+      reason: Schema.String,
+    }),
+  ),
 });
 export type PendingFinal = typeof PendingFinal.Type;
 
@@ -25,6 +34,7 @@ const StatusPost = Schema.Struct({
   messageId: Schema.NullOr(Schema.String),
   stopToken: Schema.NullOr(Schema.String),
   final: Schema.optional(PendingFinal),
+  mergedMessageIds: Schema.optional(Schema.Array(Schema.String)),
 });
 export type StatusPost = typeof StatusPost.Type;
 
@@ -33,24 +43,18 @@ export type StopButton = typeof StopButton.Type;
 
 const StatusPostsFile = Schema.Struct({
   version: Schema.Literal(1),
+  texts: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   posts: Schema.Record(Schema.String, StatusPost),
   stops: Schema.Record(Schema.String, StopButton),
+  receivedReactions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 const decodeStatusPostsFile = Schema.decodeUnknownSync(StatusPostsFile);
 
-/**
- * Owns the status posts that wait for the end of a turn, by `linkId:platformMessageId`, and the Stop
- * buttons in them, by token. They are kept in a file, so that after a restart OpenBot still edits the
- * "Waiting" and "Working" posts of the requests that ended while it was closed, and a Stop button
- * still works. With no path, they are kept in memory only.
- */
 export class MessagingStatusPosts {
+  #texts = new Map<string, MessagingStatusTexts>();
   readonly posts = new Map<string, StatusPost>();
   readonly stops = new Map<string, StopButton>();
-  /**
-   * The posts that came from the file and that this run has not changed. Only for these is a request
-   * that is not pending a request that ended while OpenBot was closed.
-   */
+  readonly receivedReactions = new Map<string, string>();
   readonly restored = new Set<string>();
   readonly #path: string | null;
   readonly #writes = Semaphore.makeUnsafe(1);
@@ -59,10 +63,6 @@ export class MessagingStatusPosts {
     this.#path = path;
   }
 
-  /**
-   * Reads the file at once, with no wait. A missing or unreadable file starts empty: the posts it
-   * named stay as they are on the platform. Posts of a connection that is gone are left out.
-   */
   load(connectionIds: ReadonlySet<string>): void {
     const path = this.#path;
     if (!path) return;
@@ -74,6 +74,8 @@ export class MessagingStatusPosts {
         logger.warn("The status posts of messaging conversations could not be read.");
       return;
     }
+    for (const [id, texts] of Object.entries(file.texts ?? {}))
+      if (connectionIds.has(id) && isMessagingStatusTexts(texts)) this.#texts.set(id, texts);
     for (const [key, post] of Object.entries(file.posts)) {
       if (!connectionIds.has(post.connectionId)) continue;
       this.posts.set(key, post);
@@ -81,26 +83,53 @@ export class MessagingStatusPosts {
     }
     for (const [token, stop] of Object.entries(file.stops))
       if (connectionIds.has(stop.connectionId)) this.stops.set(token, stop);
+    for (const [key, connectionId] of Object.entries(file.receivedReactions ?? {}))
+      if (connectionIds.has(connectionId)) this.receivedReactions.set(key, connectionId);
   }
 
-  /** Writes the current posts. A failed write is logged: the posts in memory still work. */
-  readonly save = Effect.fn("MessagingStatusPosts.save")(function* (this: MessagingStatusPosts) {
-    const path = this.#path;
-    if (!path) return;
+  texts(connectionId: string) {
+    return this.#texts.get(connectionId);
+  }
+
+  #write(texts: ReadonlyMap<string, MessagingStatusTexts>) {
+    if (!this.#path) return Effect.void;
+    return writeJsonFileAtomically(
+      this.#path,
+      {
+        version: 1,
+        posts: Object.fromEntries(this.posts),
+        stops: Object.fromEntries(this.stops),
+        receivedReactions: Object.fromEntries(this.receivedReactions),
+        texts: Object.fromEntries(texts),
+      },
+      { createDirectory: true },
+    );
+  }
+
+  readonly setTexts = Effect.fn("MessagingStatusPosts.setTexts")(function* (
+    this: MessagingStatusPosts,
+    id: string,
+    update: (saved: MessagingStatusTexts | undefined) => MessagingStatusTexts,
+  ) {
     yield* this.#writes.withPermit(
-      Effect.suspend(() =>
-        writeJsonFileAtomically(
-          path,
-          { version: 1, posts: Object.fromEntries(this.posts), stops: Object.fromEntries(this.stops) },
-          { createDirectory: true },
-        ),
-      ).pipe(
-        Effect.catch((failure) =>
-          Effect.sync(() =>
-            logger.warn("The status posts of messaging conversations could not be saved.", {
-              operation: failure.operation,
-            }),
-          ),
+      Effect.gen({ self: this }, function* () {
+        const next = new Map(this.#texts);
+        const texts = update(next.get(id));
+        if (Object.values(texts).some(Boolean)) next.set(id, texts);
+        else next.delete(id);
+        yield* this.#write(next);
+        this.#texts = next;
+      }).pipe(Effect.uninterruptible),
+    );
+  });
+
+  readonly save = Effect.fn("MessagingStatusPosts.save")(function* (this: MessagingStatusPosts) {
+    yield* this.#writes.withPermit(Effect.suspend(() => this.#write(this.#texts))).pipe(
+      Effect.catch((failure) =>
+        Effect.sync(() =>
+          logger.warn("The status posts of messaging conversations could not be saved.", {
+            operation: failure.operation,
+          }),
         ),
       ),
     );

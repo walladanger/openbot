@@ -2,30 +2,38 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/site";
 
 export const messages = {
-  "error.site.absolutePath": "Укажите абсолютный путь к каталогу сайта.",
-  "error.site.rootSymlink": "Символические ссылки в размещаемых сайтах не допускаются.",
-  "error.site.notDirectory": "Источник сайта должен быть каталогом.",
-  "error.site.outsideWorkspace": "Сайт должен находиться в рабочем пространстве этого агента или в OpenBot Shared.",
-  "error.site.packageJsonInvalid": "Файл package.json сайта некорректен.",
-  "error.site.astroServerOutput": "Astro должен использовать статический вывод.",
-  "error.site.astroAdapter": "Серверные адаптеры Astro и интеграция с React не допускаются.",
-  "error.site.astroApiRoutes": "Маршруты API Astro и серверные действия не допускаются.",
-  "error.site.astroMiddleware": "Middleware Astro и серверный исходный код не допускаются.",
-  "error.site.astroNotBuilt": "Сначала соберите проект Astro. Нужен его существующий каталог dist/.",
-  "error.site.astroDistNotDirectory": "Astro dist/ должен быть настоящим каталогом.",
-  "error.site.astroDistOutside": "Astro dist/ должен находиться внутри каталога проекта.",
-  "error.site.directoryOutsideRoot": "Каталоги сайта должны находиться внутри корня источника.",
-  "error.site.siteTooLarge": "Сайт превышает лимит 2 МБ.",
-  "error.site.missingIndex": "В корне сайта должен быть index.html.",
-  "error.site.symlink": "Символические ссылки не допускаются: {name}",
-  "error.site.unsupportedEntry": "Неподдерживаемый элемент сайта: {name}",
-  "error.site.tooManyFiles": "Сайт может содержать не более {limit} файлов.",
-  "error.site.hiddenFile": "Скрытые файлы не допускаются: {path}",
-  "error.site.unsafePath": "Этот путь к файлу не допускается: {path}",
-  "error.site.secretFile": "Учётные данные, закрытые ключи и серверный исходный код не допускаются: {path}",
-  "error.site.fileType": "Этот тип файла не допускается: {path}",
-  "error.site.fileOutsideRoot": "Файлы сайта должны находиться внутри корня источника: {path}",
-  "error.site.fileTooLarge": "Файл превышает лимит 1 МБ: {path}",
+  "error.site.absolutePath": "Укажите абсолютный путь к папке сайта.",
+  "error.site.rootSymlink": "В размещённых сайтах нельзя использовать символические ссылки.",
+  "error.site.notDirectory": "Источником сайта должна быть папка.",
+  "error.site.outsideWorkspace": "Сайт должен лежать в рабочем пространстве этого агента или в OpenBot Shared.",
+  "error.site.packageJsonInvalid": "Файл package.json сайта недопустим.",
+  "error.site.astroServerOutput": "Astro должен использовать статическую сборку.",
+  "error.site.astroAdapter": "Серверные адаптеры Astro и интеграция с React не разрешены.",
+  "error.site.astroApiRoutes": "API-маршруты и серверные действия Astro не допускаются.",
+  "error.site.astroMiddleware": "Промежуточное ПО Astro и серверный исходный код не допускаются.",
+  "error.site.astroNotBuilt": "Сначала соберите проект Astro. Нужен его готовый каталог dist/.",
+  "error.site.astroDistNotDirectory": "dist/ в Astro должен быть настоящей папкой.",
+  "error.site.astroDistOutside": "dist/ в Astro должен оставаться внутри папки проекта.",
+  "error.site.directoryOutsideRoot": "Каталоги сайта должны находиться внутри корня исходников.",
+  "error.site.siteTooLarge": "Сайт превышает лимит в 2 МБ.",
+  "error.site.missingIndex": "В корне сайта должен быть файл index.html.",
+  "error.site.symlink": "Символические ссылки не разрешены: {name}",
+  "error.site.unsupportedEntry": "Элемент сайта не поддерживается: {name}",
+  "error.site.tooManyFiles": "Сайт может содержать не больше {limit} файлов.",
+  "error.site.hiddenFile": "Скрытые файлы не разрешены: {path}",
+  "error.site.unsafePath": "Этот путь к файлу не разрешён: {path}",
+  "error.site.secretFile": "Учётные данные, закрытые ключи и исходный код сервера не разрешены: {path}",
+  "error.site.fileType": "Этот тип файла не разрешён: {path}",
+  "error.site.fileOutsideRoot": "Файлы сайта должны находиться внутри корня исходников: {path}",
+  "error.site.fileTooLarge": "Файл превышает лимит в 1 МБ: {path}",
+  "error.site.uploadReleased":
+    "OpenBot освободил место для сайта. При следующей публикации загрузка начнётся заново. {reason}",
+  "error.site.uploadUnconfirmed":
+    "Проверьте список сайтов. Если сайта нет, попробуйте возобновить ту же публикацию там, где вы её начали, без перезапуска OpenBot. Незавершённая загрузка может занимать место до {minutes} мин. Другая публикация может использовать это место раньше. {reason}",
+  "error.site.hiddenUploadLimit":
+    "Незавершённая загрузка занимает место до {minutes} мин. и не видна в списке сайтов. Чтобы завершить её, опубликуйте те же файлы ещё раз. {reason}",
+  "error.site.notListedHere":
+    "Этот сервер не может найти этот сайт. Возможно, он принадлежит другому серверу или другому аккаунту OpenBot, его срок истёк или он удалён. Попросите агента на сервере, который его опубликовал, или опубликуйте новый сайт по новому адресу.",
   "error.site.serverLimit": {
     one: "Этот сервер достиг лимита в {count} активный сайт. Чтобы опубликовать ещё один сайт, удалите сайт или используйте облачный сервер с тарифом, в котором больше сайтов.",
     few: "Этот сервер достиг лимита в {count} активных сайта. Чтобы опубликовать ещё один сайт, удалите сайт или используйте облачный сервер с тарифом, в котором больше сайтов.",
@@ -33,6 +41,10 @@ export const messages = {
     other:
       "Этот сервер достиг лимита в {count} активного сайта. Чтобы опубликовать ещё один сайт, удалите сайт или используйте облачный сервер с тарифом, в котором больше сайтов.",
   },
+  "error.site.sharedLimit":
+    "Серверы вашей учётной записи без тарифа делят свои активные сайты, и все они заняты. Чтобы опубликовать сайт здесь, удалите сайт на одном из этих серверов, добавьте пользователей в лицензию или используйте облачный сервер с тарифом, в котором больше сайтов.",
+  "error.site.accountLimit":
+    "У вашей учётной записи максимальное число активных сайтов на всех её серверах: {count}. Чтобы опубликовать ещё один сайт, удалите сайт.",
   "error.site.unlinkedLimit": {
     one: "Этот компьютер не является сервером, и его аккаунт достиг лимита в {count} активный сайт. Чтобы опубликовать ещё один сайт, удалите сайт или используйте облачный сервер с тарифом, в котором больше сайтов.",
     few: "Этот компьютер не является сервером, и его аккаунт достиг лимита в {count} активных сайта. Чтобы опубликовать ещё один сайт, удалите сайт или используйте облачный сервер с тарифом, в котором больше сайтов.",

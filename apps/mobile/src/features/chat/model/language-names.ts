@@ -1,9 +1,5 @@
 import type { MobileTextKey, MobileTranslate } from "@openbot/i18n/mobile";
 
-// Hermes has no Intl.DisplayNames, so the dictation language picker names
-// locales from catalog keys. They cover the languages and regions that the iOS
-// and Google speech recognizers list. A code missing here shows as the code.
-
 const LANGUAGES: Record<string, MobileTextKey> = {
   af: "language.name.af",
   am: "language.name.am",
@@ -41,6 +37,7 @@ const LANGUAGES: Record<string, MobileTextKey> = {
   iw: "language.name.he",
   ja: "language.name.ja",
   jv: "language.name.jv",
+  jw: "language.name.jv",
   ka: "language.name.ka",
   kk: "language.name.kk",
   km: "language.name.km",
@@ -54,6 +51,7 @@ const LANGUAGES: Record<string, MobileTextKey> = {
   mn: "language.name.mn",
   mr: "language.name.mr",
   ms: "language.name.ms",
+  mt: "language.name.mt",
   my: "language.name.my",
   nb: "language.name.nb",
   ne: "language.name.ne",
@@ -201,7 +199,6 @@ const REGIONS: Record<string, MobileTextKey> = {
   ZA: "language.region.za",
 };
 
-/** "pl-PL" becomes "Polish (Poland)". A script subtag, such as "Hans", is skipped. */
 export function localeName(locale: string, t: MobileTranslate): string | null {
   const [language, ...rest] = locale.replace(/_/g, "-").split("-");
   const languageKey = language ? LANGUAGES[language.toLowerCase()] : undefined;

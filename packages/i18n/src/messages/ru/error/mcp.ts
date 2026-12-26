@@ -2,19 +2,38 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/mcp";
 
 export const messages = {
-  "error.mcp.redirectByName": "Этот адрес недоступен по имени.",
-  "error.mcp.redirectGetOnly": "Этот адрес отвечает только на GET.",
-  "error.mcp.redirectNotSignIn": "Этот адрес не относится ко входу.",
-  "error.mcp.redirectRefused": "Вход отклонён. Вернитесь в OpenBot и повторите попытку.",
-  "error.mcp.redirectNoSignIn": "Нет входа, который ждал бы этого. Возможно, он уже завершён.",
+  "error.mcp.publicAddressUnavailable": "Публичный HTTPS-адрес не готов. Повторите попытку через минуту.",
+  "error.mcp.linkOwner":
+    "Не удалось связать серверы. Проверьте, что оба опубликованы в одной учётной записи владельца.",
+  "error.mcp.linkCheckFailed": "OpenBot не удалось проверить учётные записи серверов. Повторите попытку позже.",
+  "error.mcp.linkCallNotSent":
+    "Вызов не выполнен, так как этот сервер не смог подключиться к связанному серверу. Можно безопасно повторить попытку. Если это повторяется, проверьте, что другой сервер в сети и всё ещё связан в разделе «Server links».",
+  "error.mcp.linkCallUnconfirmed":
+    "Ответ связанного сервера не пришёл. Возможно, действие уже выполнено. Сначала проверьте результат. Если оно не выполнено, повторите вызов с тем же requestId.",
+  "error.mcp.linkCallUnlinked":
+    "Вызов не выполнен, так как другой сервер больше не связан с этим сервером. Связь можно снова включить в разделе «Server links».",
+  "error.mcp.linkDataTooLarge":
+    "Запрос или ответ на него слишком велик для связи серверов. Отправляйте или читайте меньше данных за один вызов. Если вызов вносит изменение, сначала проверьте результат.",
+  "error.mcp.redirectByName": "К этому адресу нельзя обратиться по имени.",
+  "error.mcp.redirectNotSignIn": "Этот адрес не относится к входу.",
+  "error.mcp.redirectRefused": "Вход отклонён. Вернитесь в OpenBot и попробуйте ещё раз.",
+  "error.mcp.redirectNoSignIn": "Этот вход больше не активен. Вернитесь в OpenBot и начните вход заново.",
+  "error.mcp.redirectNotWaiting":
+    "OpenBot на этом компьютере не ждёт этот вход. Если вы начали его в веб-приложении OpenBot, в приложении на телефоне или на другом компьютере, скопируйте полный адрес этой страницы из адресной строки и вставьте его там в окне входа. Если вы начали его на этом компьютере, вернитесь в OpenBot и начните вход заново.",
   "error.mcp.redirectSignedIn": "OpenBot выполнил вход. Это окно можно закрыть.",
-  "error.mcp.signInFileUnreadable": "Файл входа MCP не читается.",
-  "error.mcp.signInFileTooLarge": "Файл входа MCP слишком большой.",
-  "error.mcp.unsupported": "Этот сервер не поддерживает серверы MCP.",
+  "error.mcp.redirectNotSaved": "Вход не завершён. Вернитесь в OpenBot, чтобы узнать причину.",
+  "error.mcp.signInFileUnreadable": "Файл входа MCP нельзя прочитать.",
+  "error.mcp.signInFileTooLarge": "Файл входа MCP слишком велик.",
+  "error.mcp.unsupported": "Этот сервер не поддерживает MCP-серверы.",
   "error.mcp.signInOnHost": "Войти в сервер MCP можно только в OpenBot на компьютере-хосте.",
+  "error.mcp.signInPageOnServer":
+    "Эта страница входа открывается только на сервере. Попросите владельца или администратора сервера выполнить вход.",
+  "error.mcp.signInPageOnServerSwitch":
+    "Эта страница входа открывается только на сервере. Переключитесь на этот сервер, затем снова выберите «Войти».",
   "error.mcp.signInAppUnsupported": "Этот сервер не поддерживает приложения входа. Обновите OpenBot на хосте.",
   "error.mcp.redirectRelayed": "OpenBot отправил вход на сервер. Это окно можно закрыть.",
   "error.mcp.relayEnded": "Этот вход завершён. Начните его снова.",
+  "error.mcp.signInLinkNotReady": "Страница входа ещё не открыта. Повторите попытку через несколько секунд.",
   "error.mcp.relayNoState":
     "Страница входа сервера не защищает свой обратный адрес, поэтому OpenBot не открывает её на этом компьютере.",
   "error.mcp.relayAddressInvalid":

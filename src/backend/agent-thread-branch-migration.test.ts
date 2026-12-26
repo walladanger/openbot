@@ -1,12 +1,10 @@
 // @vitest-environment node
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { migrateOpenBotDatabase } from "./openbot-database-schema";
+import { CRM_TABLES_AFTER_MIGRATION } from "./crm/crm-schema";
+import { THREAD_EVENT_COMPACTION_TABLES_AFTER_MIGRATION } from "./migrations/0065-thread-event-compaction";
+import { LATEST_SCHEMA_VERSION, migrateOpenBotDatabase } from "./openbot-database-schema";
 
-// Failure modes: the upgrade changes or loses a row of any table; an old thread reads as a branch; a
-// failed upgrade leaves a column or the marker; a retry adds a column twice; a newer or incomplete
-// history is accepted; a branch link to a deleted thread breaks the foreign-key check. Sources 8 to 46
-// reach version 48 in `agent-thread-migration.test.ts`; these fixtures cover the version 47 source.
 const databases: DatabaseSync[] = [];
 afterEach(() => {
   for (const db of databases.splice(0)) db.close();
@@ -25,7 +23,6 @@ function databaseAt(version: number): DatabaseSync {
   return db;
 }
 
-/** The agent's own chat, an open thread with a message and a closed thread, in the version 47 columns. */
 function seed(db: DatabaseSync): void {
   const conversation = db.prepare("INSERT INTO projection_threads VALUES (?, 'chief', ?, NULL, ?, ?, 1)");
   conversation.run("openbot-thread-chief", 'Chief 界"\\', "2026-10-01T07:00:00.000Z", "2026-10-01T07:00:00.000Z");
@@ -40,33 +37,51 @@ function seed(db: DatabaseSync): void {
         'Provider said no', '2026-10-01T09:00:00.000Z', '2026-10-02T09:00:00.000Z', '2026-10-03T09:00:00.000Z', 7)`);
 }
 
-/** Every row of every table, by table name. */
 function contents(db: DatabaseSync): Record<string, Record<string, SQLOutputValue>[]> {
   const tables = db
     .prepare(
       `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
-       AND name <> 'schema_migrations' AND name NOT LIKE 'agent_memory_search%' ORDER BY name`,
+       AND name <> 'schema_migrations' AND name NOT LIKE 'agent_memory_search%' AND name NOT LIKE 'thread_message_search%' ORDER BY name`,
     )
     .all()
     .map((row) => String(row.name));
   return Object.fromEntries(tables.map((table) => [table, db.prepare(`SELECT * FROM "${table}"`).all()]));
 }
 
-/** What the upgrade adds to each old thread: a null branch link. */
 function withBranchLink(
   before: Record<string, Record<string, SQLOutputValue>[]>,
 ): Record<string, Record<string, SQLOutputValue>[]> {
   return {
     ...before,
-    // Migration 49 adds the GitHub workflow tables, empty.
     workflow_github_actions: [],
     workflow_github_deliveries: [],
     workflow_github_runs: [],
+    projection_messaging_allowed_senders: [],
+    projection_deleted_thread_messages: [],
+    browser_proxies: [],
+    browser_profile_proxies: [],
+    agent_usage_skill_loads: [],
+    projection_messaging_pings: [],
+    projection_messaging_history: [],
+    ...CRM_TABLES_AFTER_MIGRATION,
+    ...THREAD_EVENT_COMPACTION_TABLES_AFTER_MIGRATION,
+    thread_file_history: [],
+    proactive_follow_ups: [],
+    proactive_assistance: [],
+    proactive_assistance_accounts: [],
+    projection_pinned_thread_messages: [],
+    sync_message_changes: [],
+
+    projection_mailbox_idempotency: [],
+
+    workflow_trigger_queue: [],
     projection_agent_threads: (before.projection_agent_threads ?? []).map((row) => ({
       ...row,
       branch_source_thread_id: null,
       branch_source_message_id: null,
       branch_through_message_id: null,
+      routine_id: null,
+      workflow_id: null,
     })),
   };
 }
@@ -79,7 +94,9 @@ function threadColumns(db: DatabaseSync): string[] {
 }
 
 function expectHealthy(db: DatabaseSync): void {
-  expect(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 50 });
+  expect(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+    version: LATEST_SCHEMA_VERSION,
+  });
   expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
   expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
@@ -92,7 +109,7 @@ describe("agent thread branch migration", () => {
     const before = contents(db);
     migrateOpenBotDatabase(db);
     expect(contents(db)).toEqual(withBranchLink(before));
-    expect(threadColumns(db).slice(-3)).toEqual(BRANCH_COLUMNS);
+    expect(threadColumns(db).slice(-5, -2)).toEqual(BRANCH_COLUMNS);
     expectHealthy(db);
   });
 
@@ -120,7 +137,7 @@ describe("agent thread branch migration", () => {
     db.exec("ALTER TABLE projection_agent_threads ADD COLUMN branch_source_thread_id TEXT");
     db.exec("UPDATE projection_agent_threads SET branch_source_thread_id='openbot-thread-chief' WHERE origin='user'");
     migrateOpenBotDatabase(db);
-    expect(threadColumns(db).slice(-3)).toEqual(BRANCH_COLUMNS);
+    expect(threadColumns(db).slice(-5, -2)).toEqual(BRANCH_COLUMNS);
     expect(
       db
         .prepare(
@@ -150,9 +167,10 @@ describe("agent thread branch migration", () => {
     seed(db);
     const before = contents(db);
     const columnsBefore = threadColumns(db);
-    db.exec("INSERT INTO schema_migrations VALUES(51,'now')");
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
     expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
-    db.exec("DELETE FROM schema_migrations WHERE version=51; DELETE FROM schema_migrations WHERE version=46");
+    db.prepare("DELETE FROM schema_migrations WHERE version = ?").run(LATEST_SCHEMA_VERSION + 1);
+    db.exec("DELETE FROM schema_migrations WHERE version = 46");
     expect(() => migrateOpenBotDatabase(db)).toThrow("missing version 46");
     expect(contents(db)).toEqual(before);
     expect(threadColumns(db)).toEqual(columnsBefore);
@@ -163,8 +181,7 @@ describe("agent thread branch migration", () => {
     seed(db);
     migrateOpenBotDatabase(db);
     const after = contents(db);
-    // An application one release older knows versions up to 47: version 48 is newer than it supports.
-    db.exec("INSERT INTO schema_migrations VALUES(51,'now')");
+    db.prepare("INSERT INTO schema_migrations VALUES (?, 'now')").run(LATEST_SCHEMA_VERSION + 1);
     expect(() => migrateOpenBotDatabase(db)).toThrow("newer than this application supports");
     expect(contents(db)).toEqual(after);
   });

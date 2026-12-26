@@ -1,59 +1,87 @@
+import type { MobilePlatformLogoVariant } from "@openbot/brand";
 import {
-  AGENT_DEFAULT_KEYS,
   type ApprovalAutomationPreference,
   agentAutoApprovalEnabled,
   type DynamicIslandGeometry,
+  type DynamicIslandPreference,
   type ExternalLinkTarget,
+  LOCAL_SERVER_ID,
+  type McpSignInState,
 } from "@openbot/contracts/ipc";
 import type { MarketplaceListingLink } from "@openbot/contracts/marketplace-links";
+import type { McpInstallRequest, McpInstallServer } from "@openbot/contracts/mcp-install-links";
+import type { AppTextKey } from "@openbot/i18n";
 import { DEFAULT_GENERAL_SETTINGS, type GeneralSettingsValue } from "@openbot/ui/features/settings/app-settings";
+import type { MobileInstallRequest } from "@openbot/ui/features/settings/SettingsMobileConnectTab";
 import { currentText } from "@openbot/ui/text";
 import { createEffect, createSignal, flush, onSettled } from "solid-js";
 import { isActionSoundEnabled, readActionSoundTheme, setActionSoundChoice } from "../../action-sounds";
 import { actionToast } from "../../action-toast";
 import { readShowAgentSteps, setShowAgentSteps, useShowAgentSteps } from "../../agent-steps-preference";
 import { desktopAnalytics } from "../../analytics";
+import {
+  readCompactMessageActions,
+  setCompactMessageActions,
+  useCompactMessageActions,
+} from "../../compact-message-actions-preference";
 import { playSoundChoice, readTaskSound, setTaskSound } from "../../completion-sound";
 import { usePlatform } from "../../platform";
+import { readRestoreLastWorkspace, writeRestoreLastWorkspace } from "../../restore-workspace-preference";
 import { readSendShortcutMode, setSendShortcutMode, useSendShortcutMode } from "../../send-shortcut-preference";
 import { createSimpleContext } from "../../simple-context";
 import { useAuth } from "../account/account-context";
 import { useSetup } from "../onboarding/onboarding-context";
+import { mcpSignInRecord } from "../servers/mcp-servers";
+import { desktopMarketplaceCalls } from "./marketplace-calls";
 import { settingsPort } from "./settings-port";
-import { isOpenSettingsShortcut } from "./settings-shortcut";
+import { createSettingsShortcut } from "./settings-shortcut";
 import type { SettingsTab } from "./settings-tabs";
 
+interface AppSettingRowRequest {
+  tab: SettingsTab;
+  anchor: AppTextKey;
+  nonce: number;
+}
+
 const ANALYTICS_APP_VERSION_STORAGE_KEY = "openbot:analytics-app-version";
+
+function islandSettings(preference: DynamicIslandPreference) {
+  return {
+    macBookNotch: preference.enabled,
+    macBookNotchHaptics: preference.hapticsEnabled,
+    macBookNotchIdle: preference.idleVisible,
+    macBookNotchAdditionalDisplays: preference.additionalDisplaysEnabled,
+    macBookNotchWidthPercent: preference.widthPercent,
+    macBookNotchHeightPercent: preference.heightPercent,
+    macBookNotchServers: preference.serverVisibility,
+    macBookNotchNewServers: preference.newServersVisible,
+  } satisfies Partial<GeneralSettingsValue>;
+}
 
 function sameExternalLinkTarget(left: ExternalLinkTarget, right: ExternalLinkTarget): boolean {
   return left.kind === right.kind && (left.kind !== "app" || right.kind !== "app" || left.path === right.path);
 }
 
-/** Tells the user why a switch went back to its previous value. */
+function samePlainValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  const leftEntries = Object.entries(left);
+  const rightEntries = new Map(Object.entries(right));
+  return (
+    leftEntries.length === rightEntries.size &&
+    leftEntries.every(([key, value]) => rightEntries.has(key) && samePlainValue(value, rightEntries.get(key)))
+  );
+}
+
 function showSaveFailure(error: unknown): void {
   const { t, errorMessage } = currentText();
   actionToast.error(errorMessage(error, t("settings.preferences.saveFailed")), {
-    // One save can revert two switches, such as both notification switches. The id shows one toast.
     id: "settings-preference-save-failed",
     report: { operation: "settings", source: "action", cause_code: "unknown" },
   });
 }
 
-/**
- * Application-wide preferences and the two surfaces that edit them: the
- * settings page and the skills marketplace.
- *
- * Ungated - every preference has a default the app runs on, so nothing waits
- * for the three reads below. `analyticsPreferenceLoaded()` is `null` until the
- * first of them resolves, which is what keeps analytics silent rather than
- * opted-in-by-default during startup.
- *
- * Three preferences, three owners in main: analytics, the updater and the
- * Dynamic Island each persist their own, so `updateGeneralSettings` diffs the
- * incoming value field by field and calls only the owners whose fields moved.
- * Each call sets optimistically and reverts its own fields on failure, which is
- * why the reverts are per-branch rather than one restore of `previous`.
- */
 const Settings = createSimpleContext({
   name: "Settings",
   init: () => {
@@ -63,81 +91,93 @@ const Settings = createSimpleContext({
     const { setupState } = useSetup();
 
     const [analyticsPreferenceLoaded, setAnalyticsPreferenceLoaded] = createSignal<boolean | null>(null);
-    /**
-     * The state of the preference reads below. "failed" when one or more reads failed: the rows of
-     * that read show defaults, not the saved values, so the settings page tells the user and offers
-     * a retry.
-     */
+    const [telemetryOffChange, setTelemetryOffChange] = createSignal<boolean | null>(null);
+    const telemetryOff = () => telemetryOffChange() ?? appInfo()?.telemetryOff === true;
     const [preferencesLoad, setPreferencesLoad] = createSignal<"loading" | "loaded" | "failed">("loading");
     const [skillsMarketplaceOpen, setSkillsMarketplaceOpen] = createSignal(false);
-    // Undefined until main answers. The Settings preview then draws the notch it had before.
     const [builtInDisplayGeometry, setBuiltInDisplayGeometry] = createSignal<DynamicIslandGeometry | undefined>();
-    /**
-     * The plugin an `openbot://plugins/<slug>` link asked for, held beside the open flag because the
-     * marketplace is loaded lazily: the slug has to outlive the chunk load that shows it. It is a
-     * slug and never a listing, so the link cannot describe what the user is about to install.
-     */
     const [pendingPluginSlug, setPendingPluginSlug] = createSignal<string | null>(null);
-    /**
-     * Set with the slug when the person pressed Connect on a suggestion card in the chat, so the
-     * page starts the connect step. A link never sets it.
-     */
     const [pendingPluginConnect, setPendingPluginConnect] = createSignal(false);
-    /**
-     * The agent or skill that a Marketplace link named, held as the plugin slug is. It is a kind and
-     * an id, never a listing: the page loads the listing, and only Add on that page adds it.
-     */
+    const [pendingMcpSignIn, setPendingMcpSignIn] = createSignal<string | null>(null);
+    const [mcpSignIns, storeMcpSignIns] = createSignal<{
+      serverId: string;
+      states: Readonly<Record<string, McpSignInState>>;
+    } | null>(null);
+    let mcpSignInsRead = 0;
+    function setMcpSignIns(signIns: { serverId: string; states: Readonly<Record<string, McpSignInState>> }): void {
+      mcpSignInsRead += 1;
+      storeMcpSignIns(signIns);
+    }
+    function refreshMcpSignIns(serverId: string | undefined): void {
+      if (!serverId) return;
+      const read = ++mcpSignInsRead;
+      void desktopMarketplaceCalls()
+        .mcp.listMcpSignIns(serverId)
+        .then(mcpSignInRecord, () => null)
+        .then((states) => {
+          if (read !== mcpSignInsRead) return;
+          const known = mcpSignIns();
+          storeMcpSignIns({ serverId, states: states ?? (known?.serverId === serverId ? known.states : {}) });
+        });
+    }
     const [pendingMarketplaceListing, setPendingMarketplaceListing] = createSignal<MarketplaceListingLink | null>(null);
-    /**
-     * The template an `openbot://agents/<id>` link named. The install dialog reads the template by
-     * this id and installs only after the user presses Add agent.
-     */
     const [pendingAgentTemplateId, setPendingAgentTemplateId] = createSignal<string | null>(null);
+    const [pendingMcpInstallRequest, setPendingMcpInstallRequest] = createSignal<McpInstallRequest | null>(null);
+    const [pendingMcpInstallServer, setPendingMcpInstallServer] = createSignal<McpInstallServer | null>(null);
     const [appSettingsOpen, setAppSettingsOpen] = createSignal(false);
-    /** Counts each open request, so the settings page can tell a new request while it is open. */
     const [appSettingsOpenRequest, setAppSettingsOpenRequest] = createSignal(0);
-    /** The tab that the next opening shows. Undefined keeps the tab that was open last. */
     const [appSettingsTab, setAppSettingsTab] = createSignal<SettingsTab | undefined>();
-    /** The server that the Notifications tab shows first. Each nonce moves to it once. */
     const [notificationFocusRequest, setNotificationFocusRequest] = createSignal<{
       serverId: string;
       nonce: number;
     } | null>(null);
     let notificationFocusNonce = 0;
-    // A request moves the tab once. A later opening of the settings shows the tab from the top.
+    const [appSettingRowRequest, setAppSettingRowRequest] = createSignal<AppSettingRowRequest | null>(null);
+    let appSettingRowNonce = 0;
+    const [mobileInstallRequest, setMobileInstallRequest] = createSignal<MobileInstallRequest | null>(null);
+    let mobileInstallNonce = 0;
     createEffect(appSettingsOpen, (open) => {
-      if (!open) setNotificationFocusRequest(null);
+      if (open) return;
+      setNotificationFocusRequest(null);
+      setAppSettingRowRequest(null);
+      setMobileInstallRequest(null);
     });
-    /** A hosted server that the server menu asked to delete. The nonce repeats a request for the same server. */
     const [hostedServerDeleteRequest, setHostedServerDeleteRequest] = createSignal<{
       serverId: string;
       nonce: number;
     } | null>(null);
     let hostedServerDeleteNonce = 0;
-    const [generalSettings, setGeneralSettings] = createSignal<GeneralSettingsValue>({
-      ...DEFAULT_GENERAL_SETTINGS,
-      taskSound: readTaskSound(),
-      sendShortcut: readSendShortcutMode(),
-      showAgentSteps: readShowAgentSteps(),
-      soundFeedback: isActionSoundEnabled(),
-      soundTheme: readActionSoundTheme(),
-    });
-    // The mode also changes outside this dialog: another window, or the web Preferences tab on
-    // the same page. The shared signal carries those changes into the displayed settings value.
-    // Two-arg form: compute tracks the signal, apply writes the store outside tracking.
-    const sendShortcutMode = useSendShortcutMode();
-    createEffect(
-      () => sendShortcutMode(),
-      (mode) => {
-        setGeneralSettings((current) => (current.sendShortcut === mode ? current : { ...current, sendShortcut: mode }));
+    const [generalSettings, setGeneralSettings] = createSignal<GeneralSettingsValue>(
+      {
+        ...DEFAULT_GENERAL_SETTINGS,
+        taskSound: readTaskSound(),
+        sendShortcut: readSendShortcutMode(),
+        restoreLastWorkspace: readRestoreLastWorkspace(),
+        showAgentSteps: readShowAgentSteps(),
+        compactMessageActions: readCompactMessageActions(),
+        soundFeedback: isActionSoundEnabled(),
+        soundTheme: readActionSoundTheme(),
       },
+      { equals: samePlainValue },
     );
+    createEffect(useSendShortcutMode(), (sendShortcut) => {
+      setGeneralSettings((settings) => ({ ...settings, sendShortcut }));
+    });
     const showAgentSteps = useShowAgentSteps();
     createEffect(
       () => showAgentSteps(),
       (show) => {
         setGeneralSettings((current) =>
           current.showAgentSteps === show ? current : { ...current, showAgentSteps: show },
+        );
+      },
+    );
+    const compactMessageActions = useCompactMessageActions();
+    createEffect(
+      () => compactMessageActions(),
+      (compact) => {
+        setGeneralSettings((current) =>
+          current.compactMessageActions === compact ? current : { ...current, compactMessageActions: compact },
         );
       },
     );
@@ -151,16 +191,20 @@ const Settings = createSimpleContext({
     let autoDownloadUpdatesChanged = false;
     let allowRemoteUpdatesChanged = false;
     let autoInstallUpdatesChanged = false;
+    let earlyAccessUpdatesChanged = false;
     let notificationPreferenceChanged = false;
     let busyMessageModeChanged = false;
     let agentDefaultsChanged = false;
     let agentMemoryLimitChanged = false;
-    let keepRemoteSessionsChanged = false;
+    let acceptInitialSessionPreference = true;
     let externalLinkTargetChanged = false;
     let launchAtLoginChanged = false;
     let keepRunningInBackgroundChanged = false;
+    let showInDockChanged = false;
     let keepAwakeChanged = false;
     let keepAwakeOnBatteryChanged = false;
+    let quitGuardChanged = false;
+    let useGpuChanged = false;
 
     createEffect(
       () => ({
@@ -184,12 +228,9 @@ const Settings = createSimpleContext({
               desktopAnalytics.track("app_updated", { from_version: previousVersion, to_version: info.version });
             }
             window.localStorage.setItem(ANALYTICS_APP_VERSION_STORAGE_KEY, info.version);
-          } catch {
-            // Version attribution is optional and must not block startup.
-          }
+          } catch {}
         }
-        // A chat window is not another start of the app.
-        if (analyticsOpened || platform.chatWindow) return;
+        if (analyticsOpened || platform.secondaryWindow) return;
         analyticsOpened = true;
         desktopAnalytics.track("desktop_app_opened", {
           setup_completed: setup.completed,
@@ -200,10 +241,10 @@ const Settings = createSimpleContext({
 
     let dynamicIslandSaveCount = 0;
 
-    /**
-     * `analyticsChosen` is false for a default that the user did not change, such as the first-run
-     * box left as it was. Only a choice goes to the account.
-     */
+    function setGeneralField<Key extends keyof GeneralSettingsValue>(key: Key, value: GeneralSettingsValue[Key]) {
+      setGeneralSettings((current) => ({ ...current, [key]: value }));
+    }
+
     function updateGeneralSettings(value: GeneralSettingsValue, options: { analyticsChosen?: boolean } = {}): void {
       const previous = generalSettings();
       function persistField<Key extends keyof GeneralSettingsValue, Response>(
@@ -212,9 +253,9 @@ const Settings = createSimpleContext({
         read: (response: Response) => GeneralSettingsValue[Key],
       ): void {
         void request
-          .then((response) => setGeneralSettings((current) => ({ ...current, [key]: read(response) })))
+          .then((response) => setGeneralField(key, read(response)))
           .catch((error: unknown) => {
-            setGeneralSettings((current) => ({ ...current, [key]: previous[key] }));
+            setGeneralField(key, previous[key]);
             showSaveFailure(error);
           });
       }
@@ -224,16 +265,20 @@ const Settings = createSimpleContext({
         setTaskSound(value.taskSound);
         playSoundChoice(value.taskSound);
       }
-      if (previous.sendShortcut !== value.sendShortcut) {
-        setSendShortcutMode(value.sendShortcut);
-      }
+      const { sendShortcut, keepRemoteSessions } = value;
+      if (sendShortcut !== previous.sendShortcut) setSendShortcutMode(sendShortcut);
       if (previous.showAgentSteps !== value.showAgentSteps) {
         setShowAgentSteps(value.showAgentSteps);
+      }
+      if (previous.restoreLastWorkspace !== value.restoreLastWorkspace) {
+        writeRestoreLastWorkspace(value.restoreLastWorkspace);
+      }
+      if (previous.compactMessageActions !== value.compactMessageActions) {
+        setCompactMessageActions(value.compactMessageActions);
       }
       if (previous.soundFeedback !== value.soundFeedback || previous.soundTheme !== value.soundTheme) {
         setActionSoundChoice(value.soundFeedback ? value.soundTheme : "off");
       }
-      // A choice equal to the shown default is still a choice, and the account gets it.
       if (previous.productAnalytics !== value.productAnalytics || options.analyticsChosen === true) {
         desktopAnalytics.setTrackingEnabled(value.productAnalytics, { recordOptOut: true });
         setAnalyticsPreferenceLoaded(value.productAnalytics);
@@ -278,6 +323,14 @@ const Settings = createSimpleContext({
           (preference) => preference.autoInstall,
         );
       }
+      if (previous.earlyAccessUpdates !== value.earlyAccessUpdates) {
+        earlyAccessUpdatesChanged = true;
+        persistField(
+          "earlyAccessUpdates",
+          settingsPort().update.setPreference({ earlyAccess: value.earlyAccessUpdates }),
+          (preference) => preference.earlyAccess,
+        );
+      }
       if (
         previous.desktopNotifications !== value.desktopNotifications ||
         previous.notificationPreview !== value.notificationPreview
@@ -287,26 +340,11 @@ const Settings = createSimpleContext({
           desktopNotifications: value.desktopNotifications,
           messagePreview: value.notificationPreview,
         });
-        // Each answer writes back only the switch that this change set, so that an older answer does
-        // not undo a later change of the other switch.
         if (previous.desktopNotifications !== value.desktopNotifications)
           persistField("desktopNotifications", saved, (preference) => preference.desktopNotifications);
         if (previous.notificationPreview !== value.notificationPreview)
           persistField("notificationPreview", saved, (preference) => preference.messagePreview);
       }
-      if (previous.busyMessageMode !== value.busyMessageMode) {
-        busyMessageModeChanged = true;
-        persistField(
-          "busyMessageMode",
-          settingsPort().setBusyMessageModePreference({ mode: value.busyMessageMode }),
-          (preference) => preference.mode,
-        );
-      }
-      if (AGENT_DEFAULT_KEYS.some((key) => previous.agentDefaults[key] !== value.agentDefaults[key])) {
-        agentDefaultsChanged = true;
-        persistField("agentDefaults", settingsPort().setAgentDefaults({ ...value.agentDefaults }), (saved) => saved);
-      }
-      // A hidden switch is null and cannot change.
       if (value.launchAtLogin !== null && previous.launchAtLogin !== value.launchAtLogin) {
         launchAtLoginChanged = true;
         persistField(
@@ -326,6 +364,14 @@ const Settings = createSimpleContext({
           (preference) => preference.keepRunningInBackground,
         );
       }
+      if (value.showInDock !== null && previous.showInDock !== value.showInDock) {
+        showInDockChanged = true;
+        persistField(
+          "showInDock",
+          settingsPort().setAppBehaviorPreference({ showInDock: value.showInDock }),
+          (preference) => preference.showInDock,
+        );
+      }
       if (value.keepAwake !== null && previous.keepAwake !== value.keepAwake) {
         keepAwakeChanged = true;
         persistField(
@@ -342,6 +388,22 @@ const Settings = createSimpleContext({
           (preference) => preference.keepAwakeOnBattery,
         );
       }
+      if (value.quitGuard !== null && previous.quitGuard !== value.quitGuard) {
+        quitGuardChanged = true;
+        persistField(
+          "quitGuard",
+          settingsPort().setAppBehaviorPreference({ quitGuard: value.quitGuard }),
+          (preference) => preference.quitGuard,
+        );
+      }
+      if (value.useGpu !== null && previous.useGpu !== value.useGpu) {
+        useGpuChanged = true;
+        persistField(
+          "useGpu",
+          settingsPort().setAppBehaviorPreference({ useGpu: value.useGpu }),
+          (preference) => preference.useGpu,
+        );
+      }
       if (!sameExternalLinkTarget(previous.externalLinkTarget, value.externalLinkTarget)) {
         externalLinkTargetChanged = true;
         persistField(
@@ -350,13 +412,10 @@ const Settings = createSimpleContext({
           (preference) => preference.target,
         );
       }
-      if (previous.keepRemoteSessions !== value.keepRemoteSessions) {
-        keepRemoteSessionsChanged = true;
-        persistField(
-          "keepRemoteSessions",
-          settingsPort().setRemoteSessionReusePreference({ keepBetweenRuns: value.keepRemoteSessions }),
-          (preference) => preference.keepBetweenRuns,
-        );
+      if (keepRemoteSessions !== previous.keepRemoteSessions) {
+        acceptInitialSessionPreference = false;
+        const saved = settingsPort().setRemoteSessionReusePreference({ keepBetweenRuns: keepRemoteSessions });
+        persistField("keepRemoteSessions", saved, ({ keepBetweenRuns }) => keepBetweenRuns);
       }
       if (
         previous.macBookNotch !== value.macBookNotch ||
@@ -368,8 +427,6 @@ const Settings = createSimpleContext({
         previous.macBookNotchServers !== value.macBookNotchServers ||
         previous.macBookNotchNewServers !== value.macBookNotchNewServers
       ) {
-        // A slider drag sends one save per step. Only the reply to the newest save may change the
-        // form, or an older reply would move the slider back while the user drags.
         const save = ++dynamicIslandSaveCount;
         void settingsPort()
           .dynamicIsland.setPreference({
@@ -386,14 +443,7 @@ const Settings = createSimpleContext({
             if (save !== dynamicIslandSaveCount) return;
             setGeneralSettings((current) => ({
               ...current,
-              macBookNotch: preference.enabled,
-              macBookNotchHaptics: preference.hapticsEnabled,
-              macBookNotchIdle: preference.idleVisible,
-              macBookNotchAdditionalDisplays: preference.additionalDisplaysEnabled,
-              macBookNotchWidthPercent: preference.widthPercent,
-              macBookNotchHeightPercent: preference.heightPercent,
-              macBookNotchServers: preference.serverVisibility,
-              macBookNotchNewServers: preference.newServersVisible,
+              ...islandSettings(preference),
             }));
           })
           .catch((error: unknown) => {
@@ -414,12 +464,10 @@ const Settings = createSimpleContext({
       }
     }
 
-    /** Whether this agent acts without asking at Full access. */
     function agentAutoApproves(agentId: string): boolean {
       return agentAutoApprovalEnabled(approvalAutomation(), agentId);
     }
 
-    /** Remembers what to focus when the dialog closes; the dialog itself restores it. */
     function openAppSettings(trigger?: HTMLElement | null, tab?: SettingsTab): void {
       const target = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       appSettingsRestoreTarget = target;
@@ -428,60 +476,130 @@ const Settings = createSimpleContext({
       setAppSettingsOpenRequest((count) => count + 1);
     }
 
-    /**
-     * Opens the Notifications tab, the one place where the user changes the level of a server and its
-     * agents. With a server, the tab moves to the row of that server.
-     */
+    createSettingsShortcut(openAppSettings);
+
     function openNotificationLevels(serverId?: string, trigger?: HTMLElement | null): void {
       if (serverId) setNotificationFocusRequest({ serverId, nonce: ++notificationFocusNonce });
-      // The modal applies a tab when the requested tab changes, so a repeated request clears it first.
       setAppSettingsTab(undefined);
       flush();
       openAppSettings(trigger, "notifications");
     }
 
-    /** Opens the Hosted servers tab with the delete confirmation of one server. */
+    function openMarketplaceApp(request: { appId: string; connect: boolean }): void {
+      setPendingPluginConnect(request.connect);
+      setPendingPluginSlug(request.appId);
+      setSkillsMarketplaceOpen(true);
+    }
+
+    function openAppSettingRow(tab: SettingsTab, anchor: AppTextKey, trigger?: HTMLElement | null): void {
+      setAppSettingRowRequest({ tab, anchor, nonce: ++appSettingRowNonce });
+      setAppSettingsTab(undefined);
+      flush();
+      openAppSettings(trigger, tab);
+    }
+
     function openHostedServerDelete(serverId: string, trigger?: HTMLElement | null): void {
       setHostedServerDeleteRequest({ serverId, nonce: ++hostedServerDeleteNonce });
       openAppSettings(trigger, "hosted-servers");
     }
 
+    function openMobileInstall(platform: MobilePlatformLogoVariant, trigger?: HTMLElement | null): void {
+      setMobileInstallRequest({ platform, nonce: ++mobileInstallNonce });
+      openAppSettings(trigger, "mobile-connect");
+    }
+
+    function clearMobileInstallRequest(): void {
+      setMobileInstallRequest(null);
+    }
+
+    function applyTelemetryOff(off: boolean): void {
+      setTelemetryOffChange(off);
+      if (off) {
+        desktopAnalytics.setTelemetryOff(true, null);
+        return;
+      }
+      void settingsPort()
+        .getAppInfo()
+        .then((info) => {
+          if (telemetryOff()) return;
+          desktopAnalytics.setTelemetryOff(false, info.analyticsInstallId ?? null);
+        })
+        .catch(() => undefined);
+    }
+
+    async function setTelemetryOff(off: boolean): Promise<void> {
+      const preference = await settingsPort().setTelemetryPreference({ off });
+      if (telemetryOffChange() !== preference.off) applyTelemetryOff(preference.off);
+    }
+
     onSettled(() => {
-      // The native Preferences menu item sends the same request from main, so the shortcut below only
-      // covers the window itself: both land here, and the dialog owns the open state either way.
-      const handleSettingsShortcut = (event: KeyboardEvent) => {
-        if (!isOpenSettingsShortcut(event)) return;
-        event.preventDefault();
-        openAppSettings(event.target instanceof HTMLElement ? event.target : null);
-      };
-      window.addEventListener("keydown", handleSettingsShortcut);
       const unsubscribe = settingsPort().onOpenSettings(() => openAppSettings());
       const unsubscribeUpdateSettings = settingsPort().onOpenUpdateSettings(() =>
         openAppSettings(undefined, "updates"),
       );
-      // A remote owner or admin can change an agent's grant from a phone or the web client.
       const unsubscribeApprovals = settingsPort().onApprovalAutomation(setApprovalAutomation);
-      // Main follows the account's analytics answer from another device.
       const unsubscribeAnalytics = settingsPort().onAnalyticsPreference(({ enabled }) => {
         setAnalyticsPreferenceLoaded(enabled);
         setGeneralSettings((current) => ({ ...current, productAnalytics: enabled }));
       });
-      // An admin of a joined server can change how many memories each agent of this computer keeps.
+      const unsubscribeTelemetry = settingsPort().onTelemetryPreference(({ off }) => applyTelemetryOff(off));
       const unsubscribeMemoryLimit = settingsPort().onAgentMemoryLimitPreference(({ limit }) => {
         agentMemoryLimitChanged = true;
         setGeneralSettings((current) => ({ ...current, agentMemoryLimit: limit }));
       });
-      // An admin of a joined server can change the update switches of this computer.
       const unsubscribeUpdates = settingsPort().update.onPreference((preference) => {
         autoDownloadUpdatesChanged = true;
         autoInstallUpdatesChanged = true;
+        earlyAccessUpdatesChanged = true;
         setGeneralSettings((current) => ({
           ...current,
           autoDownloadUpdates: preference.autoDownload,
           autoInstallUpdates: preference.autoInstall,
+          earlyAccessUpdates: preference.earlyAccess,
         }));
       });
-      // A page can open from main with no click here, such as a sign-in page, so main sends the notice.
+      const unsubscribeIsland = settingsPort().dynamicIsland.onPreference((preference) => {
+        ++dynamicIslandSaveCount;
+        setGeneralSettings((current) => ({
+          ...current,
+          ...islandSettings(preference),
+        }));
+      });
+      let agentDefaultsRead: Promise<void> | null = null;
+      let agentDefaultsReadAgain = false;
+      const readAgentDefaults = (): void => {
+        if (agentDefaultsRead) {
+          agentDefaultsReadAgain = true;
+          return;
+        }
+        agentDefaultsRead = Promise.all([
+          settingsPort()
+            .getAgentDefaults()
+            .then((defaults) => {
+              agentDefaultsChanged = true;
+              setGeneralSettings((current) => ({ ...current, agentDefaults: defaults }));
+            }),
+          settingsPort()
+            .getBusyMessageModePreference()
+            .then((preference) => {
+              busyMessageModeChanged = true;
+              setGeneralSettings((current) => ({ ...current, busyMessageMode: preference.mode }));
+            }),
+        ])
+          .then(
+            () => undefined,
+            () => undefined,
+          )
+          .finally(() => {
+            agentDefaultsRead = null;
+            if (!agentDefaultsReadAgain) return;
+            agentDefaultsReadAgain = false;
+            readAgentDefaults();
+          });
+      };
+      const unsubscribeAgentDefaults = settingsPort().agent.onScopedEvent(({ serverId, event }) => {
+        if (serverId === LOCAL_SERVER_ID && event.type === "agents-changed") readAgentDefaults();
+      });
       const unsubscribeLinkFallback = settingsPort().onExternalLinkFallback(({ name }) => {
         const { t } = currentText();
         actionToast.warning(t("settings.externalLinks.fallback.title", { name }), {
@@ -490,21 +608,19 @@ const Settings = createSimpleContext({
         });
       });
       return () => {
-        window.removeEventListener("keydown", handleSettingsShortcut);
         unsubscribeLinkFallback();
         unsubscribe();
         unsubscribeUpdateSettings();
         unsubscribeApprovals();
         unsubscribeAnalytics();
+        unsubscribeTelemetry();
         unsubscribeMemoryLimit();
         unsubscribeUpdates();
+        unsubscribeIsland();
+        unsubscribeAgentDefaults();
       };
     });
 
-    /**
-     * Reads the saved preferences. A failed read keeps the default value of its rows, and marks the
-     * load as failed so that the settings page can show the error and read again.
-     */
     function loadPreferences(): void {
       setPreferencesLoad("loading");
       void Promise.allSettled([
@@ -516,8 +632,6 @@ const Settings = createSimpleContext({
               setGeneralSettings((current) => ({ ...current, productAnalytics: preference.enabled }));
             },
             (error: unknown) => {
-              // Analytics stays off until a read or the user turns it on. A retry that fails again
-              // keeps the value that is already shown.
               if (analyticsPreferenceLoaded() === null) {
                 setAnalyticsPreferenceLoaded(false);
                 setGeneralSettings((current) => ({ ...current, productAnalytics: false }));
@@ -528,8 +642,6 @@ const Settings = createSimpleContext({
         settingsPort()
           .update.getPreference()
           .then((preference) => {
-            // A toggle made before this read resolves has already been persisted, so the older value
-            // must not be painted back over it.
             setGeneralSettings((current) => ({
               ...current,
               autoDownloadUpdates: autoDownloadUpdatesChanged ? current.autoDownloadUpdates : preference.autoDownload,
@@ -537,6 +649,7 @@ const Settings = createSimpleContext({
                 ? current.allowRemoteUpdates
                 : preference.allowRemoteUpdates,
               autoInstallUpdates: autoInstallUpdatesChanged ? current.autoInstallUpdates : preference.autoInstall,
+              earlyAccessUpdates: earlyAccessUpdatesChanged ? current.earlyAccessUpdates : preference.earlyAccess,
             }));
           }),
         settingsPort()
@@ -566,10 +679,14 @@ const Settings = createSimpleContext({
               keepRunningInBackground: keepRunningInBackgroundChanged
                 ? current.keepRunningInBackground
                 : preference.keepRunningInBackground,
+              showInDock: showInDockChanged ? current.showInDock : preference.showInDock,
               keepAwake: keepAwakeChanged ? current.keepAwake : preference.keepAwake,
               keepAwakeOnBattery: keepAwakeOnBatteryChanged
                 ? current.keepAwakeOnBattery
                 : preference.keepAwakeOnBattery,
+              quitGuard: quitGuardChanged ? current.quitGuard : preference.quitGuard,
+              useGpu: useGpuChanged ? current.useGpu : preference.useGpu,
+              useGpuAtStart: preference.useGpuAtStart,
             }));
           }),
         settingsPort()
@@ -581,8 +698,8 @@ const Settings = createSimpleContext({
         settingsPort()
           .getRemoteSessionReusePreference()
           .then((preference) => {
-            if (keepRemoteSessionsChanged) return;
-            setGeneralSettings((current) => ({ ...current, keepRemoteSessions: preference.keepBetweenRuns }));
+            if (!acceptInitialSessionPreference) return;
+            setGeneralField("keepRemoteSessions", preference.keepBetweenRuns);
           }),
         settingsPort()
           .notifications.getPreference()
@@ -594,22 +711,14 @@ const Settings = createSimpleContext({
               notificationPreview: preference.messagePreview,
             }));
           }),
-        // Main accepts island calls only from the main window, which owns the island.
-        platform.chatWindow
+        platform.secondaryWindow
           ? Promise.resolve()
           : settingsPort()
               .dynamicIsland.getPreference()
               .then((preference) =>
                 setGeneralSettings((current) => ({
                   ...current,
-                  macBookNotch: preference.enabled,
-                  macBookNotchHaptics: preference.hapticsEnabled,
-                  macBookNotchIdle: preference.idleVisible,
-                  macBookNotchAdditionalDisplays: preference.additionalDisplaysEnabled,
-                  macBookNotchWidthPercent: preference.widthPercent,
-                  macBookNotchHeightPercent: preference.heightPercent,
-                  macBookNotchServers: preference.serverVisibility,
-                  macBookNotchNewServers: preference.newServersVisible,
+                  ...islandSettings(preference),
                 })),
               ),
       ]).then((results) => {
@@ -623,7 +732,7 @@ const Settings = createSimpleContext({
         .getApprovalAutomation()
         .then(setApprovalAutomation)
         .catch(() => undefined);
-      if (platform.chatWindow) return;
+      if (platform.secondaryWindow) return;
       void settingsPort()
         .dynamicIsland.getBuiltInDisplayGeometry()
         .then((geometry) => setBuiltInDisplayGeometry(geometry))
@@ -635,6 +744,8 @@ const Settings = createSimpleContext({
 
     return {
       analyticsPreferenceLoaded,
+      telemetryOff,
+      setTelemetryOff,
       preferencesLoadFailed: () => preferencesLoad() === "failed",
       reloadPreferences: loadPreferences,
       generalSettings,
@@ -651,18 +762,33 @@ const Settings = createSimpleContext({
       openAppSettings,
       notificationFocusRequest,
       openNotificationLevels,
+      appSettingRowRequest,
+      openAppSettingRow,
+      openMarketplaceApp,
       hostedServerDeleteRequest,
       openHostedServerDelete,
+      mobileInstallRequest,
+      openMobileInstall,
+      clearMobileInstallRequest,
       skillsMarketplaceOpen,
       setSkillsMarketplaceOpen,
       pendingPluginSlug,
       setPendingPluginSlug,
       pendingPluginConnect,
       setPendingPluginConnect,
+      pendingMcpSignIn,
+      setPendingMcpSignIn,
+      mcpSignIns,
+      setMcpSignIns,
+      refreshMcpSignIns,
       pendingMarketplaceListing,
       setPendingMarketplaceListing,
       pendingAgentTemplateId,
       setPendingAgentTemplateId,
+      pendingMcpInstallRequest,
+      setPendingMcpInstallRequest,
+      pendingMcpInstallServer,
+      setPendingMcpInstallServer,
     };
   },
 });

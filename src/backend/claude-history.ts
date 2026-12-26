@@ -20,6 +20,7 @@ import {
   requiredNumberColumn,
   requiredStringColumn,
 } from "./database/database-rows";
+import { withTransaction, withTransactionAsync } from "./database/sqlite-transaction";
 import { LineTooLongError } from "./jsonl";
 import { getString, isRecord, type ThreadItem } from "./protocol";
 import { providerFailure } from "./provider-client-effects";
@@ -44,6 +45,9 @@ export interface ClaudeSessionMessage {
   parent_tool_use_id: string | null;
   parent_agent_id: string | null;
   timestamp?: string;
+  task_run_id?: string;
+  error?: string;
+  is_api_error_message?: boolean;
 }
 
 interface ParsedRecord {
@@ -62,7 +66,11 @@ interface ParsedRecord {
   teamName?: unknown;
   subtype?: unknown;
   compactMetadata?: unknown;
+  origin?: unknown;
+  forkedFrom?: unknown;
   message?: unknown;
+  error?: unknown;
+  isApiErrorMessage?: unknown;
 }
 
 interface TranscriptRow {
@@ -113,6 +121,7 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS entries_type_seq ON entries(type, visible_user, seq);
   CREATE TABLE IF NOT EXISTS selected (seq INTEGER PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS forked_entries (uuid TEXT PRIMARY KEY, source_uuid TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS turn_metadata (
     turn_id TEXT PRIMARY KEY,
     start_seq INTEGER NOT NULL,
@@ -124,7 +133,6 @@ const SCHEMA = `
 const MAX_TRANSCRIPT_RECORD_BYTES = 256 * 1024 * 1024;
 const MAX_TURN_FRAGMENT_ITEMS = 50;
 
-/** Reads Claude JSONL through a disk index. Message payloads are read one at a time per turn. */
 export function claudeHistoryReader(options: ClaudeHistoryOptions = {}): ReadProviderHistory {
   return (request, consume) =>
     Effect.tryPromise({
@@ -133,7 +141,68 @@ export function claudeHistoryReader(options: ClaudeHistoryOptions = {}): ReadPro
     });
 }
 
-/** Explicit test boundary for an injected SDK history reader. Production uses claudeHistoryReader. */
+export function claudeTranscriptParent(
+  threadId: string,
+  cwd: string | undefined,
+  uuid: string,
+  options: ClaudeHistoryOptions = {},
+) {
+  return Effect.tryPromise({
+    try: async (signal) => {
+      const transcript = await findTranscript(threadId, cwd, options.configDirectory, options.projectDirectoryName);
+      if (!transcript) return null;
+      const { size } = await stat(transcript);
+      for await (const record of readTranscriptLines(transcript, signal, 0, size)) {
+        if (!record.complete || !record.line.includes(uuid)) continue;
+        const parsed = parseRecord(record.line.trim());
+        if (parsed?.uuid === uuid) return stringOrNull(parsed.parentUuid);
+      }
+      return null;
+    },
+    catch: providerFailure,
+  });
+}
+
+export function claudeTranscriptFile(threadId: string, cwd: string | undefined, options: ClaudeHistoryOptions = {}) {
+  return Effect.tryPromise({
+    try: () => findTranscript(threadId, cwd, options.configDirectory, options.projectDirectoryName),
+    catch: providerFailure,
+  });
+}
+
+export const CLAUDE_NO_RESPONSE_TEXT = "No response requested.";
+
+export function isClaudeNoResponsePlaceholder(message: unknown): boolean {
+  if (!isRecord(message) || message.model !== "<synthetic>" || !Array.isArray(message.content)) return false;
+  const [block, ...rest] = message.content;
+  return rest.length === 0 && isRecord(block) && block.type === "text" && block.text === CLAUDE_NO_RESPONSE_TEXT;
+}
+
+export function isClaudeErrorReply(error: unknown, apiErrorMessage: unknown = false): boolean {
+  if (error === "max_output_tokens") return false;
+  return (typeof error === "string" && error.length > 0) || apiErrorMessage === true;
+}
+
+export function isClaudeSkippedReply(message: ClaudeSessionMessage): boolean {
+  return (
+    isClaudeNoResponsePlaceholder(message.message) || isClaudeErrorReply(message.error, message.is_api_error_message)
+  );
+}
+
+export function claudeTaskTurnId(sessionId: string, taskId: string, runId: string): string {
+  return claudeDerivedTurnId(`claude-task-turn\n${sessionId}\n${taskId}\n${runId}`);
+}
+
+export function claudeWakeTurnId(sessionId: string, apiMessageId: string): string {
+  return claudeDerivedTurnId(`claude-wake-turn\n${sessionId}\n${apiMessageId}`);
+}
+
+function claudeDerivedTurnId(seed: string): string {
+  const hex = createHash("sha256").update(seed).digest("hex");
+  const variant = ((Number.parseInt(hex.slice(16, 17), 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
 export function claudeHistoryFromMessages(
   readMessages: (threadId: string, options?: { dir?: string }) => Promise<readonly ClaudeSessionMessage[]>,
 ): ReadProviderHistory {
@@ -209,7 +278,13 @@ async function scanClaudeHistory(
         await selectConversation(database, signal);
         await populateTurnMetadata(database, transcript, request.items === "full", signal);
         if (request.items === "none") await emitMetadata(database, consume, signal);
-        else await emitTurns(database, transcript, consume, signal);
+        else {
+          const { resumeKey } = request;
+          const fromSeq = resumeKey === undefined ? 0 : resumeStartSeq(database, resumeKey);
+          if ((await emitTurns(database, transcript, consume, signal, fromSeq)) && resumeKey !== undefined) {
+            writeResumePoint(database, resumeKey);
+          }
+        }
         return;
       } finally {
         database.close();
@@ -219,10 +294,6 @@ async function scanClaudeHistory(
   });
 }
 
-/**
- * The last scan of each index. A scan holds a write transaction while it awaits transcript reads, so
- * a second scan of the same session waits for it and does not fail with "database is locked".
- */
 const indexScans = new Map<string, Promise<unknown>>();
 
 async function oneScanAtATime(indexPath: string, scan: () => Promise<void>): Promise<void> {
@@ -248,12 +319,15 @@ async function buildIndex(
     `INSERT INTO entries
       (uuid, type, offset, length, parent_uuid, timestamp, session_id, parent_tool_use_id,
        parent_agent_id, is_sidechain, is_meta, team_name, subtype, compact_metadata, visible_user)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(uuid) DO NOTHING`,
+  );
+  const insertForked = database.prepare(
+    "INSERT INTO forked_entries (uuid, source_uuid) VALUES (?, ?) ON CONFLICT(uuid) DO NOTHING",
   );
   let nextOffset = startOffset;
   let lineNumber = 0;
-  database.exec("BEGIN IMMEDIATE");
-  try {
+  return withTransactionAsync(database, async () => {
     for await (const record of readTranscriptLines(filePath, signal, startOffset, fileSize)) {
       if (signal.aborted) throw signal.reason;
       const parsed = record.complete ? parseRecord(record.line.trim()) : null;
@@ -284,21 +358,19 @@ async function buildIndex(
           isRecord(parsed.compactMetadata) ? JSON.stringify(parsed.compactMetadata) : null,
           visibleUser,
         );
+        const source = forkedSource(parsed);
+        if (source) insertForked.run(parsed.uuid, source.messageUuid);
       }
       nextOffset = record.complete ? record.offset + record.byteLength + 1 : record.offset;
       lineNumber += 1;
       if (lineNumber % 256 === 0) await new Promise<void>((resume) => setImmediate(resume));
     }
     writeHistoryState(database, identity, nextOffset, await scanBoundaryHash(filePath, nextOffset));
-    database.exec("COMMIT");
     return nextOffset;
-  } catch (cause) {
-    database.exec("ROLLBACK");
-    throw cause;
-  }
+  });
 }
 
-async function* readTranscriptLines(
+export async function* readTranscriptLines(
   filePath: string,
   signal: AbortSignal,
   startOffset: number,
@@ -306,27 +378,31 @@ async function* readTranscriptLines(
 ): AsyncGenerator<{ line: string; byteLength: number; complete: boolean; offset: number }> {
   if (startOffset >= endOffset) return;
   const input = createReadStream(filePath, { encoding: "utf8", start: startOffset, end: endOffset - 1 });
-  let carry = "";
+  let carry: string[] = [];
+  let carryBytes = 0;
   let offset = startOffset;
   try {
     for await (const chunk of input) {
       if (signal.aborted) throw signal.reason;
-      carry += chunk;
-      if (Buffer.byteLength(carry) > MAX_TRANSCRIPT_RECORD_BYTES) {
+      const text = String(chunk);
+      carryBytes += Buffer.byteLength(text);
+      if (carryBytes > MAX_TRANSCRIPT_RECORD_BYTES) {
         throw new LineTooLongError("Claude");
       }
-      let newline = carry.indexOf("\n");
-      while (newline >= 0) {
-        const rawLine = carry.slice(0, newline);
+      let start = 0;
+      for (let newline = text.indexOf("\n"); newline >= 0; newline = text.indexOf("\n", start)) {
+        const rawLine = [...carry, text.slice(start, newline)].join("");
+        carry = [];
+        start = newline + 1;
         const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
         const byteLength = Buffer.byteLength(rawLine);
         yield { line, byteLength, complete: true, offset };
         offset += byteLength + 1;
-        carry = carry.slice(newline + 1);
-        newline = carry.indexOf("\n");
+        carryBytes -= byteLength + 1;
       }
+      if (start < text.length) carry.push(text.slice(start));
     }
-    if (carry.length > 0) yield { line: carry, byteLength: Buffer.byteLength(carry), complete: false, offset };
+    if (carry.length > 0) yield { line: carry.join(""), byteLength: carryBytes, complete: false, offset };
   } finally {
     input.destroy();
   }
@@ -397,25 +473,15 @@ function writeHistoryState(database: DatabaseSync, identity: FileIdentity, scanO
 }
 
 function resetIndex(database: DatabaseSync): void {
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    database.exec("DELETE FROM entries; DELETE FROM selected; DELETE FROM turn_metadata; DELETE FROM history_meta;");
-    database.exec("COMMIT");
-  } catch (cause) {
-    database.exec("ROLLBACK");
-    throw cause;
-  }
+  withTransaction(database, () => {
+    database.exec(
+      "DELETE FROM entries; DELETE FROM selected; DELETE FROM turn_metadata; DELETE FROM history_meta; DELETE FROM forked_entries;",
+    );
+  });
 }
 
 async function selectConversation(database: DatabaseSync, signal: AbortSignal): Promise<void> {
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    await writeSelectedConversation(database, signal);
-    database.exec("COMMIT");
-  } catch (cause) {
-    database.exec("ROLLBACK");
-    throw cause;
-  }
+  await withTransactionAsync(database, () => writeSelectedConversation(database, signal));
 }
 
 async function writeSelectedConversation(database: DatabaseSync, signal: AbortSignal): Promise<void> {
@@ -520,18 +586,18 @@ async function populateTurnMetadata(
   signal: AbortSignal,
 ): Promise<void> {
   const turnRows = database.prepare(
-    `SELECT e.seq, e.uuid, e.timestamp FROM entries e JOIN selected s ON s.seq = e.seq
-     WHERE e.type = 'user' AND e.visible_user = 1 ORDER BY e.seq`,
+    `SELECT e.seq, COALESCE(f.source_uuid, e.uuid) AS uuid, e.timestamp FROM entries e JOIN selected s ON s.seq = e.seq
+     LEFT JOIN forked_entries f ON f.uuid = e.uuid
+     WHERE e.type = 'user' AND e.visible_user = 1 AND e.is_meta = 0 ORDER BY e.seq`,
   );
   const nextTurn = database.prepare(
     `SELECT MIN(e.seq) AS seq FROM entries e JOIN selected s ON s.seq = e.seq
-     WHERE e.type = 'user' AND e.visible_user = 1 AND e.seq > ?`,
+     WHERE e.type = 'user' AND e.visible_user = 1 AND e.is_meta = 0 AND e.seq > ?`,
   );
   const insert = database.prepare(
     "INSERT OR REPLACE INTO turn_metadata (turn_id, start_seq, end_seq, timestamp, final_answer_uuid) VALUES (?, ?, ?, ?, ?)",
   );
-  database.exec("BEGIN IMMEDIATE");
-  try {
+  await withTransactionAsync(database, async () => {
     database.exec("DELETE FROM turn_metadata");
     const file = includeAnswerMetadata ? await open(filePath, "r") : null;
     try {
@@ -547,11 +613,7 @@ async function populateTurnMetadata(
     } finally {
       if (file) await file.close();
     }
-    database.exec("COMMIT");
-  } catch (cause) {
-    database.exec("ROLLBACK");
-    throw cause;
-  }
+  });
 }
 
 async function findFinalAnswer(
@@ -571,7 +633,7 @@ async function findFinalAnswer(
     if (signal.aborted) throw signal.reason;
     const row = decodeTranscriptRow(raw);
     const message = await readMessage(file, row);
-    if (message?.type !== "assistant") continue;
+    if (message?.type !== "assistant" || isClaudeSkippedReply(message)) continue;
     const text = messageText(message.message);
     const thinking = messageThinking(message.message);
     const endsStep = messageToolCalls(message.message).length > 0;
@@ -620,19 +682,81 @@ async function emitTurns(
   filePath: string,
   consume: ProviderHistoryConsumer,
   signal: AbortSignal,
-): Promise<void> {
+  fromSeq: number,
+): Promise<boolean> {
   let cursor = Number.MAX_SAFE_INTEGER;
   const statement = database.prepare(
-    "SELECT turn_id, start_seq, end_seq, timestamp, final_answer_uuid FROM turn_metadata WHERE start_seq < ? ORDER BY start_seq DESC LIMIT 1",
+    "SELECT turn_id, start_seq, end_seq, timestamp, final_answer_uuid FROM turn_metadata WHERE start_seq < ? AND start_seq >= ? ORDER BY start_seq DESC LIMIT 1",
   );
   for (;;) {
     if (signal.aborted) throw signal.reason;
-    const raw = statement.get(cursor);
-    if (raw === undefined) return;
+    const raw = statement.get(cursor, fromSeq);
+    if (raw === undefined) return true;
     const row = decodeTurnMetadata(raw);
     cursor = row.startSeq;
-    if (!(await emitTurnFragments(database, filePath, row, consume, signal))) return;
+    if (!(await emitTurnFragments(database, filePath, row, consume, signal))) return false;
   }
+}
+
+const RESUME_POINT_KEY = "resume_point";
+
+interface TurnListDigest {
+  turns: number;
+  digest: string;
+  lastStart: number;
+}
+
+function turnListDigest(database: DatabaseSync, limit: number): TurnListDigest | null {
+  const rows = [
+    ...database
+      .prepare("SELECT turn_id, start_seq, end_seq, final_answer_uuid FROM turn_metadata ORDER BY start_seq LIMIT ?")
+      .iterate(limit),
+  ].map((raw) => {
+    const row = databaseRow(raw);
+    if (!row) throw new Error("Invalid Claude history turn row.");
+    return [
+      requiredStringColumn(row, "turn_id"),
+      requiredNumberColumn(row, "start_seq"),
+      requiredNumberColumn(row, "end_seq"),
+      optionalStringColumn(row, "final_answer_uuid") ?? null,
+    ] as const;
+  });
+  const last = rows.at(-1);
+  if (!last) return null;
+  const selectedBefore = databaseRow(
+    database.prepare("SELECT COUNT(*) AS count FROM selected WHERE seq < ?").get(last[1]),
+  );
+  const hash = createHash("sha256");
+  for (const row of rows.slice(0, -1)) hash.update(`${JSON.stringify(row)}\n`);
+  hash.update(JSON.stringify([last[0], last[1], selectedBefore ? requiredNumberColumn(selectedBefore, "count") : 0]));
+  return { turns: rows.length, digest: hash.digest("hex"), lastStart: last[1] };
+}
+
+function resumeStartSeq(database: DatabaseSync, resumeKey: string): number {
+  const raw = database.prepare("SELECT value FROM history_meta WHERE key = ?").get(RESUME_POINT_KEY);
+  const row = raw === undefined ? null : databaseRow(raw);
+  if (!row) return 0;
+  let stored: unknown;
+  try {
+    stored = JSON.parse(requiredStringColumn(row, "value"));
+  } catch {
+    return 0;
+  }
+  if (!isRecord(stored) || stored.key !== resumeKey || typeof stored.turns !== "number") return 0;
+  const current = turnListDigest(database, stored.turns);
+  return current && current.turns === stored.turns && current.digest === stored.digest ? current.lastStart : 0;
+}
+
+function writeResumePoint(database: DatabaseSync, resumeKey: string): void {
+  const current = turnListDigest(database, -1);
+  const value = current ? JSON.stringify({ key: resumeKey, turns: current.turns, digest: current.digest }) : null;
+  if (value === null) database.prepare("DELETE FROM history_meta WHERE key = ?").run(RESUME_POINT_KEY);
+  else
+    database
+      .prepare(
+        "INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(RESUME_POINT_KEY, value);
 }
 
 async function emitTurnFragments(
@@ -646,12 +770,15 @@ async function emitTurnFragments(
   let items: ThreadItem[] = [];
   let itemOffset = 0;
   let stopped = false;
+  let liveTurnId: string | null = null;
+  let wakeWithoutRun = false;
   const flush = async (complete: boolean): Promise<boolean> => {
     if (signal.aborted) throw signal.reason;
     const count = items.length;
     const result = await Effect.runPromise(
       consume({
         turnId: turn.turnId,
+        ...(liveTurnId ? { liveTurnId } : {}),
         status: "completed",
         startedAt: turnStartedAt(turn.timestamp, turn.startSeq),
         itemOffset,
@@ -700,6 +827,10 @@ async function emitTurnFragments(
           if (stopped) break;
           continue;
         }
+        if (row.seq === turn.startSeq && isClaudeTaskNotification(text)) {
+          liveTurnId = taskNotificationTurnId(message);
+          wakeWithoutRun = liveTurnId === null && text.startsWith("<task-notification>");
+        }
         if (
           row.seq !== turn.startSeq ||
           !text ||
@@ -719,7 +850,12 @@ async function emitTurnFragments(
           break;
         continue;
       }
-      if (message.type !== "assistant") continue;
+      if (message.type !== "assistant" || isClaudeSkippedReply(message)) continue;
+      const apiMessageId = getString(message.message, "id");
+      if (wakeWithoutRun && apiMessageId && message.session_id) {
+        wakeWithoutRun = false;
+        liveTurnId = claudeWakeTurnId(message.session_id, apiMessageId);
+      }
       const thinking = messageThinking(message.message);
       const endsStep = messageToolCalls(message.message).length > 0;
       if (!thinking && !text && !endsStep) continue;
@@ -761,6 +897,13 @@ async function emitTurnFragments(
   } finally {
     await file.close();
   }
+}
+
+function taskNotificationTurnId(message: ClaudeSessionMessage): string | null {
+  const taskId = [...messageText(message.message).matchAll(/<task-id>([^<]+)<\/task-id>/g)].at(-1)?.[1];
+  return taskId && message.task_run_id && message.session_id
+    ? claudeTaskTurnId(message.session_id, taskId, message.task_run_id)
+    : null;
 }
 
 function decodeTurnRow(raw: unknown): { seq: number; uuid: string; timestamp: string | null } {
@@ -812,46 +955,58 @@ async function readMessage(
   if (result.bytesRead !== row.length) throw new Error("Claude transcript changed while it was being read.");
   const parsed = parseRecord(buffer.toString("utf8"));
   if (!parsed || (parsed.type !== "user" && parsed.type !== "assistant" && parsed.type !== "system")) return null;
+  const taskRunId =
+    isRecord(parsed.origin) && parsed.origin.kind === "task-notification" ? stringOrNull(parsed.origin.runId) : null;
+  const source = forkedSource(parsed);
   return {
     type: parsed.type,
-    uuid: parsed.uuid,
-    session_id: stringOrNull(parsed.sessionId ?? parsed.session_id) ?? row.session_id ?? "",
+    uuid: source?.messageUuid ?? parsed.uuid,
+    session_id: source?.sessionId ?? stringOrNull(parsed.sessionId ?? parsed.session_id) ?? row.session_id ?? "",
     message: parsed.message,
     parent_tool_use_id: stringOrNull(parsed.parentToolUseId ?? parsed.parent_tool_use_id),
     parent_agent_id: stringOrNull(parsed.parentAgentId ?? parsed.parent_agent_id),
     ...(parsed.timestamp ? { timestamp: String(parsed.timestamp) } : {}),
+    ...(taskRunId ? { task_run_id: taskRunId } : {}),
+    ...(typeof parsed.error === "string" ? { error: parsed.error } : {}),
+    ...(parsed.isApiErrorMessage === true ? { is_api_error_message: true } : {}),
   };
+}
+
+function historyRequestKind(text: string) {
+  if (text.length === 0 || isClaudeInterruptMarker(text)) return "ignore";
+  if (isClaudeCompactionSummary(text)) return "summary";
+  return isClaudeTaskNotification(text) || isClaudeLocalCommand(text) ? "internal" : "request";
 }
 
 function historyFragments(messages: readonly ClaudeSessionMessage[], includeItems: boolean): ProviderHistoryFragment[] {
   const fragments: ProviderHistoryFragment[] = [];
-  let current: ProviderHistoryFragment | null = null;
+  const start = (message: ClaudeSessionMessage, position: number) => {
+    const fragment: ProviderHistoryFragment = {
+      turnId: message.uuid,
+      startedAt: turnStartedAt(message.timestamp, position),
+      status: "completed",
+      complete: true,
+      items: [],
+    };
+    fragments.push(fragment);
+    return fragment;
+  };
+  let current: ProviderHistoryFragment | "compacted" | undefined;
   let currentThinking: ThreadItem | null = null;
   let currentAnswer: ThreadItem | null = null;
-  let skippingCompaction = false;
   for (const [messageIndex, message] of messages.entries()) {
     const text = messageText(message.message);
     if (message.type === "user") {
-      if (!text || isClaudeInterruptMarker(text)) continue;
-      if (isClaudeCompactionSummary(text)) {
-        skippingCompaction = true;
-        current = null;
-        currentThinking = null;
-        currentAnswer = null;
-        continue;
-      }
-      skippingCompaction = false;
-      current = {
-        turnId: message.uuid,
-        status: "completed",
-        startedAt: turnStartedAt(message.timestamp, messageIndex),
-        items: [],
-        complete: true,
-      };
-      fragments.push(current);
+      const kind = historyRequestKind(text);
+      if (kind === "ignore") continue;
       currentThinking = null;
       currentAnswer = null;
-      if (includeItems && !isClaudeTaskNotification(text) && !isClaudeLocalCommand(text))
+      if (kind === "summary") {
+        current = "compacted";
+        continue;
+      }
+      current = start(message, messageIndex);
+      if (includeItems && kind === "request")
         current.items.push({
           id: message.uuid,
           type: "userMessage",
@@ -860,18 +1015,11 @@ function historyFragments(messages: readonly ClaudeSessionMessage[], includeItem
         });
       continue;
     }
-    if (message.type !== "assistant" || skippingCompaction) continue;
+    if (current === "compacted" || message.type !== "assistant" || isClaudeSkippedReply(message)) continue;
     const thinking = messageThinking(message.message);
     const endsStep = messageToolCalls(message.message).length > 0;
     if (!thinking && !text && !endsStep) continue;
-    current ??= {
-      turnId: message.uuid,
-      status: "completed",
-      startedAt: turnStartedAt(message.timestamp, messageIndex),
-      items: [],
-      complete: true,
-    };
-    if (!fragments.includes(current)) fragments.push(current);
+    current ??= start(message, messageIndex);
     if (!includeItems) continue;
     const beforeThinking = thinking ? textBeforeThinking(message.message) : "";
     if (thinking) {
@@ -965,11 +1113,22 @@ function parseRecord(line: string): ParsedRecord | null {
       teamName: value.teamName,
       subtype: value.subtype,
       compactMetadata: value.compactMetadata,
+      origin: value.origin,
+      forkedFrom: value.forkedFrom,
       message: value.message,
+      error: value.error,
+      isApiErrorMessage: value.isApiErrorMessage,
     };
   } catch {
     return null;
   }
+}
+
+function forkedSource(record: ParsedRecord): { sessionId: string; messageUuid: string } | null {
+  const sessionId = getString(record.forkedFrom, "sessionId");
+  const messageUuid = getString(record.forkedFrom, "messageUuid");
+  const ownSessionId = stringOrNull(record.sessionId ?? record.session_id);
+  return sessionId && messageUuid && sessionId !== ownSessionId ? { sessionId, messageUuid } : null;
 }
 
 function sanitizeProjectPath(path: string): string {
@@ -986,7 +1145,6 @@ function messageText(message: unknown): string {
       (block) =>
         block.type === "text" &&
         typeof block.text === "string" &&
-        // OpenBot's memory block is not text that the user wrote.
         !(message.role === "user" && isTurnContextBlock(block.text)),
     )
     .map((block) => String(block.text))

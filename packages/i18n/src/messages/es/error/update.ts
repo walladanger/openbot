@@ -6,9 +6,20 @@ export const messages = {
   "error.update.notReady": "No hay ninguna actualización lista para instalar.",
   "error.update.restartFailed": "OpenBot no pudo reiniciarse para instalar la actualización.",
   "error.update.downloadStalled": "La descarga de la actualización dejó de responder. Inténtalo de nuevo.",
+  "error.update.downloadStopped":
+    "La descarga de la actualización se detuvo. Comprueba la conexión a internet y vuelve a intentarlo.",
   "error.update.installFailed":
     "No se pudo instalar la actualización. Cierra y vuelve a abrir OpenBot e inténtalo de nuevo.",
+  "error.update.notInstalled": "El último reinicio no instaló la actualización. Reinicia para intentarlo de nuevo.",
+  "error.update.notInstalledAgain":
+    "La actualización volvió a no instalarse. Reinicia para abrir la página de descarga e instala OpenBot desde allí.",
+  "error.update.needsAdministrator":
+    "OpenBot no pudo instalar la actualización por sí solo, porque macOS pide una contraseña de administrador para reemplazar OpenBot. Haz clic en Reiniciar en este ordenador y luego introduce la contraseña.",
   "error.update.downloadFailed": "No se pudo descargar la actualización. Inténtalo de nuevo.",
+  "error.update.signatureNotConfirmed":
+    "OpenBot no pudo verificar la actualización. Inténtalo de nuevo. Si el error continúa, descarga OpenBot desde openbot.run/download.",
+  "error.update.macSignatureRejected":
+    "macOS no pudo verificar la firma de la actualización. Descarga OpenBot de openbot.run/download e instálalo manualmente.",
   "error.update.checkFailed": "No se pudieron buscar actualizaciones. Inténtalo de nuevo.",
   "error.update.checkStalled": "La búsqueda de actualizaciones dejó de responder. Inténtalo de nuevo.",
   "error.update.checkOffline":
@@ -26,6 +37,12 @@ export const messages = {
     "Otro proceso de OpenBot sigue ejecutándose en esta cuenta de usuario. Ciérralo y vuelve a instalar la actualización.",
   "error.update.siblingCheckFailed":
     "No se pudieron verificar otras sesiones de OpenBot. Inténtalo de nuevo antes de instalar.",
+  "error.update.readOnlyLocation":
+    "OpenBot no puede instalar actualizaciones desde esta ubicación. Cierra OpenBot. En Finder, arrastra OpenBot a la carpeta Aplicaciones (si ya está allí, sácalo y vuelve a ponerlo). Después abre OpenBot e instala la actualización de nuevo.",
+  "error.update.appImageMissing":
+    "OpenBot no puede instalar la actualización porque su archivo AppImage se movió, se renombró o se reemplazó. Cierra OpenBot y vuelve a abrir el archivo AppImage.",
+  "error.update.appImageReadOnly":
+    "OpenBot no puede instalar actualizaciones en la carpeta de su archivo AppImage. Cierra OpenBot, mueve el archivo AppImage a una carpeta de tu carpeta personal, ábrelo e instala la actualización de nuevo.",
   "error.update.remoteDisabled":
     "Las actualizaciones por parte de administradores del servidor están desactivadas en este equipo.",
   "error.update.restartStarted": "OpenBot ya se está reiniciando para instalar la actualización.",

@@ -1,9 +1,5 @@
-import type { OpenBotDesktopApi } from "@openbot/contracts/ipc";
+import type { OpenBotDesktopApi, ServerSummary } from "@openbot/contracts/ipc";
 
-/**
- * What the publish and install dialogs reach in main: the agent templates of this computer, and
- * adding or publishing a template's agent on a joined server.
- */
 export interface AgentTemplatesPort {
   agent: Pick<
     OpenBotDesktopApi["agent"],
@@ -12,16 +8,27 @@ export interface AgentTemplatesPort {
   agentTemplates: Pick<OpenBotDesktopApi["agentTemplates"], "get" | "install" | "preview" | "publish" | "unpublish">;
 }
 
-/** What the publish dialog reaches. The web client passes the host's. */
 export type AgentTemplatePublishCalls = Pick<AgentTemplatesPort["agentTemplates"], "preview" | "publish" | "unpublish">;
 
-/** What the install dialog reaches: reading a template, and adding its agent. The web client passes its own. */
 export interface AgentTemplateInstallCalls {
   agent: Pick<AgentTemplatesPort["agent"], "addTemplateAgent">;
   agentTemplates: Pick<AgentTemplatesPort["agentTemplates"], "get" | "install">;
 }
 
-/** Read on each call: tests and stories replace `window.openbot` per case. */
 export function agentTemplatesPort(): AgentTemplatesPort {
   return window.openbot;
+}
+
+export function serverAgentTemplatePublishCalls(
+  server: ServerSummary | undefined,
+  admin?: { agentTemplates: AgentTemplatePublishCalls } | undefined,
+): AgentTemplatePublishCalls {
+  if (admin) return admin.agentTemplates;
+  if (server?.kind !== "remote") return agentTemplatesPort().agentTemplates;
+  const { agent } = agentTemplatesPort();
+  return {
+    preview: (agentId) => agent.previewAgentTemplate(agentId, server.id),
+    publish: (input) => agent.publishAgentTemplate(input, server.id),
+    unpublish: (agentId) => agent.unpublishAgentTemplate(agentId, server.id),
+  };
 }

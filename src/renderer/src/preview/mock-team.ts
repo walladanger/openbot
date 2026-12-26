@@ -12,8 +12,10 @@ import type {
   InviteSummary,
   JoinServerInput,
   OpenBotDesktopApi,
+  RemoteControlPolicy,
   RemoteDesktopSession,
   SendDirectMessageInput,
+  ServerAppearance,
   ServerSummary,
   SetTeamTypingInput,
   TeamInviteSummary,
@@ -22,6 +24,8 @@ import type {
   TeamSessionSummary,
   UpdateTeamMemberInput,
 } from "@openbot/contracts/ipc";
+import { DEFAULT_REMOTE_CONTROL_POLICY } from "@openbot/contracts/ipc";
+import type { OwnerTransfer } from "@openbot/contracts/owner-transfer";
 import { sourceText } from "@openbot/i18n/source";
 import {
   STORY_DIRECT_SNAPSHOTS,
@@ -46,12 +50,11 @@ export interface MockTeamOptions {
   invites?: TeamInviteSummary[];
   sessions?: TeamSessionSummary[];
   remoteDesktopSessions?: RemoteDesktopSession[];
+  ownerTransfers?: Record<string, OwnerTransfer>;
 }
 
-/**
- * The team side: the server list, the local host with its members and invitations, direct messages
- * between members, and remote desktop sessions. They share one host status and one presence.
- */
+const OWNER_TRANSFER_LIFETIME_MS = 7 * 24 * 60 * 60_000;
+
 export function createMockTeam(
   options: MockTeamOptions,
   { emit }: MockRuntime,
@@ -66,6 +69,8 @@ export function createMockTeam(
   let teamMembers = clone(options.teamMembers ?? STORY_TEAM_MEMBERS);
   let invites = clone(options.invites ?? STORY_INVITES);
   let sessions = clone(options.sessions ?? STORY_SESSIONS);
+  const ownerTransfers = new Map(Object.entries(clone(options.ownerTransfers ?? {})));
+  let remoteControlPolicy: RemoteControlPolicy = { ...DEFAULT_REMOTE_CONTROL_POLICY };
   let remoteDesktopSessions = clone(options.remoteDesktopSessions ?? [STORY_REMOTE_DESKTOP_SESSION]);
   let directMessageCounter = 10;
   const serverListeners = new Set<Listener<ServerSummary[]>>();
@@ -129,6 +134,17 @@ export function createMockTeam(
     emit(remoteDesktopListeners, sessionsValue);
   }
 
+  function removeServer(serverId: string): void {
+    servers = servers.filter((server) => server.id !== serverId);
+    if (!servers.some((server) => server.active) && servers[0]) servers[0].active = true;
+    emit(serverListeners, servers);
+  }
+
+  function setServerAppearance(serverId: string, appearance: ServerAppearance | null): void {
+    servers = servers.map((server) => (server.id === serverId ? { ...server, appearance } : server));
+    emit(serverListeners, servers);
+  }
+
   const serversApi: OpenBotDesktopApi["servers"] = {
     setMuted: async ({ serverId, muted, durationMs }) => {
       if (!servers.some((server) => server.id === serverId)) throw new Error("Remote server not found.");
@@ -136,6 +152,12 @@ export function createMockTeam(
       servers = servers.map((server) =>
         server.id === serverId ? { ...server, notificationsMuted: muted, notificationsMutedUntil } : server,
       );
+      return clone(servers);
+    },
+    setHidden: async ({ serverId, hidden }) => {
+      if (!servers.some((server) => server.id === serverId)) throw new Error("Remote server not found.");
+      servers = servers.map((server) => (server.id === serverId ? { ...server, hidden } : server));
+      emit(serverListeners, servers);
       return clone(servers);
     },
     setNotificationLevel: async ({ serverId, level }) => {
@@ -196,6 +218,8 @@ export function createMockTeam(
     retryConnection: async (serverId) => {
       const server = servers.find((candidate) => candidate.id === serverId);
       if (!server) throw new Error("Server not found");
+      if (server.state === "online" && !server.issue && !server.hostedSleep && !server.hostedIssue)
+        return clone(server);
       const connected = {
         ...server,
         state: "online" as const,
@@ -209,7 +233,7 @@ export function createMockTeam(
       return clone(connected);
     },
     remove: async (serverId) => {
-      servers = servers.filter((server) => server.id !== serverId);
+      removeServer(serverId);
     },
     getPresence: async () => clone(presence),
     getPresenceFor: async () => clone(presence),
@@ -243,6 +267,27 @@ export function createMockTeam(
       permanent: input.permanent ?? false,
       useCount: 0,
     }),
+    getOwnerTransfer: async (serverId) => clone(ownerTransfers.get(serverId) ?? null),
+    startOwnerTransfer: async (email, serverId) => {
+      const server = servers.find((candidate) => candidate.id === serverId);
+      if (!server) throw new Error("Server not found");
+      const createdAt = Date.now();
+      const transfer: OwnerTransfer = {
+        transferId: `transfer-${crypto.randomUUID()}`,
+        hostId: serverId,
+        hostName: server.name,
+        fromEmail: "person@example.com",
+        fromName: "Norbert",
+        toEmail: email.trim().toLowerCase(),
+        createdAt,
+        expiresAt: createdAt + OWNER_TRANSFER_LIFETIME_MS,
+      };
+      ownerTransfers.set(serverId, transfer);
+      return clone(transfer);
+    },
+    cancelOwnerTransfer: async (serverId) => {
+      ownerTransfers.delete(serverId);
+    },
     setTyping: async (_input: SetTeamTypingInput) => undefined,
     onPresence: (listener, serverId) => {
       const receive = (snapshot: TeamPresenceSnapshot) => {
@@ -257,15 +302,6 @@ export function createMockTeam(
       return () => presenceListeners.delete(receive);
     },
     listDirectThreads: async () => clone(directThreads),
-    readDirectConversation: async (memberId) =>
-      clone(
-        directSnapshots[memberId] ?? {
-          threadId: `direct-${memberId}`,
-          otherMemberId: memberId,
-          messages: [],
-          revision: 0,
-        },
-      ),
     readDirectConversationPage: async (input) => {
       if (!input.anchor || input.anchor.type === "latest") {
         emit(latestDirectConversationListeners, input.memberId);
@@ -328,7 +364,6 @@ export function createMockTeam(
       directTypingListeners.add(listener);
       return () => directTypingListeners.delete(listener);
     },
-    // The unfiltered streams the preload narrows to one server. The preview sends only the narrowed ones.
     onScopedPresence: () => () => undefined,
     onScopedDirectMessage: () => () => undefined,
     onScopedDirectTyping: () => () => undefined,
@@ -358,7 +393,12 @@ export function createMockTeam(
       hostStatus = {
         ...hostStatus,
         ...(input.serverName === undefined ? {} : { serverName: input.serverName }),
+        ...(input.appearance === undefined ? {} : { appearance: input.appearance }),
       };
+      if (input.appearance !== undefined) {
+        const local = servers.find((server) => server.kind === "local");
+        if (local) setServerAppearance(local.id, input.appearance);
+      }
       emitHostStatus(hostStatus);
       return clone(hostStatus);
     },
@@ -378,7 +418,6 @@ export function createMockTeam(
       emitHostStatus(hostStatus);
       return clone(hostStatus);
     },
-    // The preview has no runtime to ask, so the check is what a granted permission looks like.
     recheckScreenRecording: async () => {
       hostStatus = { ...hostStatus, remoteDesktopScreenRecordingDenied: false };
       emitHostStatus(hostStatus);
@@ -398,6 +437,16 @@ export function createMockTeam(
     listSessions: async () => clone(sessions),
     revokeSession: async (sessionId) => {
       sessions = sessions.filter((session) => session.id !== sessionId);
+    },
+    getRemoteControlPolicy: async () => clone(remoteControlPolicy),
+    setRemoteControlPolicy: async (policy) => {
+      remoteControlPolicy = { access: policy.access, askOnHost: policy.askOnHost };
+      return clone(remoteControlPolicy);
+    },
+    stopRemoteControl: async () => {
+      hostStatus = { ...hostStatus, remoteDesktopActiveSessions: 0 };
+      emitHostStatus(hostStatus);
+      return clone(hostStatus);
     },
     listInvites: async () => clone(invites),
     revokeInvite: async (inviteId) => {
@@ -464,7 +513,18 @@ export function createMockTeam(
     },
   };
 
+  let deletedDefault: ServerSummary | undefined;
   const localServersApi: OpenBotDesktopApi["localServers"] = {
+    recoveryAvailable: async () => !!deletedDefault,
+    restoreDefault: async () => {
+      if (!deletedDefault) throw new Error("Server not found");
+      servers = [{ ...deletedDefault, active: true }, ...servers.map((server) => ({ ...server, active: false }))];
+      deletedDefault = undefined;
+      emit(serverListeners, servers);
+    },
+    discardDefault: async () => {
+      deletedDefault = undefined;
+    },
     create: async (name) => {
       const server: ServerSummary = {
         id: `local-server-${servers.length + 1}`,
@@ -489,15 +549,15 @@ export function createMockTeam(
       if (!servers.some((server) => server.id === serverId && server.thisComputer)) throw new Error("Server not found");
     },
     delete: async (serverId) => {
-      servers = servers.filter((server) => server.id !== serverId);
-      emit(serverListeners, servers);
+      const server = servers.find((candidate) => candidate.id === serverId);
+      if (server?.kind === "local") deletedDefault = server;
+      removeServer(serverId);
     },
   };
 
   return {
     servers: serversApi,
     localServers: localServersApi,
-    /** The server the preview shows, which its agent events belong to. */
     activeServerId: () => servers.find((server) => server.active)?.id ?? "local",
     host,
     remoteDesktop,
@@ -506,6 +566,7 @@ export function createMockTeam(
     emitDirectTyping,
     emitInvite,
     emitHostStatus,
+    setServerAppearance,
     emitRemoteDesktopSessions,
     readDirectConversationSnapshot,
     updateDirectConversationSnapshot,

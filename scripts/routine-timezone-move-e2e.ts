@@ -1,10 +1,3 @@
-// Checks the move of a routine to a new time zone, as the desktop prompt does after the device zone
-// changed. Each save goes through the real IPC decoder (`parseSaveEventRoutine`) into
-// `RoutineScheduler.saveRecord` on the real SQLite stores. The clock is moved with `setSystemTime`.
-// No provider, account or network is started: a queued delivery is cancelled to end its run.
-// Run: `bun scripts/routine-timezone-move-e2e.ts`.
-// Writes .openbot-build/routine-timezone-move-e2e/report.json.
-
 import { setSystemTime } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -12,23 +5,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Routine, RoutineSchedule } from "@openbot/contracts/ipc";
-import { Effect } from "effect";
 import { ConversationRuntime } from "../src/backend/agent/conversation-runtime";
-import { RoutineScheduler } from "../src/backend/agent/routine-scheduler";
 import { AgentRoutineStore } from "../src/backend/agent-routine-store";
 import { AgentStore } from "../src/backend/agent-store";
-import { AgentWaitStore } from "../src/backend/agent-waits/agent-wait-store";
-import { AgentWaits } from "../src/backend/agent-waits/agent-waits";
 import { runCauseEffect } from "../src/backend/effect-boundary";
 import { MailboxStore } from "../src/backend/mailbox-store";
 import { OpenBotDatabase } from "../src/backend/openbot-database";
-import { RoutineTimer } from "../src/backend/routine-timer";
 import { parseSaveEventRoutine } from "../src/main/host-events-inputs";
+import { startTestScheduler } from "./routine-scheduler-fixture";
+import { routineTestThreads } from "./routine-test-threads";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const OUT = join(ROOT, ".openbot-build", "routine-timezone-move-e2e");
 const STEP_DEADLINE_MS = 15_000;
-// In March 2031 Cairo is UTC+2 and Istanbul is UTC+3.
 const FROM = "Africa/Cairo";
 const TO = "Europe/Istanbul";
 const at = (day: string, time: string) => new Date(`2031-03-${day}T${time}:00.000Z`);
@@ -43,36 +32,13 @@ const conversation = new ConversationRuntime(
   () => store.list(),
 );
 const errors: string[] = [];
-const timer = new RoutineTimer(
-  () => [],
-  () => false,
-  (code) => errors.push(code),
-);
-const scheduler = new RoutineScheduler({
-  store,
-  mailbox,
-  conversation,
-  timer,
-  waits: new AgentWaits({
-    store: new AgentWaitStore({ database }),
-    mailbox,
-    hooks: { emit: () => {}, ownsRoutine: () => true, hasRoutine: () => true, requireKnownAgent: () => {} },
-  }),
-  timezone: () => "UTC",
-  hooks: {
-    emit: () => {},
+const { timer, scheduler } = startTestScheduler(
+  { store, mailbox, conversation },
+  {
     emitError: (code) => errors.push(code),
-    emitQueue: () => {},
-    scheduleDrain: () => {},
-    interrupt: () => Effect.void,
-    awaitDrain: () => undefined,
-    syncMailboxMessages: () => {},
-    listAgents: () => store.list(),
-    excludedAgents: () => new Set(),
-    isRunning: () => false,
-    usageLimited: () => false,
+    routineThread: routineTestThreads(store, mailbox, conversation),
   },
-});
+);
 const runStore = new AgentRoutineStore(database);
 
 interface Step {
@@ -88,7 +54,6 @@ async function step<T>(name: string, run: () => Promise<T>): Promise<T> {
   process.stdout.write(`- ${name}\n`);
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
-    // A bound on failure only: each check awaits its own operation.
     const value = await Promise.race([
       run(),
       new Promise<never>((_, reject) => {
@@ -117,7 +82,6 @@ function runCount(id: string): number {
   return runStore.listRuns(agentId, id, 50, true).length;
 }
 
-/** Saves a routine as the desktop prompt sends it, through the IPC decoder. */
 function save(id: string | undefined, timezone: string, name: string, schedule: RoutineSchedule) {
   const input = parseSaveEventRoutine({
     ...(id === undefined ? {} : { id }),
@@ -185,7 +149,6 @@ try {
   await step("A one-time run that is already past in the new zone is refused and keeps its zone", async () => {
     setSystemTime(at("05", "06:00"));
     const once = save(undefined, FROM, "One reminder", { kind: "once", date: "2031-03-05", time: "09:30" });
-    // 09:30 in Istanbul is 06:30 UTC; 09:30 in Cairo is 07:30 UTC.
     setSystemTime(at("05", "07:00"));
     assert.throws(() => save(once.id, TO, "One reminder", { kind: "once", date: "2031-03-05", time: "09:30" }));
     assert.equal(routine(once.id).timezone, FROM);

@@ -1,44 +1,33 @@
-/** Wait for native autocorrection/IME commit, and consume each send request once. */
-export function createComposerSendGate() {
-  let editing = false;
-  let pending = false;
+export function createComposerSendGate(holdsClosedField: boolean) {
   let submitted = false;
+  let closing = false;
+  let closedAfterSend = false;
   return {
     focus() {
-      editing = true;
       submitted = false;
+      closing = false;
+      closedAfterSend = false;
     },
     edit() {
-      if (!pending) submitted = false;
-    },
-    cancel() {
-      pending = false;
-    },
-    allowRetry() {
-      pending = false;
       submitted = false;
     },
-    request(): "blur" | "send" | "none" {
-      if (pending || submitted) return "none";
-      if (editing) {
-        pending = true;
-        return "blur";
-      }
-      submitted = true;
-      return "send";
+    allowRetry() {
+      submitted = false;
     },
-    commit() {
-      editing = false;
-      if (!pending) return false;
-      pending = false;
-      submitted = true;
-      return true;
-    },
-    submit() {
+    submit(fieldFocused: boolean): boolean {
       if (submitted) return false;
-      pending = false;
       submitted = true;
+      closing = fieldFocused;
       return true;
+    },
+    ignoresFieldText(): boolean {
+      return closing || closedAfterSend;
+    },
+    endEditing(): boolean {
+      const sentDraft = closing;
+      closing = false;
+      closedAfterSend = sentDraft && holdsClosedField;
+      return sentDraft;
     },
   };
 }

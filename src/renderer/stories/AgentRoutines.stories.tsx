@@ -1,4 +1,5 @@
 import type { Routine, RoutineResultDelivery, RoutineResultDestination, RoutineRun } from "@openbot/contracts/ipc";
+import { sourceText } from "@openbot/i18n/source";
 import { onCleanup } from "solid-js";
 import { fn } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
@@ -72,7 +73,7 @@ function RoutinesStory(props: {
   return (
     <main style={{ width: "380px", height: "720px", overflow: "auto", background: "var(--openbot-bg-canvas)" }}>
       <AgentRoutinesSettings
-        port={agentRoutinesPort("chief", false, props.localHost === true, mock.api.agent)}
+        port={agentRoutinesPort("chief", { localHost: props.localHost, api: mock.api.agent })}
         onCountChange={fn()}
         onBack={fn()}
         onClose={fn()}
@@ -81,7 +82,6 @@ function RoutinesStory(props: {
   );
 }
 
-/** A routine that a webhook starts, on the preview host. */
 function WebhookRoutineStory() {
   const previousApi = window.openbot;
   const mock = createMockOpenBot({ routines: { chief: [] } });
@@ -108,7 +108,6 @@ function WebhookRoutineStory() {
         await seeded;
         return api.listRoutines(input);
       },
-      // One request that the filter ignored shows in the history.
       listActivity: async () => [
         {
           kind: "received",
@@ -137,21 +136,21 @@ function WebhookRoutineStory() {
 
 function FullSettingsPanelStory() {
   const previousApi = window.openbot;
-  const previousWidth = window.localStorage.getItem("openbot:settings-panel-width");
+  const previousWidth = window.localStorage.getItem("openbot:side-panel-width");
   const mock = createMockOpenBot({ routines: { chief: storyRoutines } });
   window.openbot = mock.api;
   mock.api.agent.listRoutineRuns = async (input) =>
     input.routineId === morningBrief.id ? structuredClone(fullPanelRuns) : [];
-  window.localStorage.setItem("openbot:settings-panel-width", "380");
+  window.localStorage.setItem("openbot:side-panel-width", "380");
 
   onCleanup(() => {
     mock.dispose();
     window.openbot = previousApi;
     if (previousWidth === null) {
-      window.localStorage.removeItem("openbot:settings-panel-width");
+      window.localStorage.removeItem("openbot:side-panel-width");
       return;
     }
-    window.localStorage.setItem("openbot:settings-panel-width", previousWidth);
+    window.localStorage.setItem("openbot:side-panel-width", previousWidth);
   });
 
   return (
@@ -184,7 +183,7 @@ function FullSettingsPanelStory() {
 const meta = {
   title: "Settings/Agent Routines",
   component: AgentRoutinesSettings,
-  args: { port: agentRoutinesPort("chief", false, false, createMockOpenBot().api.agent), onCountChange: fn() },
+  args: { port: agentRoutinesPort("chief", { api: createMockOpenBot().api.agent }), onCountChange: fn() },
   parameters: { layout: "centered", a11y: { test: "error" } },
 } satisfies Meta<typeof AgentRoutinesSettings>;
 
@@ -223,7 +222,8 @@ export const RunHistoryStatuses: Story = {
         instruction: morningBrief.instruction,
         deliveryId: `delivery-${status}`,
         status,
-        error: status === "failed" ? "Example failure" : null,
+        error: status === "failed" ? sourceText("error.provider.routineNoReport", { provider: "ChatGPT" }) : null,
+        ...(status === "succeeded" ? { quiet: true } : {}),
         createdAt: new Date(Date.now() - index * 3_600_000).toISOString(),
         updatedAt: new Date().toISOString(),
       }))}
@@ -231,11 +231,6 @@ export const RunHistoryStatuses: Story = {
   ),
 };
 
-/**
- * OpenBot was closed for five occurrences of an hourly routine set to run once when OpenBot opens.
- * It ran the newest one late and recorded the four before it as skipped. Yesterday it skipped one.
- * The times are on the hour.
- */
 export const MissedRuns: Story = {
   render: () => (
     <RoutinesStory
@@ -290,10 +285,6 @@ function storyDelivery(
   };
 }
 
-/**
- * Each answer of the morning brief also goes to a Slack channel. One went, one waited a day for its
- * connection, and OpenBot stopped during one. Each run succeeded: the delivery has its own status.
- */
 export const ResultDestination: Story = {
   render: () => (
     <RoutinesStory
@@ -329,6 +320,35 @@ export const ResultDestination: Story = {
   ),
 };
 
+export const CheckScript: Story = {
+  render: () => (
+    <RoutinesStory
+      localHost
+      routines={[{ ...morningBrief, checkScript: "check-new-mail.sh" }, weeklyPlanning]}
+      runs={[storyRun("run-today", "succeeded", "scheduled", 0)]}
+    />
+  ),
+};
+
+export const EndTimes: Story = {
+  render: () => (
+    <RoutinesStory
+      localHost
+      routines={[
+        { ...morningBrief, endsAt: "2026-08-29T15:00:00.000Z" },
+        { ...weeklyPlanning, ended: { at: "2026-08-27T09:30:00.000Z", reason: "done" } },
+        {
+          ...weeklyPlanning,
+          id: "routine-release-watch",
+          name: "Release watch",
+          endsAt: "2026-08-26T18:00:00.000Z",
+          ended: { at: "2026-08-26T18:00:00.000Z", reason: "cutoff" },
+        },
+      ]}
+    />
+  ),
+};
+
 export const WebhookRoutine: Story = {
   render: () => <WebhookRoutineStory />,
 };
@@ -338,7 +358,6 @@ export const FullSidePanel: Story = {
   parameters: { layout: "fullscreen" },
 };
 
-/** Counted back from the start of this hour, so an hourly run in a story falls on its schedule. */
 function hoursAgo(hours: number): string {
   const hour = new Date();
   hour.setMinutes(0, 0, 0);

@@ -1,64 +1,42 @@
+import { CHAT_HTML_PREVIEW_POLICY } from "./chat-preview";
 import { INPUT_LIMITS } from "./input-limits";
-import { isBoundedString } from "./ipc-bounded-values";
+import { type AvatarColor, isAvatarColor } from "./ipc-agent-identity";
+import { isBoundedString, isIdentifier } from "./ipc-bounded-values";
+import { SIGNED_OUT_CHANNEL_MEMBER_ID } from "./ipc-chat-channels";
 import { isBoolean, isDynamicRecord, isNumber, isOneOf } from "./runtime-values";
 
-/**
- * A visual reply: an HTML page that an agent publishes to show a chart, a table, a diagram or a
- * mockup above its reply. Unlike a ```html preview, the page runs its scripts and can load files
- * from a CDN. It runs in a sandboxed frame with an opaque origin, so it cannot reach the app. The
- * app and the page talk with the JSON-RPC messages of MCP Apps: the page reports its height, asks
- * the app to open a link, to fill the window, to put a message in the user's message box or to keep
- * its state for the agent, and the app sends the theme colours and the display mode. A request that
- * acts for the user needs a click or a key in the page just before it.
- */
-
-/** The frame is never lower or higher than this, whatever the page reports. */
 export const CHAT_VISUAL_MIN_HEIGHT = 80;
 export const CHAT_VISUAL_MAX_HEIGHT = 2000;
-/** The height that the frame keeps for a page before the page reports its own. */
 export const CHAT_VISUAL_DEFAULT_HEIGHT = 240;
 
-/** The prefix of the URL fragment that gives the page its theme before its first paint. */
 export const CHAT_VISUAL_THEME_FRAGMENT = "openbot-theme=";
 
 export const CHAT_VISUAL_SIZE_CHANGED = "ui/notifications/size-changed";
 export const CHAT_VISUAL_HOST_CONTEXT_CHANGED = "ui/notifications/host-context-changed";
 export const CHAT_VISUAL_OPEN_LINK = "ui/open-link";
+export const CHAT_VISUAL_OPEN_FILE = "openbot/open-file";
 export const CHAT_VISUAL_REQUEST_DISPLAY_MODE = "ui/request-display-mode";
 export const CHAT_VISUAL_MESSAGE = "ui/message";
 export const CHAT_VISUAL_UPDATE_MODEL_CONTEXT = "ui/update-model-context";
-/** OpenBot's own notifications: MCP Apps has no method for these. */
 export const CHAT_VISUAL_OPEN_IMAGE = "openbot/notifications/open-image";
 export const CHAT_VISUAL_KEY_DOWN = "openbot/notifications/keydown";
+export const CHAT_VISUAL_SELECTION_CHANGED = "openbot/notifications/selection-changed";
+export const CHAT_VISUAL_FOCUSED = "openbot/notifications/focused";
 
 export type ChatVisualDisplayMode = "inline" | "fullscreen";
 const DISPLAY_MODES: readonly ChatVisualDisplayMode[] = ["inline", "fullscreen"];
 
-/** The most characters of page context, the limit of a quote in the composer. */
 export const CHAT_VISUAL_CONTEXT_LIMIT = 2_000;
-/** The most characters of an image address, so a `data:` image as large as a page still opens. */
 const IMAGE_SOURCE_LIMIT = 8 * 1_024 * 1_024;
-/** An image that the app shows from a page. SVG is safe here: an image cannot run its scripts. */
 const DATA_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml)[;,]/iu;
 const KEY_LIMIT = 32;
-/** The most text blocks in one message, so a page cannot make the app join a large array. */
 const CONTENT_BLOCK_LIMIT = 32;
+const NOT_FILE_LINK = /^(?:[a-z][a-z\d+.-]*:|[/\\?#~]|$)|[\0\r\n]/iu;
+const LINK_SPACE = /[\t\n\r]/gu;
 
-/**
- * The `itemType` of a visual reply message: the prefix, then the height that the agent asked for,
- * or nothing. The message text is the page title, and its one attachment is the page. A client
- * that does not know the prefix shows the title and the HTML file.
- */
 export const CHAT_VISUAL_ITEM_TYPE_PREFIX = "visual-reply:";
-/** The most characters of HTML that an agent can publish as one page. */
 export const CHAT_VISUAL_HTML_LIMIT = 512_000;
-/** A larger page file is not shown: the frame would hold all of it in memory. */
 export const CHAT_VISUAL_PAGE_LIMIT = 8 * 1_024 * 1_024;
-/**
- * The sandbox of a visual reply page: scripts and forms, but never `allow-same-origin`, popups,
- * downloads or top navigation. The page has an opaque origin, so it cannot read the app or its
- * storage. The desktop scheme sends it as a header, and the frame sets it as an attribute.
- */
 export const CHAT_VISUAL_FRAME_SANDBOX = "allow-scripts allow-forms";
 export const CHAT_VISUAL_TITLE_LIMIT = 200;
 
@@ -66,8 +44,6 @@ export function chatVisualItemType(height?: number): string {
   return `${CHAT_VISUAL_ITEM_TYPE_PREFIX}${height !== undefined && Number.isFinite(height) ? clampHeight(height) : ""}`;
 }
 
-/** The page and the requested height of a visual reply message, or null for any other message. */
-/** Only an HTML file can be a visual page. */
 export function isChatVisualMimeType(mimeType: string): boolean {
   return (mimeType.split(";", 1)[0] ?? "").trim().toLowerCase() === "text/html";
 }
@@ -83,15 +59,84 @@ export function chatVisualReply<Attachment extends { mimeType: string }>(message
   return /^\d{1,4}$/u.test(height) ? { attachment, height: clampHeight(Number(height)) } : { attachment };
 }
 
-/** CSS custom properties that the page can use, such as `--foreground` or `--chart-1`. */
+export const CHAT_BACKDROP_ITEM_TYPE = "window-backdrop";
+
+export function chatBackdropPage<Attachment extends { mimeType: string }>(message: {
+  itemType?: string | null | undefined;
+  attachments?: readonly Attachment[] | null | undefined;
+}): Attachment | null {
+  if (message.itemType !== CHAT_BACKDROP_ITEM_TYPE) return null;
+  const attachment = message.attachments?.length === 1 ? message.attachments[0] : undefined;
+  return attachment && isChatVisualMimeType(attachment.mimeType) ? attachment : null;
+}
+
+export interface ChatBackdropBubbles {
+  yours?: AvatarColor;
+  agents?: AvatarColor;
+}
+
+const BUBBLES_META_NAME = "openbot-bubbles";
+const BUBBLES_META_PATTERN = /<meta\b[^>]*\bname\s*=\s*["']openbot-bubbles["'][^>]*>/iu;
+const META_CONTENT_PATTERN = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/iu;
+const DOCTYPE_PATTERN = /^\s*<!doctype\b[^>]*>/iu;
+
+export function chatBackdropBubbles(html: string): ChatBackdropBubbles | null {
+  const tag = BUBBLES_META_PATTERN.exec(html)?.[0];
+  const content = tag ? META_CONTENT_PATTERN.exec(tag) : null;
+  const value = content?.[1] ?? content?.[2];
+  if (value === undefined) return null;
+  const bubbles: ChatBackdropBubbles = {};
+  for (const part of value.split(";")) {
+    const [key, color] = part.split("=", 2).map((text) => text.trim().toLowerCase());
+    if (!isAvatarColor(color)) continue;
+    if (key === "yours") bubbles.yours = color;
+    else if (key === "agents") bubbles.agents = color;
+  }
+  return bubbles.yours === undefined && bubbles.agents === undefined ? null : bubbles;
+}
+
+export function withChatBackdropBubbles(html: string, bubbles: ChatBackdropBubbles): string {
+  const parts = [
+    bubbles.yours === undefined ? undefined : `yours=${bubbles.yours}`,
+    bubbles.agents === undefined ? undefined : `agents=${bubbles.agents}`,
+  ].filter((part) => part !== undefined);
+  const page = html.replace(BUBBLES_META_PATTERN, "");
+  if (parts.length === 0) return page;
+  return withLeadingMeta(page, `<meta name="${BUBBLES_META_NAME}" content="${parts.join("; ")}">`);
+}
+
+function withLeadingMeta(page: string, tag: string): string {
+  const doctype = DOCTYPE_PATTERN.exec(page)?.[0];
+  return doctype === undefined ? `${tag}${page}` : `${doctype}${tag}${page.slice(doctype.length)}`;
+}
+
+const REQUESTERS_META_NAME = "openbot-backdrop-for";
+const REQUESTERS_META_SOURCE = String.raw`<meta\b[^>]*\bname\s*=\s*["']openbot-backdrop-for["'][^>]*>`;
+const REQUESTER_ID_PATTERN = /^[\w.:@-]+$/u;
+
+function isRequesterId(value: string): boolean {
+  return isIdentifier(value) && REQUESTER_ID_PATTERN.test(value);
+}
+
+export function chatBackdropRequesters(html: string): string[] {
+  const tag = new RegExp(REQUESTERS_META_SOURCE, "iu").exec(html)?.[0];
+  const content = tag ? META_CONTENT_PATTERN.exec(tag) : null;
+  const ids = (content?.[1] ?? content?.[2] ?? "").split(/\s+/u).filter(isRequesterId);
+  return ids.length > 0 ? ids : [SIGNED_OUT_CHANNEL_MEMBER_ID];
+}
+
+export function withChatBackdropRequesters(html: string, ids: readonly string[]): string {
+  const tags = new RegExp(REQUESTERS_META_SOURCE, "giu");
+  let page = html;
+  for (let next = page.replace(tags, ""); next !== page; next = page.replace(tags, "")) page = next;
+  const content = ids.filter(isRequesterId).join(" ") || SIGNED_OUT_CHANNEL_MEMBER_ID;
+  return withLeadingMeta(page, `<meta name="${REQUESTERS_META_NAME}" content="${content}">`);
+}
+
 export type ChatVisualTheme = Record<`--${string}`, string>;
 
 export type ChatVisualAppearance = "dark" | "light";
 
-/**
- * The app colours from `@openbot/brand` tokens, for a host that cannot read them from its own
- * styles. The background is the chat canvas.
- */
 const APP_THEMES: Record<ChatVisualAppearance, ChatVisualTheme> = {
   dark: {
     "--background": "#1a1a1a",
@@ -119,23 +164,45 @@ const APP_THEMES: Record<ChatVisualAppearance, ChatVisualTheme> = {
   },
 };
 
+export const CHART_THEME_COLORS = {
+  dark: {
+    "--chart-1": "#6d6aff",
+    "--chart-2": "#f8c735",
+    "--chart-3": "#b67aee",
+    "--chart-4": "#86a2a9",
+    "--chart-5": "#eeeeef",
+    "--chart-6": "#23bcb5",
+    "--chart-7": "#ee78ab",
+    "--chart-8": "#ed8e51",
+    "--chart-positive": "#22ca94",
+    "--chart-negative": "#f77179",
+    "--chart-other": "#6a6a6a",
+  },
+  light: {
+    "--chart-1": "#5752e8",
+    "--chart-2": "#ad7300",
+    "--chart-3": "#803ca5",
+    "--chart-4": "#54717b",
+    "--chart-5": "#25262a",
+    "--chart-6": "#087c76",
+    "--chart-7": "#b33870",
+    "--chart-8": "#c55019",
+    "--chart-positive": "#007a5c",
+    "--chart-negative": "#c73648",
+    "--chart-other": "#8e8e93",
+  },
+} as const;
+
 const SHARED_APP_THEME: ChatVisualTheme = {
-  "--chart-1": "#3987e5",
-  "--chart-2": "#d95926",
-  "--chart-3": "#199e70",
-  "--chart-4": "#9085e9",
-  "--chart-5": "#d6adf2",
-  "--chart-6": "#6bc7d9",
   "--radius": "12px",
   "--font-sans": '"Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   "--font-mono": 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace',
 };
 
 export function chatVisualAppTheme(appearance: ChatVisualAppearance): ChatVisualTheme {
-  return { ...APP_THEMES[appearance], ...SHARED_APP_THEME };
+  return { ...APP_THEMES[appearance], ...CHART_THEME_COLORS[appearance], ...SHARED_APP_THEME };
 }
 
-/** A key that the user pressed in the page and that the page did not use. */
 export interface ChatVisualKey {
   key: string;
   code: string;
@@ -143,26 +210,29 @@ export interface ChatVisualKey {
   ctrlKey: boolean;
   shiftKey: boolean;
   altKey: boolean;
+  modifierAltGraph?: boolean;
 }
 
-/** A message from the page, after the app has checked it. */
+export interface ChatVisualRect {
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+}
+
 export type ChatVisualMessage =
   | { type: "size"; height: number }
   | { type: "open-link"; id: number | string; url: string }
+  | { type: "open-file"; id: number | string; path: string }
   | { type: "display-mode"; id: number | string; mode: ChatVisualDisplayMode }
-  /** Text for the user's message box. The user reads it and sends it. */
   | { type: "message"; id: number | string; text: string }
-  /** The page state for the agent, which goes with the user's next message. Empty text removes it. */
   | { type: "context"; id: number | string; text: string }
-  /** A request with values out of range. The host refuses it, so the page's promise fails. */
   | { type: "refused"; id: number | string }
   | { type: "open-image"; src: string; name: string }
-  | { type: "key"; key: ChatVisualKey };
+  | { type: "key"; key: ChatVisualKey }
+  | { type: "selection"; text: string; rect: ChatVisualRect }
+  | { type: "focused" };
 
-/**
- * The frame height. The height that the agent asked for is the maximum: a taller page scrolls in
- * the frame. Before the page reports its height, the frame keeps the agent's height.
- */
 export function chatVisualFrameHeight(reported?: number, requested?: number): number {
   const limit = requested !== undefined && Number.isFinite(requested) ? clampHeight(requested) : undefined;
   const height = reported !== undefined && Number.isFinite(reported) ? clampHeight(reported) : undefined;
@@ -174,13 +244,11 @@ function clampHeight(height: number): number {
   return Math.min(CHAT_VISUAL_MAX_HEIGHT, Math.max(CHAT_VISUAL_MIN_HEIGHT, Math.ceil(height)));
 }
 
-/** The page URL with the theme in its fragment. The page removes the fragment when it reads it. */
 export function chatVisualFrameUrl(src: string, theme: ChatVisualTheme): string {
   const base = src.split("#", 1)[0] ?? src;
   return `${base}#${CHAT_VISUAL_THEME_FRAGMENT}${encodeURIComponent(JSON.stringify(theme))}`;
 }
 
-/** The message that sends the theme to a page that has loaded. */
 export function chatVisualThemeMessage(theme: ChatVisualTheme) {
   return {
     jsonrpc: "2.0",
@@ -189,7 +257,6 @@ export function chatVisualThemeMessage(theme: ChatVisualTheme) {
   } as const;
 }
 
-/** The message that tells a page whether it shows in the chat or fills the window. */
 export function chatVisualDisplayModeMessage(mode: ChatVisualDisplayMode) {
   return {
     jsonrpc: "2.0",
@@ -198,22 +265,16 @@ export function chatVisualDisplayModeMessage(mode: ChatVisualDisplayMode) {
   } as const;
 }
 
-/** What the host answers to a request that it did: the display mode for a display mode request. */
 export interface ChatVisualReplyResult {
   mode?: ChatVisualDisplayMode;
 }
 
-/** The answer to a request of the page. A refused request gets an error, so its promise fails. */
 export function chatVisualReplyMessage(id: number | string, result: ChatVisualReplyResult | null) {
   return result
     ? ({ jsonrpc: "2.0", id, result } as const)
     : ({ jsonrpc: "2.0", id, error: { code: -32000, message: "Refused" } } as const);
 }
 
-/**
- * Reads a message that a page posted. The page can post anything, so a message that is not one of
- * the known methods, or has a value out of range, gives null.
- */
 export function parseChatVisualMessage(data: unknown): ChatVisualMessage | null {
   if (!isDynamicRecord(data) || data.jsonrpc !== "2.0" || !isDynamicRecord(data.params)) return null;
   const params = data.params;
@@ -226,6 +287,11 @@ export function parseChatVisualMessage(data: unknown): ChatVisualMessage | null 
       const id = requestId(data.id);
       const url = isBoundedString(params.url, INPUT_LIMITS.browserUrl) ? webUrl(params.url) : null;
       return url && id !== null ? { type: "open-link", id, url } : refused(id);
+    }
+    case CHAT_VISUAL_OPEN_FILE: {
+      const id = requestId(data.id);
+      const path = isBoundedString(params.path, INPUT_LIMITS.path) ? params.path : "";
+      return id !== null && !NOT_FILE_LINK.test(path) ? { type: "open-file", id, path } : refused(id);
     }
     case CHAT_VISUAL_REQUEST_DISPLAY_MODE: {
       const id = requestId(data.id);
@@ -249,16 +315,31 @@ export function parseChatVisualMessage(data: unknown): ChatVisualMessage | null 
       return src && isBoundedString(name, CHAT_VISUAL_TITLE_LIMIT) ? { type: "open-image", src, name } : null;
     }
     case CHAT_VISUAL_KEY_DOWN: {
-      const { key, code, metaKey, ctrlKey, shiftKey, altKey } = params;
+      const { key, code, metaKey, ctrlKey, shiftKey, altKey, modifierAltGraph } = params;
       if (!isBoundedString(key, KEY_LIMIT) || !key || !isBoundedString(code, KEY_LIMIT)) return null;
       if (!isBoolean(metaKey) || !isBoolean(ctrlKey) || !isBoolean(shiftKey) || !isBoolean(altKey)) return null;
-      // The page sends only a chord or Escape; any other key is typing, which stays in the page.
+      if (modifierAltGraph !== undefined && !isBoolean(modifierAltGraph)) return null;
       if (!metaKey && !ctrlKey && key !== "Escape") return null;
-      return { type: "key", key: { key, code, metaKey, ctrlKey, shiftKey, altKey } };
+      return {
+        type: "key",
+        key: { key, code, metaKey, ctrlKey, shiftKey, altKey, modifierAltGraph: modifierAltGraph === true },
+      };
+    }
+    case CHAT_VISUAL_FOCUSED:
+      return { type: "focused" };
+    case CHAT_VISUAL_SELECTION_CHANGED: {
+      const { text, top, left, bottom, right } = params;
+      if (!isBoundedString(text, CHAT_VISUAL_CONTEXT_LIMIT)) return null;
+      if (!isEdge(top) || !isEdge(left) || !isEdge(bottom) || !isEdge(right)) return null;
+      return { type: "selection", text: text.trim(), rect: { top, left, bottom, right } };
     }
     default:
       return null;
   }
+}
+
+function isEdge(value: unknown): value is number {
+  return isNumber(value) && Number.isFinite(value);
 }
 
 function refused(id: number | string | null): ChatVisualMessage | null {
@@ -269,7 +350,6 @@ function requestId(id: unknown): number | string | null {
   return (isNumber(id) && Number.isFinite(id)) || isBoundedString(id, INPUT_LIMITS.identifier) ? id : null;
 }
 
-/** The text of MCP content blocks, or null when a block is not text or the text is too long. */
 function contentText(content: unknown, limit: number): string | null {
   if (!Array.isArray(content) || content.length > CONTENT_BLOCK_LIMIT) return null;
   const parts: string[] = [];
@@ -300,38 +380,56 @@ function webUrl(value: string): string | null {
   }
 }
 
-/**
- * The base styles. The page has a transparent canvas in the dark scheme, so the chat shows
- * through it, and the theme variables have values even before the app sends the theme.
- */
 const BASE_STYLE = [
   ":root{color-scheme:dark;--background:transparent;--foreground:CanvasText;--muted-foreground:GrayText;",
   "--border:rgba(127,127,127,.3);--card:rgba(127,127,127,.12);--radius:12px;",
   "--font-sans:system-ui,sans-serif;--font-mono:ui-monospace,monospace;scrollbar-width:none}",
   "::-webkit-scrollbar{display:none}",
   "body{margin:0;color:var(--foreground);font:14px/1.5 var(--font-sans)}",
-  // A click on an image outside a link or a button shows it large.
   "img:not(a img,button img,label img){cursor:zoom-in}",
 ].join("");
 
-/**
- * The script that runs first in the page. It applies the theme, reports the page height, scrolls
- * to links in the page (the sandbox blocks them as loads) and sends web links to the app. A `#`
- * link is read as written: a `srcdoc` page has the app address as its base, so a resolved one would
- * look like an app link.
- *
- * It also gives the page `window.openbotPage`, which posts the MCP Apps requests: a message for the
- * user's message box, the page state for the agent, and full screen. It sends a click on an image,
- * so the app can show it large, and a key chord that the page did not use, so app shortcuts still
- * work while the page has focus. The app checks each message again. The key listener adds a second
- * listener that runs last, and the image click waits a task, so each sees whether the page used
- * the key or the click first.
- *
- * Keep it plain ES2020 and without dependencies: it runs inside the page.
- */
+const STORAGE_STAND_IN_QUOTA = 5 * 1_024 * 1_024;
+export const CHAT_VISUAL_STORAGE_STAND_IN = `(()=>{
+for(const name of ["localStorage","sessionStorage"]){
+try{if(window[name])continue;}catch{}
+const items=new Map();
+let used=0;
+const write=(key,value)=>{
+key=String(key);value=String(value);
+const next=used-(items.has(key)?key.length+items.get(key).length:0)+key.length+value.length;
+if(next>${STORAGE_STAND_IN_QUOTA})throw new DOMException("The quota has been exceeded.","QuotaExceededError");
+used=next;items.set(key,value);
+};
+const forget=(key)=>{key=String(key);if(!items.has(key))return;used-=key.length+items.get(key).length;items.delete(key);};
+const methods=Object.create(typeof Storage==="function"?Storage.prototype:Object.prototype,{
+getItem:{value:(key)=>{key=String(key);return items.has(key)?items.get(key):null;}},
+setItem:{value:write},
+removeItem:{value:forget},
+clear:{value:()=>{items.clear();used=0;}},
+key:{value:(index)=>{const keys=[...items.keys()];index=Math.trunc(Number(index))||0;return index>=0&&index<keys.length?keys[index]:null;}},
+length:{get:()=>items.size}
+});
+const own=(key)=>typeof key==="string"&&!(key in methods);
+const storage=new Proxy(Object.create(methods),{
+get:(target,key)=>own(key)?items.get(key):Reflect.get(target,key),
+set:(target,key,value)=>{if(typeof key!=="string")return Reflect.set(target,key,value);write(key,value);return true;},
+defineProperty:(target,key,descriptor)=>{if(typeof key!=="string")return Reflect.defineProperty(target,key,descriptor);write(key,descriptor.value);return true;},
+has:(target,key)=>(own(key)&&items.has(key))||key in target,
+deleteProperty:(target,key)=>{if(own(key))forget(key);return true;},
+ownKeys:()=>[...items.keys()],
+getOwnPropertyDescriptor:(target,key)=>own(key)&&items.has(key)?{value:items.get(key),writable:true,enumerable:true,configurable:true}:undefined
+});
+try{Object.defineProperty(window,name,{configurable:true,enumerable:true,get:()=>storage});}catch{}
+}
+})();`;
 const BOOTSTRAP = `(()=>{
+${CHAT_VISUAL_STORAGE_STAND_IN}
 const parentWindow=window.parent,root=document.documentElement,marker="#${CHAT_VISUAL_THEME_FRAGMENT}";
-const apply=(theme)=>{if(!theme||typeof theme!=="object")return;for(const [name,value] of Object.entries(theme)){if(name.startsWith("--")&&typeof value==="string")root.style.setProperty(name,value);}};
+const baseSheet=document.getElementById("openbot-visual-base")?.sheet;
+let themeRule;
+const themeDeclarations=()=>{if(!themeRule&&baseSheet){try{themeRule=baseSheet.cssRules[baseSheet.insertRule(":root{}",baseSheet.cssRules.length)];}catch{}}return themeRule&&themeRule.style;};
+const apply=(theme)=>{if(!theme||typeof theme!=="object")return;const declarations=themeDeclarations();if(!declarations)return;for(const [name,value] of Object.entries(theme)){if(name.startsWith("--")&&typeof value==="string")declarations.setProperty(name,value);}};
 if(location.hash.startsWith(marker)){
 try{apply(JSON.parse(decodeURIComponent(location.hash.slice(marker.length))));}catch{}
 try{history.replaceState(null,"",location.href.split("#")[0]);}catch{}
@@ -367,9 +465,10 @@ const report=()=>{const height=Math.ceil(root.getBoundingClientRect().height);if
 new ResizeObserver(report).observe(root);
 addEventListener("DOMContentLoaded",report);
 addEventListener("load",report);
+addEventListener("focus",(event)=>{if(event.isTrusted)send({method:"${CHAT_VISUAL_FOCUSED}",params:{}});});
 const fields=new Set(["INPUT","TEXTAREA","SELECT"]);
 addEventListener("keydown",(event)=>{
-if(!event.isTrusted||event.isComposing)return;
+if(!event.isTrusted||event.isComposing||event.keyCode===229||event.key==="Process"||event.repeat)return;
 const escape=event.key==="Escape"&&displayMode==="fullscreen";
 if(!escape&&!event.metaKey&&!event.ctrlKey)return;
 const target=event.composedPath()[0];
@@ -377,7 +476,7 @@ if(!escape&&target instanceof Element&&(fields.has(target.tagName)||target.isCon
 const late=(next)=>{
 removeEventListener("keydown",late);
 if(next!==event||event.defaultPrevented)return;
-send({method:"${CHAT_VISUAL_KEY_DOWN}",params:{key:event.key,code:event.code,metaKey:event.metaKey,ctrlKey:event.ctrlKey,shiftKey:event.shiftKey,altKey:event.altKey}});
+send({method:"${CHAT_VISUAL_KEY_DOWN}",params:{key:event.key,code:event.code,metaKey:event.metaKey,ctrlKey:event.ctrlKey,shiftKey:event.shiftKey,altKey:event.altKey,modifierAltGraph:event.getModifierState("AltGraph")}});
 };
 addEventListener("keydown",late);
 setTimeout(()=>removeEventListener("keydown",late));
@@ -391,47 +490,87 @@ const src=image.currentSrc||image.src;
 if(!event.defaultPrevented&&src)send({method:"${CHAT_VISUAL_OPEN_IMAGE}",params:{src,name:image.alt||image.title||""}});
 });
 });
+const jump=(fragment)=>{
+const target=document.getElementById(decodeURIComponent(fragment.slice(1)));
+if(target)target.scrollIntoView();
+else if(fragment.length>1)location.replace(location.href.split("#")[0]+fragment);
+};
 document.addEventListener("click",(event)=>{
 if(event.button!==0||!(event.target instanceof Element))return;
 const link=event.target.closest("a[href],area[href]");
 if(!link)return;
-const href=link.getAttribute("href")||"";
+const href=(link.getAttribute("href")||"").replace(${LINK_SPACE},"").trim();
 if(href.startsWith("#")){
 event.preventDefault();
-const target=document.getElementById(decodeURIComponent(href.slice(1)));
-if(target)target.scrollIntoView();
+jump(href);
 return;
 }
 if(!event.isTrusted)return;
-let url;
-try{url=new URL(link.getAttribute("href"),document.baseURI);}catch{return;}
-if(url.hash&&url.href.split("#")[0]===location.href.split("#")[0]){
+let url=null;
+try{url=new URL(href,document.baseURI);}catch{}
+if(url&&url.hash&&url.href.split("#")[0]===location.href.split("#")[0]){
 event.preventDefault();
-const target=document.getElementById(decodeURIComponent(url.hash.slice(1)));
-if(target)target.scrollIntoView();
+jump(url.hash);
 return;
 }
-if(url.protocol!=="http:"&&url.protocol!=="https:")return;
+if(!url||(url.protocol!=="http:"&&url.protocol!=="https:")){
+if(${NOT_FILE_LINK}.test(href))return;
+event.preventDefault();
+send({id:nextId++,method:"${CHAT_VISUAL_OPEN_FILE}",params:{path:href}});
+return;
+}
 event.preventDefault();
 send({id:nextId++,method:"${CHAT_VISUAL_OPEN_LINK}",params:{url:url.href}});
 },true);
+let selected="",reported="",selectionFrame=0;
+const reportSelection=()=>{
+selectionFrame=0;
+const selection=getSelection();
+let value="",box={top:0,left:0,bottom:0,right:0};
+if(selection&&selection.rangeCount>0&&!selection.isCollapsed){
+value=selection.toString().replace(/\u00a0/g," ").trim().slice(0,${CHAT_VISUAL_CONTEXT_LIMIT});
+const rect=selection.getRangeAt(0).getBoundingClientRect();
+if(value)box={top:rect.top,left:rect.left,bottom:rect.bottom,right:rect.right};
+}
+const report=value&&[value,box.top,box.left,box.bottom,box.right].join("|");
+if(report===reported)return;
+reported=report;
+selected=value;
+send({method:"${CHAT_VISUAL_SELECTION_CHANGED}",params:Object.assign({text:value},box)});
+};
+const scheduleSelection=()=>{if(!selectionFrame)selectionFrame=requestAnimationFrame(reportSelection);};
+document.addEventListener("selectionchange",scheduleSelection);
+addEventListener("scroll",()=>{if(selected)scheduleSelection();},true);
+addEventListener("resize",()=>{if(selected)scheduleSelection();});
+const unasked=new WeakSet(),chosen=new WeakSet(),resumed=new WeakSet(),held=new Set(),shown=new WeakMap();
+const away=(media)=>{const own=media instanceof HTMLVideoElement?shown.get(media):null;return document.hidden||(own==null?shown.get(root):own)===false;};
+const rest=()=>{
+for(const media of held)if(!media.isConnected)held.delete(media);
+for(const media of document.querySelectorAll("video,audio")){
+if(!unasked.has(media))continue;
+if(away(media)){if(!media.paused){held.add(media);media.pause();}}
+else if(held.delete(media)&&media.paused){resumed.add(media);media.play().catch(()=>resumed.delete(media));}
+}
+};
+const watcher=new IntersectionObserver((entries)=>{for(const entry of entries){const box=entry.boundingClientRect;shown.set(entry.target,box.width||box.height?entry.isIntersecting:null);}rest();});
+watcher.observe(root);
+document.addEventListener("play",(event)=>{
+const media=event.target;
+if(!(media instanceof HTMLMediaElement)||resumed.delete(media)||chosen.has(media))return;
+if(navigator.userActivation&&navigator.userActivation.isActive){chosen.add(media);unasked.delete(media);held.delete(media);return;}
+if(!unasked.has(media)){unasked.add(media);if(media instanceof HTMLVideoElement)watcher.observe(media);}
+if(away(media)){held.add(media);media.pause();}
+},true);
+document.addEventListener("visibilitychange",rest);
 })();`;
 
-/** Options for a host that cannot give the theme in the URL fragment, such as a `srcdoc` frame. */
 export interface ChatVisualDocumentOptions {
   theme?: ChatVisualTheme;
-  /** The colour scheme of the frame element. A different one makes the browser fill the canvas. */
   appearance?: ChatVisualAppearance;
-  /**
-   * False for a host with no frame parent, such as a native web view. The page then gets no
-   * bootstrap script: its links load as links, and `window.openbotPage` does not exist.
-   */
   bootstrap?: boolean;
-  /** More elements for the start of `<head>`, after the base style and before the page's own. */
   head?: string;
 }
 
-/** The theme as CSS. A value that could end the rule or the style element is left out. */
 function themeStyle({ theme = {}, appearance }: ChatVisualDocumentOptions): string {
   const declarations = Object.entries(theme)
     .filter(([name, value]) => /^--[\w-]+$/u.test(name) && !/[<>{};]/u.test(value))
@@ -450,13 +589,6 @@ function preamble(options: ChatVisualDocumentOptions): string {
   ].join("");
 }
 
-/**
- * The page that an agent wrote, with the base styles and the bootstrap script at the start of its
- * `<head>`, so they come before every style and script of the agent. A `<head>`, `<html>` or
- * doctype tag only counts when no comment, script, style or template comes before it; otherwise
- * the preamble goes before everything. A page with no doctype gets one: in quirks mode the root
- * fills the frame, so the page cannot report its own height.
- */
 export function chatVisualDocument(html: string, options: ChatVisualDocumentOptions = {}): string {
   const head = preamble(options);
   const opening = /<(?:!--|script\b|style\b|template\b|textarea\b|title\b)/iu.exec(html)?.index ?? html.length;
@@ -471,4 +603,28 @@ export function chatVisualDocument(html: string, options: ChatVisualDocumentOpti
     }
   }
   return `<!doctype html><html><head>${head}</head><body>${html}</body></html>`;
+}
+
+export const CHAT_VISUAL_STATIC_SANDBOX = "";
+
+export const CHAT_VISUAL_STATIC_PARAMETER = "static";
+
+export const CHAT_VISUAL_STATIC_APPEARANCE_PARAMETER = "appearance";
+
+export function chatVisualStaticFrameUrl(src: string, appearance: ChatVisualAppearance): string {
+  const base = src.split("#", 1)[0] ?? src;
+  return `${base}${base.includes("?") ? "&" : "?"}${CHAT_VISUAL_STATIC_PARAMETER}=1&${CHAT_VISUAL_STATIC_APPEARANCE_PARAMETER}=${appearance}`;
+}
+
+const RESOURCE_HINT =
+  /<link\b[^>]*\brel\s*=\s*["']?[^"'>]*\b(?:dns-prefetch|preconnect|prefetch|prerender|preload|modulepreload)\b[^>]*>/giu;
+
+export const CHAT_VISUAL_NO_DNS_PREFETCH = '<meta http-equiv="x-dns-prefetch-control" content="off">';
+
+export function withoutResourceHints(html: string): string {
+  return html.replace(RESOURCE_HINT, "");
+}
+
+export function chatVisualStaticDocument(html: string, options: ChatVisualDocumentOptions = {}): string {
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${CHAT_HTML_PREVIEW_POLICY}">${CHAT_VISUAL_NO_DNS_PREFETCH}${chatVisualDocument(withoutResourceHints(html), { ...options, bootstrap: false })}`;
 }

@@ -60,14 +60,22 @@ export const messages = {
   "error.marketplace.linkInvalid": "Link do agenta jest nieprawidłowy.",
   "error.marketplace.changedSinceOpened":
     "Ten agent zmienił się po otwarciu. Otwórz link ponownie, aby przejrzeć nową wersję.",
-  "error.marketplace.skillNameConflict":
-    "Masz już inną lokalną umiejętność o nazwie „{name}”. Zmień jej nazwę lub ją usuń, a potem dodaj tego agenta ponownie.",
   "error.marketplace.avatarInvalid": "Awatar agenta jest nieprawidłowy.",
   "error.marketplace.secretInName": "Przed publikacją usuń sekret lub adres e-mail z nazwy.",
   "error.marketplace.secretInTitle": "Przed publikacją usuń sekret lub adres e-mail z tytułu.",
   "error.marketplace.secretInInstructions": "Przed publikacją usuń sekret lub adres e-mail z instrukcji.",
   "error.marketplace.secretInRoutine": "Przed publikacją usuń sekret lub adres e-mail z rutyny „{name}”.",
   "error.marketplace.secretInSkill": "Przed publikacją usuń sekret lub adres e-mail z umiejętności „{name}”.",
+  "error.marketplace.savedSecretInName":
+    "Słowo w nazwie jest hasłem lub innym sekretem, który przechowuje OpenBot, albo go zawiera. Zmień to słowo lub ten sekret, a potem opublikuj ponownie.",
+  "error.marketplace.savedSecretInTitle":
+    "Słowo w tytule jest hasłem lub innym sekretem, który przechowuje OpenBot, albo go zawiera. Zmień to słowo lub ten sekret, a potem opublikuj ponownie.",
+  "error.marketplace.savedSecretInInstructions":
+    "Słowo w instrukcjach jest hasłem lub innym sekretem, który przechowuje OpenBot, albo go zawiera. Zmień to słowo lub ten sekret, a potem opublikuj ponownie.",
+  "error.marketplace.savedSecretInRoutine":
+    "Słowo w rutynie „{name}” jest hasłem lub innym sekretem, który przechowuje OpenBot, albo go zawiera. Zmień to słowo lub ten sekret, a potem opublikuj ponownie.",
+  "error.marketplace.savedSecretInSkill":
+    "Słowo w umiejętności „{name}” jest hasłem lub innym sekretem, który przechowuje OpenBot, albo go zawiera. Zmień to słowo lub ten sekret, a potem opublikuj ponownie.",
   "error.marketplace.catalogLoadFailed": "Nie udało się wczytać Marketplace. Spróbuj ponownie.",
   "error.marketplace.templateUnreadable":
     "Nie udało się odczytać tego udostępnionego agenta. Właściciel mógł go usunąć.",

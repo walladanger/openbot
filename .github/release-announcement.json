@@ -1,10 +1,10 @@
 {
-  "version": "0.59.0",
+  "version": "0.95.0",
   "highlights": [
-    "Kimi is a new provider, and you can use Hermes Agent from Nous Research with your own memories and skills.",
-    "Start a workflow when someone mentions OpenBot in Discord, and send its result back to Discord.",
-    "Sidebar folders can now hold folders, up to three levels.",
-    "Pinned agents and channels stay the same on each device that connects to a server.",
-    "On a Mac, OpenBot has a menu bar icon and keeps your tasks running after you close the window. Hold ⌘Q or press it twice to quit."
+    "Update your joined server to 0.95.0 to use the new server features and fixes.",
+    "Set the model and effort of all your agents on one page in Server settings > Agent defaults.",
+    "Set up OpenBot on a new computer in a short chat, with your AI plan or a free model.",
+    "OpenBot no longer closes soon after each start when a Codex or Claude chat has a very large turn.",
+    "Hosted servers no longer restart again and again when agents leave large temporary files."
   ]
 }

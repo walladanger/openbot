@@ -1,13 +1,3 @@
-/**
- * One agent in a section: the drag wrapper, the row itself, and its context menu.
- *
- * A waiting agent's row sits in the "Needs you" group instead. There it does not drag, because the
- * group is not a place in the layout, and its tooltip says what the agent waits for.
- *
- * A hidden agent's row sits in the "Hidden" group. It does not drag either. It sleeps, shows no state,
- * and shows when the user hid it in place of the last message.
- */
-
 import { AppWindow, Badge, buttonVariants, Clock3, ContextMenu, Lock } from "@openbot/ui";
 import type { JSX } from "@solidjs/web";
 import { createSignal, Show } from "solid-js";
@@ -17,52 +7,67 @@ import { AgentAvatar } from "../agents/AgentAvatar";
 import { agentAccessLockLabel } from "../agents/agent-access";
 import { SidebarAgentContextMenu } from "./SidebarAgentContextMenu";
 import { SidebarAgentIndicator, SidebarWaitChip, SidebarWaitTooltip } from "./SidebarAgentIndicator";
+import { SidebarAgentThreads } from "./SidebarAgentThreads";
+import { SidebarFolderPinMark } from "./SidebarFolderPinItem";
+import { SidebarNameTooltip } from "./SidebarNameTooltip";
 import { sidebarAgentStateLabel, sidebarMessageTime, sidebarUsageResetTime } from "./sidebar-filtering";
 import { useSidebarScope } from "./sidebar-scope";
 
-/**
- * `waiting` is set by the "Needs you" group. The row reads it rather than the agent's state, because
- * the group holds its members still during a drag while the state moves on. `userHidden` is set by
- * the "Hidden" group.
- */
 export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boolean; userHidden?: boolean }) {
   const {
     dragOffset,
     draggedChatId,
     endChatDragging,
-    layoutMutable,
+    chatIsFolderPinned,
+    chatsDraggable,
     props,
     sidebarClickIsSuppressed,
     startChatDragging,
     userHiddenSince,
   } = useSidebarScope();
-  const { t, format } = useText();
+  const { t, format, sourceText } = useText();
   const title = () => rowProps.agent.title.trim();
   const lockLabel = () => agentAccessLockLabel(rowProps.agent, t);
   const accessLabel = () => (lockLabel() ? `. ${lockLabel()}` : "");
   const inWindow = () => props.windowAgentIds?.has(rowProps.agent.id) ?? false;
   const windowLabel = () => (inWindow() ? `. ${t("sidebar.agentMenu.inWindow")}` : "");
-  const state = () => (rowProps.userHidden ? undefined : props.agentStates[rowProps.agent.id]);
+  const folderPin = () => ({ kind: "agent" as const, id: rowProps.agent.id });
+  const folderPinned = () => !rowProps.waiting && !rowProps.userHidden && chatIsFolderPinned(folderPin());
+  const folderPinLabel = () => (folderPinned() ? `. ${t("sidebar.pinnedInFolder")}` : "");
+  const paused = () => rowProps.userHidden === true && props.userHiddenAgentsWork !== true;
+  const hiddenByUser = () => userHiddenSince(rowProps.agent.id) !== undefined;
+  const state = () => (paused() ? undefined : props.agentStates[rowProps.agent.id]);
   const hiddenDetail = () => {
-    const since = rowProps.userHidden ? userHiddenSince(rowProps.agent.id) : undefined;
+    const since = paused() ? userHiddenSince(rowProps.agent.id) : undefined;
     return since
       ? t("sidebar.hidden.since", { date: format.date(new Date(since), { month: "short", day: "numeric" }) })
       : "";
   };
-  // A function, not a JSX ternary: the compiler wraps a ternary in a memo, and the avatar reads its
-  // mood inside an effect, where a memo cannot be created.
-  const mood = () => (rowProps.userHidden ? "asleep" : (props.agentMoods[rowProps.agent.id] ?? "idle"));
-  const hiddenLabel = () => (rowProps.userHidden ? `${t("sidebar.hidden.title")}. ` : "");
-  const draggable = () => layoutMutable() && !props.compact && !rowProps.waiting && !rowProps.userHidden;
+  const mood = () => (paused() ? "asleep" : (props.agentMoods[rowProps.agent.id] ?? "idle"));
+  const hiddenLabel = () => (hiddenByUser() ? `${t("sidebar.hidden.title")}. ` : "");
+  const draggable = () => chatsDraggable() && !props.compact && !rowProps.waiting && !rowProps.userHidden;
   const wait = () => {
     const current = state();
     return rowProps.waiting && current?.kind === "waiting" ? current : undefined;
   };
-  // A waiting row previews the question: the stored preview is the message before it.
-  const detail = () => hiddenDetail() || wait()?.detail || rowProps.agent.preview;
-  // The state label already reads the question, so the label does not say it twice.
+  const waitDetail = () => {
+    const current = wait()?.detail;
+    return current ? sourceText(current) : "";
+  };
+  const threadsDetail = () => {
+    const current = state();
+    return current?.kind === "unread" && current.inThreads
+      ? sidebarAgentStateLabel(current, t, format, sourceText)
+      : "";
+  };
+  const detail = () => hiddenDetail() || waitDetail() || threadsDetail() || rowProps.agent.preview;
   const labelDetail = () => (wait()?.detail ? "" : `. ${hiddenLabel()}${detail()}`);
   const [menuOpen, setMenuOpen] = createSignal(false);
+  const [rowElement, setRowElement] = createSignal<HTMLElement>();
+  const [threadCardOpen, setThreadCardOpen] = createSignal(false);
+  const coverOpen = () => menuOpen() || threadCardOpen();
+  let dragFromThreads = false;
+  const threads = () => (props.compact || paused() ? undefined : props.agentThreads);
   const limit = () => {
     const current = state();
     return current?.kind === "limited" ? current : undefined;
@@ -70,14 +75,14 @@ export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boole
   const stateLabel = () => {
     const current = state();
     return current?.kind === "routine" || current?.kind === "waiting" || current?.kind === "limited"
-      ? sidebarAgentStateLabel(current, t, format)
+      ? sidebarAgentStateLabel(current, t, format, sourceText)
       : "";
   };
   const routineLabel = () => (state()?.kind === "routine" || limit() ? stateLabel() : "");
-  // Only a waiting row has a tooltip, so the rows in the sections do not each carry one.
   const row = (): JSX.Element => (
     <ContextMenu.Root modal={false} onOpenChange={setMenuOpen}>
       <ContextMenu.Trigger
+        ref={setRowElement}
         as="button"
         type="button"
         class={[
@@ -88,8 +93,8 @@ export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boole
             "sidebar-agent-row-dragging": draggedChatId() === rowProps.agent.id,
           },
         ]}
-        aria-label={`${rowProps.agent.name}${title() ? `, ${title()}` : ""}${accessLabel()}${windowLabel()}${labelDetail()}${stateLabel() ? `. ${stateLabel()}` : ""}`}
-        title={routineLabel() || undefined}
+        aria-label={`${rowProps.agent.name}${title() ? `, ${title()}` : ""}${accessLabel()}${windowLabel()}${folderPinLabel()}${labelDetail()}${stateLabel() ? `. ${stateLabel()}` : ""}`}
+        title={props.compact ? undefined : routineLabel() || undefined}
         aria-pressed={props.activeAgentId === rowProps.agent.id ? "true" : "false"}
         data-cuelume-navigate=""
         onClick={(event: MouseEvent) => {
@@ -97,14 +102,14 @@ export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boole
         }}
       >
         <span class="agent-row-avatar">
-          <AgentAvatar agent={rowProps.agent} motion="idle" mood={mood()} />
+          <AgentAvatar agent={rowProps.agent} motion="idle" mood={mood()} workingFaces />
           <SidebarAgentIndicator state={state} />
         </span>
         <span class="agent-row-copy">
           <span class="agent-row-heading">
             <span class="agent-row-title">
               <span class="agent-row-name">
-                <strong>{rowProps.agent.name}</strong>
+                <strong dir="auto">{rowProps.agent.name}</strong>
                 <Show when={lockLabel()}>
                   <span class="agent-row-access" title={lockLabel()}>
                     <Lock aria-hidden="true" />
@@ -115,11 +120,14 @@ export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boole
                     <AppWindow aria-hidden="true" />
                   </span>
                 </Show>
+                <Show when={!rowProps.waiting && !rowProps.userHidden}>
+                  <SidebarFolderPinMark item={folderPin()} />
+                </Show>
               </span>
               <Show when={title()}>
                 {(label) => (
                   <Badge class="agent-role-badge" title={label()}>
-                    <span>{label()}</span>
+                    <span dir="auto">{label()}</span>
                   </Badge>
                 )}
               </Show>
@@ -130,7 +138,7 @@ export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boole
                 <Show
                   when={limit()}
                   fallback={
-                    <Show when={!rowProps.userHidden}>
+                    <Show when={!paused()}>
                       <span class="agent-row-time">
                         {rowProps.agent.updatedAt
                           ? sidebarMessageTime(rowProps.agent.updatedAt, format)
@@ -151,13 +159,15 @@ export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boole
               {(current) => <SidebarWaitChip reason={current().reason} />}
             </Show>
           </span>
-          <span class="agent-row-preview">{detail()}</span>
+          <span class="agent-row-preview" dir="auto">
+            {detail()}
+          </span>
         </span>
         <Show when={state()}>
-          {(state) => <span class="sr-only">{sidebarAgentStateLabel(state(), t, format)}</span>}
+          {(state) => <span class="sr-only">{sidebarAgentStateLabel(state(), t, format, sourceText)}</span>}
         </Show>
       </ContextMenu.Trigger>
-      <SidebarAgentContextMenu agent={rowProps.agent} pinned={false} userHidden={rowProps.userHidden === true} />
+      <SidebarAgentContextMenu agent={rowProps.agent} pinned={false} userHidden={hiddenByUser()} />
     </ContextMenu.Root>
   );
   return (
@@ -174,14 +184,52 @@ export function SidebarAgentRow(rowProps: { agent: AgentProfile; waiting?: boole
       style={`--sidebar-drag-y: ${dragOffset(rowProps.agent.id).y}px;`}
       data-chat-id={rowProps.waiting || rowProps.userHidden ? undefined : rowProps.agent.id}
       draggable={draggable() ? "true" : "false"}
-      onDragStart={(event: DragEvent & { currentTarget: HTMLElement }) => startChatDragging(event, rowProps.agent.id)}
+      onPointerDown={(event: PointerEvent) => {
+        dragFromThreads = event.target instanceof Element && event.target.closest(".sidebar-threads") !== null;
+      }}
+      onDragStart={(event: DragEvent & { currentTarget: HTMLElement }) => {
+        if (dragFromThreads) {
+          event.preventDefault();
+          return;
+        }
+        startChatDragging(event, rowProps.agent.id);
+      }}
       onDragEnd={endChatDragging}
     >
-      <Show when={wait()} fallback={row()}>
+      <Show
+        when={wait()}
+        fallback={
+          <SidebarNameTooltip
+            name={rowProps.agent.name}
+            title={title()}
+            preview={detail()}
+            detail={routineLabel()}
+            menuOpen={coverOpen()}
+          >
+            {row()}
+          </SidebarNameTooltip>
+        }
+      >
         {(current) => (
-          <SidebarWaitTooltip wait={current()} menuOpen={menuOpen()}>
+          <SidebarWaitTooltip
+            wait={current()}
+            menuOpen={coverOpen()}
+            name={props.compact ? rowProps.agent.name : undefined}
+          >
             {row()}
           </SidebarWaitTooltip>
+        )}
+      </Show>
+      <Show when={threads()}>
+        {(model) => (
+          <SidebarAgentThreads
+            model={model()}
+            agentId={rowProps.agent.id}
+            agentName={rowProps.agent.name}
+            row={rowElement()}
+            menuOpen={menuOpen()}
+            onCardChange={setThreadCardOpen}
+          />
         )}
       </Show>
     </div>

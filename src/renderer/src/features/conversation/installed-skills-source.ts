@@ -4,15 +4,14 @@ import type { AgentSkillsMode } from "./AgentSkillsModal";
 import type { ConversationRuntime } from "./conversation-runtime";
 
 export function installedSkillsRequestKey(
-  agentId: string | undefined,
+  agentKey: string,
   server: ServerSummary | undefined,
   marketplaceOpen: boolean,
 ): string {
   const supported = server?.kind !== "remote" || server.compatibility?.capabilities.includes("installed-skills");
-  return `${server?.id ?? "local"}\0${agentId ?? ""}\0${supported ? "supported" : "unsupported"}\0${marketplaceOpen ? "hidden" : "visible"}`;
+  return `${server?.id ?? "local"}\0${agentKey}\0${supported ? "supported" : "unsupported"}\0${marketplaceOpen ? "hidden" : "visible"}`;
 }
 
-/** What the agent's skills settings offer. A web client (`runtime`) shows them to a host admin only. */
 export function agentSkillsMode(
   server: ServerSummary | undefined,
   runtime: Pick<ConversationRuntime, "admin"> | undefined,

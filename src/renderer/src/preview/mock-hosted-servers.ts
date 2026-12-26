@@ -3,7 +3,9 @@ import {
   type BillingPlanId,
   type BillingServerPlan,
   billingListPrices,
+  storageTierGb,
 } from "@openbot/contracts/billing";
+import { parseConfiguredServer } from "@openbot/contracts/configured-server";
 import {
   HOSTED_PLAN_SIZE,
   type HostedServerCatalog,
@@ -11,16 +13,13 @@ import {
   type HostedServerSummary,
 } from "@openbot/contracts/hosted-servers";
 import type { HostedServersDesktopApi } from "@openbot/contracts/ipc";
-
 import { sourceText } from "@openbot/i18n/source";
+import { measureRegionalLatency } from "@openbot/ui/features/billing/custom-server";
 
 const CREATED_AT = "2026-09-20T09:30:00.000Z";
-/** How long each mock step takes (payment, then start), so the list shows the transition states. */
 const MOCK_STEP_MS = 4_000;
-/** The account server's `MAX_SERVERS_PER_ACCOUNT`. */
 const MOCK_MAX_SERVERS = 50;
 
-/** The list prices of a plan, as `scripts/stripe-bootstrap.ts` sets them in Stripe. */
 function prices(plan: BillingPlanId) {
   const month = billingListPrices(plan, "month");
   const year = billingListPrices(plan, "year");
@@ -28,22 +27,20 @@ function prices(plan: BillingPlanId) {
     eur: { month: month.eur, year: year.eur },
     usd: { month: month.usd, year: year.usd },
     pln: { month: month.pln, year: year.pln },
+    brl: { month: month.brl, year: year.brl },
   };
 }
 
-/** The Stripe sandbox catalog, for the preview and Storybook. */
 export const MOCK_HOSTED_SERVER_CATALOG: HostedServerCatalog = {
   plans: BILLING_PLANS.map((plan) => ({
     id: plan.id,
-    diskGb: plan.storageGb,
+    diskGb: storageTierGb(plan.id, 0),
     memberLimit: plan.memberLimit,
     relativeSpeed: plan.relativeSpeed,
     prices: prices(plan.id),
-    soldOut: plan.id === "starter",
   })),
 };
 
-/** The state that follows each transition state when its mock step ends. */
 const NEXT_STATE: Partial<Record<HostedServerState, HostedServerState>> = {
   awaiting_payment: "starting",
   starting: "running",
@@ -51,7 +48,6 @@ const NEXT_STATE: Partial<Record<HostedServerState, HostedServerState>> = {
   stopping: "waking",
 };
 
-/** One stopped server and one whose plan ended, so the preview shows the start and renew actions. */
 export function createMockHostedServers(billingPlans?: BillingServerPlan[]): HostedServersDesktopApi {
   let servers: HostedServerSummary[] = [
     {
@@ -77,6 +73,7 @@ export function createMockHostedServers(billingPlans?: BillingServerPlan[]): Hos
       error: "plan_ended",
       createdAt: CREATED_AT,
       updatedAt: CREATED_AT,
+      dataKeptUntil: Date.now() + 12 * 24 * 60 * 60_000,
     },
   ];
   if (billingPlans) {
@@ -103,7 +100,6 @@ export function createMockHostedServers(billingPlans?: BillingServerPlan[]): Hos
     if (billingPlans)
       billingPlans.splice(0, billingPlans.length, ...billingPlans.filter((plan) => plan.serverId !== serverId));
   };
-  /** The account server's idempotency key: a repeated create request returns the same server. */
   const requests = new Map<string, string>();
   const update = (serverId: string, change: Partial<HostedServerSummary>): HostedServerSummary => {
     const server = servers.find((entry) => entry.serverId === serverId);
@@ -145,16 +141,17 @@ export function createMockHostedServers(billingPlans?: BillingServerPlan[]): Hos
       });
       return structuredClone({ available: true, lifecycleAvailable: true, servers, maxServers: MOCK_MAX_SERVERS });
     },
+    measureLatency: measureRegionalLatency,
     plans: async () => structuredClone(MOCK_HOSTED_SERVER_CATALOG),
     create: async (input) => {
       const earlier = servers.find((entry) => entry.serverId === requests.get(input.requestId));
       if (earlier) return structuredClone(earlier);
-      // The account server gives the new plan to the server that waits for its first payment.
+      const storageGb = parseConfiguredServer(input.configuration)?.storageGb ?? storageTierGb(input.plan, 0);
       const unpaid = servers.find((entry) => entry.state === "awaiting_payment");
       if (unpaid) {
         requests.set(input.requestId, unpaid.serverId);
         const { plan, interval, currency } = input;
-        return update(unpaid.serverId, { plan, interval, currency, size: HOSTED_PLAN_SIZE[plan] });
+        return update(unpaid.serverId, { plan, interval, currency, storageGb, size: HOSTED_PLAN_SIZE[plan] });
       }
       if (servers.length >= MOCK_MAX_SERVERS) throw new Error("This account has the maximum number of servers.");
       const now = new Date().toISOString();
@@ -162,6 +159,7 @@ export function createMockHostedServers(billingPlans?: BillingServerPlan[]): Hos
         serverId: crypto.randomUUID(),
         name: input.name,
         size: HOSTED_PLAN_SIZE[input.plan],
+        storageGb,
         plan: input.plan,
         interval: input.interval,
         currency: input.currency,
@@ -174,7 +172,6 @@ export function createMockHostedServers(billingPlans?: BillingServerPlan[]): Hos
       requests.set(input.requestId, server.serverId);
       return structuredClone(server);
     },
-    // The preview has no payment page: a renewal is paid at once, and a new server waits for its step.
     openCheckout: async (serverId) =>
       update(
         serverId,
@@ -182,6 +179,7 @@ export function createMockHostedServers(billingPlans?: BillingServerPlan[]): Hos
           ? { state: "waking", error: null }
           : {},
       ),
+    openCustomCheckout: async () => ({ opened: true }),
     delete: async ({ serverId, confirmName }) => {
       const server = servers.find((entry) => entry.serverId === serverId);
       if (!server) throw new Error("The hosted server does not exist.");
@@ -191,5 +189,12 @@ export function createMockHostedServers(billingPlans?: BillingServerPlan[]): Hos
     },
     wake: async (serverId) => update(serverId, { state: "waking" }),
     restart: async (serverId) => update(serverId, { state: "stopping" }),
+    createServerClaim: async () => ({
+      claim: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, ""),
+      expiresAt: Date.now() + 15 * 60_000,
+    }),
   };
 }

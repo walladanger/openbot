@@ -4,6 +4,7 @@ import {
 } from "@openbot/contracts/landing-preview-messages";
 import { prefersReducedMotion } from "@openbot/ui/utils";
 import { onSettled } from "solid-js";
+import { useLandingText } from "./LandingText";
 
 const LANDING_PREVIEW_URL = "/app-preview";
 const LANDING_PREVIEW_LOAD_DELAY_MS = 300;
@@ -28,13 +29,12 @@ function markPreviewTiming(name: (typeof LANDING_PREVIEW_MARKS)[keyof typeof LAN
 
 export interface LandingAppPreviewProps {
   ref?: (element: HTMLElement) => void;
-  /** Called once, when the preview has loaded and can appear. */
   onReady?: () => void;
-  /** The loaded preview appears when this resolves. */
   revealAfter?: Promise<void>;
 }
 
 export function LandingAppPreview(props: LandingAppPreviewProps) {
+  const text = useLandingText();
   let root: HTMLElement | undefined;
   let iframe: HTMLIFrameElement | undefined;
   let placeholder: HTMLDivElement | undefined;
@@ -95,14 +95,28 @@ export function LandingAppPreview(props: LandingAppPreviewProps) {
     };
 
     window.addEventListener("message", handleMessage);
+    let previewObserver: IntersectionObserver | undefined;
     firstPaintFrame = window.requestAnimationFrame(() => {
       stablePaintFrame = window.requestAnimationFrame(() => {
-        loadTimer = setTimeout(load, LANDING_PREVIEW_LOAD_DELAY_MS);
+        if (window.location.hash === "#machine") {
+          previewObserver = new IntersectionObserver(
+            ([entry]) => {
+              if (!entry?.isIntersecting) return;
+              previewObserver?.disconnect();
+              load();
+            },
+            { rootMargin: "-80px 0px 0px" },
+          );
+          previewObserver.observe(preview);
+        } else {
+          loadTimer = setTimeout(load, LANDING_PREVIEW_LOAD_DELAY_MS);
+        }
       });
     });
 
     return () => {
       alive = false;
+      previewObserver?.disconnect();
       if (firstPaintFrame !== undefined) window.cancelAnimationFrame(firstPaintFrame);
       if (stablePaintFrame !== undefined) window.cancelAnimationFrame(stablePaintFrame);
       if (loadTimer) clearTimeout(loadTimer);
@@ -113,6 +127,7 @@ export function LandingAppPreview(props: LandingAppPreviewProps) {
 
   return (
     <section
+      id="demo"
       ref={(element) => {
         root = element;
         props.ref?.(element);
@@ -123,7 +138,7 @@ export function LandingAppPreview(props: LandingAppPreviewProps) {
       data-preview-state="idle"
     >
       <h2 id="app-preview-title" class="landing-visually-hidden">
-        Interactive OpenBot application preview
+        {text().preview.title}
       </h2>
       <span class="landing-preview-window-controls" aria-hidden="true">
         <i />
@@ -134,14 +149,10 @@ export function LandingAppPreview(props: LandingAppPreviewProps) {
         ref={placeholder}
         class="landing-preview-placeholder t-skel-skeleton"
         role="status"
-        aria-label="Loading OpenBot preview"
+        aria-label={text().preview.loading}
       />
       <div class="landing-preview-stage t-skel-content">
-        <iframe
-          ref={iframe}
-          title="Interactive OpenBot application preview"
-          sandbox="allow-forms allow-same-origin allow-scripts"
-        />
+        <iframe ref={iframe} title={text().preview.title} sandbox="allow-forms allow-same-origin allow-scripts" />
       </div>
     </section>
   );

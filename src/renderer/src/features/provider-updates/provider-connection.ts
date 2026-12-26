@@ -1,20 +1,27 @@
+import { browserSignInOnThisComputer } from "@openbot/contracts/agent-providers";
 import {
   type AgentProviderId,
   type AgentStatus,
   agentProviderDescriptor,
   type McpSignInRelayPage,
+  type ProviderAccountCodeLoginStart,
+  type ProviderAccountCodeLoginStatus,
   type ProviderCodeLoginStart,
   type ProviderHostSignInStatus,
   type ProviderRelaySignInStatus,
 } from "@openbot/contracts/ipc";
+import { matchingSourceKeys } from "@openbot/i18n";
 import type { ProviderCodeLoginState } from "@openbot/ui/components/ProviderCodeLoginDialog";
+import type { ProviderRegion } from "@openbot/ui/components/ProviderRegionDialog";
 import type { BrowserViewRuntime } from "@openbot/ui/features/browser/BrowserLiveView";
 import { currentText } from "@openbot/ui/text";
+import { normalizeMessage } from "@openbot/user-errors/reference";
 import { createEffect, createSignal, flush, onCleanup } from "solid-js";
 import { actionToast } from "../../action-toast";
 import type {
   ProviderCodeLoginOpener,
   ProviderConnectionApi,
+  ProviderRegionChoice,
   ProviderUseApp,
 } from "../../components/provider-connection-api";
 import {
@@ -24,28 +31,27 @@ import {
   providerConnectRoute,
 } from "./provider-connect-route";
 
-/** The computer that runs the providers: it issues the code, and a cancel goes to the same one. */
 interface ProviderCodeLoginTarget {
   start: (provider: AgentProviderId) => Promise<ProviderCodeLoginStart>;
-  /** Only a target that can start a `paste` sign-in has it. */
   submit?: (provider: AgentProviderId, code: string) => Promise<AgentStatus>;
   cancel: (provider: AgentProviderId) => Promise<AgentStatus>;
-  /** A joined server that opens a provider's sign-in page in its own browser. */
+  pasteAddress?: (provider: AgentProviderId, address: string) => Promise<void>;
   hostSignIn?: ProviderHostSignInTarget;
-  /** A joined server whose sign-in page opens in this computer's browser. */
   relay?: ProviderRelayTarget;
-  /** A joined server that signs in one account of a provider on a page in its own browser. */
   accountSignIn?: ProviderAccountSignInTarget;
-  /** A joined server whose account sign-in page opens in this computer's browser. */
   accountRelay?: ProviderAccountRelayTarget;
+  accountCode?: ProviderAccountCodeTarget;
+  download?: (provider: AgentProviderId) => Promise<void>;
 }
 
-/**
- * How a joined server starts a provider's sign-in whose page opens in this computer's browser
- * (`sign-in-relay-v1`). The callback goes to the host, not to this window.
- */
+interface ProviderAccountCodeTarget {
+  start: (provider: AgentProviderId, accountId: string | null) => Promise<ProviderAccountCodeLoginStart>;
+  submit: (provider: AgentProviderId, accountId: string, code: string) => Promise<void>;
+  status: (provider: AgentProviderId, accountId: string) => Promise<ProviderAccountCodeLoginStatus>;
+  cancel: (provider: AgentProviderId, accountId: string) => Promise<void>;
+}
+
 interface ProviderRelayTarget {
-  /** The host, as its server row names it. */
   hostName: string;
   start: (provider: AgentProviderId) => Promise<void>;
   status: (provider: AgentProviderId) => Promise<ProviderRelaySignInStatus>;
@@ -54,9 +60,7 @@ interface ProviderRelayTarget {
   cancel: (provider: AgentProviderId) => Promise<AgentStatus>;
 }
 
-/** How a joined server signs in a provider on a page in its own browser, and how this window shows it. */
 interface ProviderHostSignInTarget {
-  /** The host, as its server row names it. */
   hostName: string;
   runtime: BrowserViewRuntime;
   clipboard: boolean;
@@ -65,125 +69,162 @@ interface ProviderHostSignInTarget {
   cancel: (provider: AgentProviderId) => Promise<AgentStatus>;
 }
 
-/**
- * How a joined server signs in one account of a provider (`provider-accounts-v1`): a new one when
- * `accountId` is null, or a signed-out one again. The page opens as for `ProviderHostSignInTarget`.
- */
 interface ProviderAccountSignInTarget extends Omit<ProviderHostSignInTarget, "start"> {
   start: (provider: AgentProviderId, accountId: string | null) => Promise<void>;
 }
 
-/**
- * How a joined server relays the sign-in of one account of a provider (`provider-account-relay-v1`
- * or `-v2`), for the `providers` it names. The page opens as for `ProviderRelayTarget`.
- */
 interface ProviderAccountRelayTarget extends Omit<ProviderRelayTarget, "start"> {
   providers: readonly AgentProviderId[];
   start: (provider: AgentProviderId, accountId: string | null) => Promise<void>;
 }
 
-/** How often the host is asked whether its sign-in page opened or the sign-in ended. */
+const NOT_DOWNLOADED_KEYS: ReadonlySet<string> = new Set([
+  "error.provider.codexMissing",
+  "error.provider.claudeMissing",
+  "error.provider.grokMissing",
+  "error.provider.opencodeMissing",
+  "error.provider.antigravityMissing",
+  "error.provider.cursorMissing",
+  "error.provider.clineMissing",
+  "error.provider.kimiMissing",
+]);
+
+function notDownloaded(message: string): boolean {
+  return matchingSourceKeys(message).some((key) => NOT_DOWNLOADED_KEYS.has(key));
+}
+
 const HOST_SIGN_IN_POLL_MS = 1_000;
+const HOST_SIGN_IN_STATUS_RETRY_MS = 60_000;
+
+function waitForNextPoll(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, HOST_SIGN_IN_POLL_MS));
+}
 
 export interface ProviderConnectionOptions {
-  /** The status of the computer that runs the providers. It says how a sign-in ends. */
   agentStatus: () => AgentStatus;
   applyStatus: (status: AgentStatus) => void;
-  /** Read when a sign-in starts. The cancel of that sign-in goes to the same target. */
   target: () => ProviderCodeLoginTarget;
-  /**
-   * Where the user connects from. It decides which sign-in Connect and the ⋯ menu run. Null where
-   * the user cannot connect a provider, such as on a server the account does not administer.
-   */
   place: () => ProviderConnectPlace | null;
-  /**
-   * The browser sign-in of this computer, which reports its end in the agent status. Without it, a
-   * provider whose Connect is that sign-in has no Connect.
-   */
   connectInBrowser?: (provider: AgentProviderId) => Promise<void>;
+  connectInMainlandChina?: (provider: AgentProviderId) => Promise<void>;
   openVerificationUrl: (url: string) => void;
-  /** Opens the page that downloads the OpenBot app, for a provider that only the app can sign in. */
   openAppDownload?: () => void;
-  /**
-   * A connect attempt, for analytics: begun when a sign-in starts, failed through the function it
-   * returns, and dropped when the user cancels.
-   */
   analytics?: {
     begin: (provider: AgentProviderId) => () => void;
     drop: (provider: AgentProviderId) => void;
   };
 }
 
-/**
- * How every surface signs in a provider: `providerConnectRoute` picks the way in from the place, and
- * this runs it. The browser sign-in of this computer is the caller's; this runs the sign-ins that
- * open a dialog, which the user finishes there or on another device.
- *
- * Everything about how it ends arrives in the agent status, the same way a browser sign-in's
- * does, so this holds only what the status cannot say: which provider the open dialog belongs
- * to, and the code that provider issued. The code is a one-time handle and is meant to be read
- * out; nothing it is later traded for reaches the renderer.
- */
 export interface ProviderConnectionController extends ProviderConnectionApi {
-  /**
-   * Signs one account of a joined server's provider in: through the relay when the host relays it,
-   * otherwise on the host's page. Null signs a new one in.
-   */
   connectAccount: (provider: AgentProviderId, accountId: string | null) => void;
+  connectAccountWithCode: (provider: AgentProviderId, accountId: string | null) => void;
 }
 
 export function createProviderConnection(options: ProviderConnectionOptions): ProviderConnectionController {
-  /** The provider whose code dialog is open, and the phase that dialog shows. */
   const [codeLoginProvider, setCodeLoginProvider] = createSignal<AgentProviderId | null>(null);
   const [codeLoginState, setCodeLoginState] = createSignal<ProviderCodeLoginState>({ phase: "starting" });
   const [codeLoginOpener, setCodeLoginOpener] = createSignal<ProviderCodeLoginOpener | null>(null);
   const [useApp, setUseApp] = createSignal<ProviderUseApp | null>(null);
+  const [regionChoice, setRegionChoice] = createSignal<ProviderRegionChoice | null>(null);
+  let settleRegionChoice: ((region: ProviderRegion | null) => void) | undefined;
   let codeLoginExpiry: number | undefined;
-  /** Whether the provider has been seen working on the open code sign-in. */
   let codeLoginStarted = false;
   let codeLoginGeneration = 0;
   let codeLoginCancellation: Promise<void> = Promise.resolve();
-  /** The computer that runs the open code sign-in. */
   let codeLoginTarget: ProviderCodeLoginTarget | undefined;
-  /** How the open sign-in runs. Its cancel and its retry go the same way. */
   let codeLoginMethod: ProviderCodeLoginMethod = "code";
-  /** The account that the open sign-in signs in: null for a new one, undefined for the provider's own. */
   let codeLoginAccount: string | null | undefined;
+  let codeLoginAccountId: string | undefined;
 
-  /** Runs one of the provider's routes. */
   function run(
     provider: AgentProviderId,
     method: ProviderSignInMethod | null,
     opener: ProviderCodeLoginOpener | null,
   ): Promise<void> {
-    if (method === "browser") return options.connectInBrowser?.(provider) ?? Promise.resolve();
-    if (method === "use-app") setUseApp({ provider, opener });
+    if (method === "browser" && browserSignInHere(provider)) return connectInBrowser(provider, opener);
+    if (method === "browser") void startProviderCodeLogin(provider, "code", opener);
+    else if (method === "use-app") setUseApp({ provider, opener });
+    else if (method === "address") openAddressPaste(provider, opener);
     else if (method === "relay" || method === "host-page" || method === "code")
       void startProviderCodeLogin(provider, method, opener);
     return Promise.resolve();
   }
 
+  function browserSignInHere(provider: AgentProviderId): boolean {
+    const place = options.place();
+    return (
+      place?.kind !== "computer" ||
+      place.platform === undefined ||
+      browserSignInOnThisComputer(provider, place.platform)
+    );
+  }
+
+  function connectInBrowser(provider: AgentProviderId, opener: ProviderCodeLoginOpener | null): Promise<void> {
+    const { globalSignInSite, mainlandChinaSignInSite } = agentProviderDescriptor(provider);
+    const connectInMainlandChina = options.connectInMainlandChina;
+    if (!globalSignInSite || !mainlandChinaSignInSite || !connectInMainlandChina) {
+      return options.connectInBrowser?.(provider) ?? Promise.resolve();
+    }
+    settleRegionChoice?.(null);
+    return new Promise((resolve, reject) => {
+      const settle = (region: ProviderRegion | null) => {
+        if (settleRegionChoice !== settle) return;
+        settleRegionChoice = undefined;
+        setRegionChoice(null);
+        if (region === null) {
+          resolve();
+          return;
+        }
+        const start = region === "mainland-cn" ? connectInMainlandChina : options.connectInBrowser;
+        (start?.(provider) ?? Promise.resolve()).then(resolve, reject);
+      };
+      settleRegionChoice = settle;
+      setRegionChoice({ provider, opener, globalSite: globalSignInSite, mainlandChinaSite: mainlandChinaSignInSite });
+    });
+  }
+
+  function openAddressPaste(provider: AgentProviderId, opener: ProviderCodeLoginOpener | null): void {
+    if (!signingIn(provider)) return;
+    codeLoginGeneration++;
+    clearCodeLoginExpiry();
+    codeLoginStarted = false;
+    codeLoginTarget = options.target();
+    codeLoginMethod = "address";
+    codeLoginAccount = undefined;
+    codeLoginAccountId = undefined;
+    setCodeLoginOpener(opener);
+    setCodeLoginProvider(provider);
+    setCodeLoginState({ phase: "address" });
+  }
+
+  async function pasteBrowserAddress(provider: AgentProviderId, address: string): Promise<void> {
+    const paste = codeLoginTarget?.pasteAddress;
+    if (!paste) throw new Error(currentText().t("error.mcp.relayEnded"));
+    const generation = codeLoginGeneration;
+    await paste(provider, address);
+    if (generation === codeLoginGeneration && codeLoginState().phase === "address")
+      setCodeLoginState({ phase: "verifying" });
+  }
+
   async function startProviderCodeLogin(
     provider: AgentProviderId,
-    method: ProviderCodeLoginMethod,
+    method: Exclude<ProviderCodeLoginMethod, "address">,
     opener: ProviderCodeLoginOpener | null,
     accountId?: string | null,
   ): Promise<void> {
     const generation = ++codeLoginGeneration;
     clearCodeLoginExpiry();
     codeLoginStarted = false;
-    // The code is issued by the computer the providers run on; the admin types it in the browser of
-    // this one. An account's page opens as the provider's own does, so its cancel goes the same way.
     const target = accountTarget(options.target(), accountId);
     codeLoginTarget = target;
     codeLoginMethod = method;
     codeLoginAccount = accountId;
+    codeLoginAccountId = undefined;
     setCodeLoginOpener(opener);
     setCodeLoginProvider(provider);
     setCodeLoginState({ phase: "starting" });
     const failConnection = options.analytics?.begin(provider);
     try {
-      // Cancellation emits a terminal status. Finish it before the next attempt can wait.
       await codeLoginCancellation;
       if (generation !== codeLoginGeneration) return;
       const failed = () =>
@@ -207,8 +248,6 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
         if (!host) throw failed();
         setCodeLoginState({ phase: "page", hostName: host.hostName, page: null });
         await host.start(provider);
-        // A cancel sent while the start was on its way can reach the host first and find nothing to
-        // stop. A newer sign-in of the same provider owns the host's sign-in now, so it stays.
         if (generation !== codeLoginGeneration) {
           if (codeLoginProvider() !== provider) void host.cancel(provider).catch(() => undefined);
           return;
@@ -216,32 +255,42 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
         await followHostSignIn(provider, host, generation);
         return;
       }
+      if (accountId !== undefined) {
+        const accountCode = target.accountCode;
+        if (!accountCode) throw failed();
+        const account = await accountCode.start(provider, accountId);
+        if (generation !== codeLoginGeneration) {
+          if (codeLoginProvider() !== provider || codeLoginAccount !== account.accountId)
+            void accountCode.cancel(provider, account.accountId).catch(() => undefined);
+          return;
+        }
+        codeLoginAccountId = account.accountId;
+        if (account.start.kind === "connected") {
+          await followAccountCodeSignIn(provider, accountCode, account.accountId, generation);
+          return;
+        }
+        showCode(provider, account.start);
+        codeLoginExpiry = window.setTimeout(
+          () => {
+            if (generation !== codeLoginGeneration) return;
+            codeLoginExpiry = undefined;
+            if (!isWaitingPhase(codeLoginState())) return;
+            void accountCode.cancel(provider, account.accountId).catch(() => undefined);
+            endProviderCodeLogin(provider, { kind: "expired" });
+          },
+          Math.max(0, account.start.expiresAt - Date.now()),
+        );
+        await followAccountCodeSignIn(provider, accountCode, account.accountId, generation);
+        return;
+      }
       const started = await target.start(provider);
-      // A dialog the user closed while the provider was answering: the login was cancelled with
-      // it, so there is nobody left to show a code to.
       if (generation !== codeLoginGeneration) return;
       if (started.kind === "connected") {
         const row = options.agentStatus().providers?.find((candidate) => candidate.id === provider);
         endProviderCodeLogin(provider, { kind: "connected", accountLabel: row?.email ?? null });
         return;
       }
-      flush(() =>
-        setCodeLoginState(
-          started.kind === "paste" || started.kind === "link"
-            ? { phase: started.kind, verificationUrl: started.verificationUrl, expiresAt: started.expiresAt }
-            : {
-                phase: "waiting",
-                userCode: started.userCode,
-                verificationUrl: started.verificationUrl,
-                ...(started.verificationUrlComplete === undefined
-                  ? {}
-                  : { verificationUrlComplete: started.verificationUrlComplete }),
-                expiresAt: started.expiresAt,
-              },
-        ),
-      );
-      // Main gives up on the same deadline and reports a failure, but the user is looking at a
-      // countdown: when it reaches zero the screen has to say so without waiting for a round trip.
+      showCode(provider, started);
       codeLoginExpiry = window.setTimeout(
         () => {
           if (generation !== codeLoginGeneration) return;
@@ -256,31 +305,92 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       endProviderCodeLogin(provider, {
         kind: "failed",
         message:
-          error instanceof Error && error.message
-            ? error.message
-            : currentText().t("app.provider.connectFailedRetry", {
-                name: agentProviderDescriptor(provider).displayName,
-              }),
+          normalizeMessage(error) ||
+          currentText().t("app.provider.connectFailedRetry", {
+            name: agentProviderDescriptor(provider).displayName,
+          }),
       });
     }
   }
 
-  /**
-   * Shows the host's page once it opens, and ends the dialog with the host's result. One request
-   * cannot wait for a person to sign in, so the status is read until the sign-in ends.
-   */
+  function showCode(provider: AgentProviderId, started: Exclude<ProviderCodeLoginStart, { kind: "connected" }>): void {
+    flush(() =>
+      setCodeLoginState(
+        started.kind === "link"
+          ? {
+              phase: "link",
+              verificationUrl: started.verificationUrl,
+              expiresAt: started.expiresAt,
+              ...(agentProviderDescriptor(provider).windowsCodeSignIn === "link" ? { onThisComputer: true } : {}),
+            }
+          : started.kind === "paste"
+            ? { phase: "paste", verificationUrl: started.verificationUrl, expiresAt: started.expiresAt }
+            : {
+                phase: "waiting",
+                userCode: started.userCode,
+                verificationUrl: started.verificationUrl,
+                ...(started.verificationUrlComplete === undefined
+                  ? {}
+                  : { verificationUrlComplete: started.verificationUrlComplete }),
+                expiresAt: started.expiresAt,
+              },
+      ),
+    );
+  }
+
+  async function readSignInStatus<T>(
+    read: () => Promise<T>,
+    cancel: () => Promise<unknown>,
+    generation: number,
+  ): Promise<T> {
+    const firstAttemptAt = Date.now();
+    for (;;) {
+      try {
+        return await read();
+      } catch (error) {
+        if (generation !== codeLoginGeneration) throw error;
+        if (Date.now() - firstAttemptAt >= HOST_SIGN_IN_STATUS_RETRY_MS) {
+          void cancel().catch(() => undefined);
+          throw error;
+        }
+      }
+      await waitForNextPoll();
+    }
+  }
+
+  async function followAccountCodeSignIn(
+    provider: AgentProviderId,
+    accountCode: ProviderAccountCodeTarget,
+    accountId: string,
+    generation: number,
+  ): Promise<void> {
+    while (generation === codeLoginGeneration) {
+      const status = await readSignInStatus(
+        () => accountCode.status(provider, accountId),
+        () => accountCode.cancel(provider, accountId),
+        generation,
+      );
+      if (generation !== codeLoginGeneration) return;
+      if (status.result) {
+        if (status.result.error) endProviderCodeLogin(provider, { kind: "failed", message: status.result.error });
+        else endProviderCodeLogin(provider, { kind: "connected", accountLabel: signedInLabel(provider) });
+        return;
+      }
+      await waitForNextPoll();
+    }
+  }
+
   async function followHostSignIn(
     provider: AgentProviderId,
     host: ProviderHostSignInTarget,
     generation: number,
   ): Promise<void> {
     while (generation === codeLoginGeneration) {
-      const status = await host.status(provider).catch((error: unknown) => {
-        // Nobody watches the page any more, so it must not stay open on the host until the deadline.
-        // A newer sign-in of the same provider owns the host's sign-in now.
-        if (generation === codeLoginGeneration) void host.cancel(provider).catch(() => undefined);
-        throw error;
-      });
+      const status = await readSignInStatus(
+        () => host.status(provider),
+        () => host.cancel(provider),
+        generation,
+      );
       if (generation !== codeLoginGeneration) return;
       if (status.result) {
         if (status.result.error) {
@@ -298,29 +408,29 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
           hostName: host.hostName,
           page: status.tabId ? { runtime: host.runtime, tabId: status.tabId, clipboard: host.clipboard } : null,
         });
-      await new Promise((resolve) => window.setTimeout(resolve, HOST_SIGN_IN_POLL_MS));
+      await waitForNextPoll();
     }
   }
 
-  /** The email of the account that the open sign-in signed in, when the status already has it. */
   function signedInLabel(provider: AgentProviderId): string | null {
     const row = options.agentStatus().providers?.find((candidate) => candidate.id === provider);
     if (codeLoginAccount === undefined) return row?.email ?? null;
-    if (codeLoginAccount === null) return null;
-    return row?.accounts?.find((account) => account.id === codeLoginAccount)?.email ?? null;
+    const accountId = codeLoginAccountId ?? codeLoginAccount;
+    if (accountId === null) return null;
+    return row?.accounts?.find((account) => account.id === accountId)?.email ?? null;
   }
 
-  /** Shows the page once the host has it, and ends the dialog with the relayed sign-in's result. */
   async function followRelaySignIn(
     provider: AgentProviderId,
     relay: ProviderRelayTarget,
     generation: number,
   ): Promise<void> {
     while (generation === codeLoginGeneration) {
-      const status = await relay.status(provider).catch((error: unknown) => {
-        if (generation === codeLoginGeneration) void relay.cancel(provider).catch(() => undefined);
-        throw error;
-      });
+      const status = await readSignInStatus(
+        () => relay.status(provider),
+        () => relay.cancel(provider),
+        generation,
+      );
       if (generation !== codeLoginGeneration) return;
       if (status.result) {
         if (status.result.error) {
@@ -332,21 +442,16 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       }
       const state = codeLoginState();
       const shown = state.phase === "relay" ? state.page : null;
-      // A page whose callback comes back to this computer needs nothing pasted. When it does not
-      // come back, the ⋯ menu has the code. With no code, the address paste stays. The code signs in
-      // the provider's own account, so an account's sign-in keeps the paste.
       const page =
         status.page?.listening && codeLoginAccount === undefined && route(provider).alternative === "code"
           ? { ...status.page, pasteable: false }
           : status.page;
-      // The page went away before the result: the callback came back, and the host completes the sign-in.
       if (!page && shown) setCodeLoginState({ phase: "verifying" });
       else if (page && !samePage(shown, page)) setCodeLoginState({ phase: "relay", hostName: relay.hostName, page });
-      await new Promise((resolve) => window.setTimeout(resolve, HOST_SIGN_IN_POLL_MS));
+      await waitForNextPoll();
     }
   }
 
-  /** The relay of the open sign-in, while the dialog shows its page. */
   function openRelay(): { provider: AgentProviderId; relay: ProviderRelayTarget } | null {
     const provider = codeLoginProvider();
     const relay = codeLoginTarget?.relay;
@@ -354,16 +459,13 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     return { provider, relay };
   }
 
-  /**
-   * Sends the code a `paste` sign-in's page showed. The code is a credential: it goes to the
-   * computer that runs the provider, and nothing here keeps it. How the sign-in ends arrives as a
-   * status, as for a device code.
-   */
   async function submitProviderCodeLogin(code: string): Promise<void> {
     const provider = codeLoginProvider();
     const state = codeLoginState();
     const target = codeLoginTarget;
-    if (!provider || state.phase !== "paste" || state.submitting || !target?.submit) return;
+    const accountId = codeLoginAccount === undefined ? undefined : codeLoginAccountId;
+    const account = accountId === undefined ? undefined : target?.accountCode;
+    if (!provider || state.phase !== "paste" || state.submitting || !(account ?? target?.submit)) return;
     const generation = codeLoginGeneration;
     setCodeLoginState({
       phase: "paste",
@@ -372,8 +474,14 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       submitting: true,
     });
     try {
-      const status = await target.submit(provider, code);
-      if (generation !== codeLoginGeneration) return;
+      if (account && accountId !== undefined) {
+        await account.submit(provider, accountId, code);
+        if (generation === codeLoginGeneration && codeLoginState().phase === "paste")
+          setCodeLoginState({ phase: "verifying" });
+        return;
+      }
+      const status = await target?.submit?.(provider, code);
+      if (generation !== codeLoginGeneration || !status) return;
       flush(() => {
         setCodeLoginState({ phase: "verifying" });
         options.applyStatus(status);
@@ -381,7 +489,6 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     } catch (error) {
       if (generation !== codeLoginGeneration) return;
       const { t, sourceText } = currentText();
-      // A refused code keeps the dialog open, so the user can fix what they pasted.
       setCodeLoginState({
         ...state,
         submitting: false,
@@ -393,7 +500,6 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     }
   }
 
-  /** Abandons the code sign-in and closes the dialog. The code stops working before this returns. */
   function cancelProviderCodeLogin(): void {
     const provider = codeLoginProvider();
     const generation = ++codeLoginGeneration;
@@ -401,8 +507,14 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     clearCodeLoginExpiry();
     setCodeLoginProvider(null);
     const target = codeLoginTarget;
-    if (!provider || !target) return;
+    if (!provider || !target || codeLoginMethod === "address") return;
     options.analytics?.drop(provider);
+    if (codeLoginMethod === "code" && codeLoginAccount !== undefined) {
+      const accountId = codeLoginAccountId;
+      if (accountId && target.accountCode)
+        codeLoginCancellation = target.accountCode.cancel(provider, accountId).catch(() => undefined);
+      return;
+    }
     const cancel =
       codeLoginMethod === "relay" && target.relay
         ? target.relay.cancel
@@ -413,19 +525,9 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       .then((status) => {
         if (generation === codeLoginGeneration) flush(() => options.applyStatus(status));
       })
-      // The provider has already stopped waiting for the code in every case that fails here: a
-      // login that was never started, or one that ended on its own while the dialog was open.
       .catch(() => undefined);
   }
 
-  /**
-   * Closes the dialog on an ending and says how it went in a notification.
-   *
-   * Not a last screen in the dialog: the user finished this sign-in on another device, so they
-   * come back to an app that should already be theirs to use, not to a modal to dismiss. The
-   * notification carries the retry, because "the code expired" with no way to ask for another
-   * one is a dead end.
-   */
   function endProviderCodeLogin(
     provider: AgentProviderId,
     outcome:
@@ -440,27 +542,27 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     const opener = codeLoginOpener();
     const method = codeLoginMethod;
     const accountId = codeLoginAccount;
+    const download = codeLoginTarget?.download;
     const name = agentProviderDescriptor(provider).displayName;
     const { t, sourceText } = currentText();
     if (outcome.kind === "connected") {
-      // An account signs in through the host's page on this device, so it did not finish elsewhere.
       const description = outcome.accountLabel
         ? t("app.provider.signedInAs", { account: outcome.accountLabel })
-        : accountId === undefined
+        : accountId === undefined && method !== "address"
           ? t("app.provider.signedInElsewhere")
           : undefined;
       actionToast.success(t("app.provider.connected", { name }), description ? { description } : {});
       return;
     }
-    const retry = {
-      label: t("app.provider.newCode"),
-      onClick: () => void startProviderCodeLogin(provider, method, opener, accountId),
-    };
+    const retry = (label: string) =>
+      method === "address"
+        ? {}
+        : { action: { label, onClick: () => void startProviderCodeLogin(provider, method, opener, accountId) } };
     if (outcome.kind === "expired") {
       actionToast.warning(t("app.provider.codeExpired", { name }), {
         ...{
           description: t("app.provider.codeExpiredDescription"),
-          action: retry,
+          ...retry(t("app.provider.newCode")),
         },
         report: { operation: "provider", source: "action", cause_code: "unknown" },
       });
@@ -469,7 +571,9 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     actionToast.error(t("app.provider.connectFailed", { name }), {
       ...{
         description: sourceText(outcome.message),
-        action: { ...retry, label: t("common.tryAgain") },
+        ...(download && notDownloaded(outcome.message)
+          ? { action: { label: t("common.download"), onClick: () => void download(provider).catch(() => undefined) } }
+          : retry(t("common.tryAgain"))),
       },
       report: { operation: "provider", source: "action", cause_code: "unknown" },
     });
@@ -481,26 +585,14 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     codeLoginExpiry = undefined;
   }
 
-  /**
-   * How a code sign-in ends: the provider's own status, which is what a browser sign-in reports
-   * too. An account means it worked; anything else that stops the connect means it did not.
-   *
-   * The row has to be seen working on this login before its end is read out of it. A provider the
-   * user is already signed in to is `available` from the start, and taking that for the finish
-   * reported success as soon as the code appeared: nobody asking for a second account ever got to
-   * type one.
-   */
   createEffect(
     () => {
       const provider = codeLoginProvider();
-      // The phase belongs in here rather than in the callback: a reactive read in an effect
-      // callback is not tracked, so a dialog that reached `waiting` after the status did would
-      // never be told about it.
       if (provider === null || !isWaitingPhase(codeLoginState())) return null;
       return options.agentStatus().providers?.find((row) => row.id === provider) ?? null;
     },
     (row) => {
-      if (!row) return;
+      if (!row || (codeLoginMethod === "code" && codeLoginAccount !== undefined)) return;
       if (row.connectionState === "connecting") {
         codeLoginStarted = true;
         return;
@@ -523,11 +615,20 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
   );
 
   onCleanup(() => {
+    settleRegionChoice?.(null);
     codeLoginGeneration++;
     clearCodeLoginExpiry();
   });
 
   const route = (provider: AgentProviderId) => providerConnectRoute(provider, options.place());
+  const signingIn = (provider: AgentProviderId) =>
+    options.agentStatus().providers?.find((row) => row.id === provider)?.connectionState === "connecting";
+  const codeLoginRuns = (provider: AgentProviderId) =>
+    codeLoginProvider() === provider && codeLoginMethod !== "address";
+  const alternativeMethod = (provider: AgentProviderId): ProviderSignInMethod | null => {
+    const { alternative, addressWhileSigningIn } = route(provider);
+    return addressWhileSigningIn && signingIn(provider) && !codeLoginRuns(provider) ? "address" : alternative;
+  };
 
   return {
     connectKind: (provider) => {
@@ -536,8 +637,9 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       return connect === null ? null : "dialog";
     },
     alternativeKind: (provider) => {
-      const alternative = route(provider).alternative;
-      return alternative === "code" ? "code" : alternative === "relay" ? "address" : null;
+      const alternative = alternativeMethod(provider);
+      if (alternative === "code") return "code";
+      return alternative === "address" || alternative === "relay" ? "address" : null;
     },
     provider: codeLoginProvider,
     state: codeLoginState,
@@ -547,19 +649,23 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       const relay = options.target().accountRelay?.providers.includes(provider);
       void startProviderCodeLogin(provider, relay ? "relay" : "host-page", null, accountId);
     },
-    alternative: (provider, opener) => run(provider, route(provider).alternative, opener ?? null),
+    connectAccountWithCode: (provider, accountId) => void startProviderCodeLogin(provider, "code", null, accountId),
+    alternative: (provider, opener) => run(provider, alternativeMethod(provider), opener ?? null),
+    regionChoice,
+    chooseRegion: (region) => settleRegionChoice?.(region),
     useApp,
     closeUseApp: () => setUseApp(null),
     openAppDownload: options.openAppDownload,
     submit: (code) => void submitProviderCodeLogin(code),
     cancel: cancelProviderCodeLogin,
     openVerificationUrl: options.openVerificationUrl,
-    // No await before `open`: the browser client opens the page in the user's click.
     openRelayPage: () => {
       const open = openRelay();
       return open ? open.relay.open(open.provider) : Promise.reject(new Error(currentText().t("error.mcp.relayEnded")));
     },
     pasteRelayAddress: (address) => {
+      const provider = codeLoginProvider();
+      if (provider && codeLoginState().phase === "address") return pasteBrowserAddress(provider, address);
       const open = openRelay();
       return open
         ? open.relay.paste(open.provider, address)
@@ -568,7 +674,6 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
   };
 }
 
-/** A phase in which the provider can end the sign-in: a code or a page is out, or a code was sent. */
 function isWaitingPhase(state: ProviderCodeLoginState): boolean {
   return (
     state.phase === "waiting" ||
@@ -576,6 +681,7 @@ function isWaitingPhase(state: ProviderCodeLoginState): boolean {
     state.phase === "link" ||
     state.phase === "page" ||
     state.phase === "relay" ||
+    state.phase === "address" ||
     state.phase === "verifying"
   );
 }
@@ -583,15 +689,12 @@ function isWaitingPhase(state: ProviderCodeLoginState): boolean {
 function samePage(shown: McpSignInRelayPage | null, page: McpSignInRelayPage): boolean {
   return (
     shown?.authorizeHost === page.authorizeHost &&
+    shown.url === page.url &&
     shown.listening === page.listening &&
     shown.pasteable === page.pasteable
   );
 }
 
-/**
- * The target whose host page or relay signs the account in, or the target itself for the provider's
- * own sign-in. The provider's own page and relay do not sign an account in, so they go.
- */
 function accountTarget(target: ProviderCodeLoginTarget, accountId: string | null | undefined): ProviderCodeLoginTarget {
   if (accountId === undefined) return target;
   const { hostSignIn: _ownSignIn, relay: _ownRelay, accountSignIn, accountRelay, ...rest } = target;

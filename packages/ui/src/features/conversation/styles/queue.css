@@ -1,8 +1,8 @@
 .agent-queue-panel-list {
-  /* Seven rows, then the list scrolls. */
   max-height: calc(7 * var(--queue-row-height) + 2 * var(--queue-row-gutter));
   overflow-y: auto;
-  padding: var(--queue-row-gutter) var(--queue-row-inset-end) var(--queue-row-gutter) var(--queue-row-inset-start);
+  padding-block: var(--queue-row-gutter);
+  padding-inline: var(--queue-row-inset-start) var(--queue-row-inset-end);
   overscroll-behavior: contain;
 }
 
@@ -48,12 +48,12 @@
   will-change: transform;
 }
 
-/* The fill reaches past the row to the gutter, which the two insets above leave unequal. */
 .agent-queue-item::before {
   position: absolute;
   z-index: 0;
-  inset: 0 calc(var(--queue-row-gutter) - var(--queue-row-inset-end)) 0
-    calc(var(--queue-row-gutter) - var(--queue-row-inset-start));
+  inset-block: 0;
+  inset-inline: calc(var(--queue-row-gutter) - var(--queue-row-inset-start))
+    calc(var(--queue-row-gutter) - var(--queue-row-inset-end));
   border-radius: var(--openbot-radius-md);
   background: transparent;
   content: "";
@@ -144,13 +144,12 @@
 }
 
 .agent-queue-icon svg {
-  width: 15px;
-  height: 15px;
+  width: var(--openbot-icon-md);
+  height: var(--openbot-icon-md);
   fill: none;
   stroke: currentColor;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-width: var(--openbot-icon-stroke);
 }
 
 .agent-queue-attachment {
@@ -183,7 +182,6 @@
   stroke: currentColor;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-width: var(--openbot-icon-stroke);
 }
 
 .agent-queue-message {
@@ -229,6 +227,17 @@
   background: var(--openbot-bg-control-hover);
   color: var(--openbot-text-primary);
   outline: 0;
+}
+
+.agent-queue-steer-reason {
+  display: inline-flex;
+  flex: none;
+  border-radius: var(--openbot-radius-md);
+  outline: 0;
+}
+
+.agent-queue-steer-reason:focus-visible {
+  box-shadow: 0 0 0 2px var(--openbot-border-focus);
 }
 
 .agent-queue-steer:disabled,

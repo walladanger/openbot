@@ -2,12 +2,13 @@ import type { PartialTranslation } from "../../../message";
 import type { messages as source } from "../../en/error/remote";
 
 export const messages = {
-  // Errors from remote servers, WebRTC transport, remote desktop, and the team client.
   "error.remote.desktopSetupClientUpdate": "リモートデスクトップの設定を使うには、クライアントを更新してください。",
   "error.remote.desktopSetupUnavailable": "リモートデスクトップの設定を利用できません。",
   "error.remote.desktopTestUnavailable": "リモートデスクトップのテストを利用できません。",
   "error.remote.controlUnavailable": "リモート操作を利用できません。",
   "error.remote.controlSessionNotFound": "リモート操作のセッションが見つかりません。",
+  "error.remote.controlNotAllowed": "このコンピューターのオーナーは、あなたのロールによる操作を許可していません。",
+  "error.remote.controlDeclined": "このコンピューターの前にいるユーザーがリモート操作を許可しませんでした。",
   "error.remote.testRuntimeUpdate":
     "このテストを実行するには、macOS のリモートデスクトップのランタイムを更新してください。",
   "error.remote.testOtherSessions": "テストを開始する前に、ほかのリモートデスクトップのセッションを終了してください。",
@@ -17,11 +18,25 @@ export const messages = {
   "error.remote.sessionCapacity": "ホストにはすでに 4 つの有効なセッションがあります。",
   "error.remote.linuxNeedsX11":
     "Linux のリモートデスクトップには X11 セッションが必要です。Wayland には対応していません。",
+  "error.remote.macosUpdateRequired":
+    "リモートデスクトップには、ホストに macOS {version} 以降が必要です。ホストの macOS をアップデートしてから、もう一度お試しください。",
   "error.remote.runtimeMissing":
     "Sunshine と Moonlight Web のランタイムがないか、このホストでは対応していません。Mac、Windows x64 または Linux x64 のホストに OpenBot のフルリリースをインストールしてから、OpenBot を再起動してください。",
   "error.remote.testActive": "リモートデスクトップのテストを実行中です。終了してから再試行してください。",
   "error.remote.screenRecordingDenied":
     "ホストが OpenBot に画面の収録を許可していません。ホストで画面収録を許可してから、再試行してください。",
+  "error.remote.windowsSessionDisconnected":
+    "ホストの Windows セッションが切断されているため、共有する画面がありません。ホストの画面で Windows にサインインしてから、再試行してください。",
+  "error.remote.windowsCaptureDenied":
+    "ホストの Windows が OpenBot による画面の記録を許可していません。ホストの画面で Windows のロックを解除し、管理者の確認画面をすべて閉じてから、再試行してください。解決しない場合は、ホストを再起動してください。",
+  "error.remote.macScreenLocked":
+    "Mac がロックされているため、画面を共有できません。Mac の画面でロックを解除してから、再試行してください。",
+  "error.remote.streamTooSlowLowerQuality":
+    "ホストへの接続が遅すぎて画面を表示できません。再試行してください。次の接続では画質を下げます。",
+  "error.remote.streamTooSlow":
+    "ホストへの接続が遅すぎて画面を表示できません。より速いネットワークを使ってから、再試行してください。",
+  "error.remote.noPictureSwitchEncoder":
+    "ホストから画面が送られてきませんでした。再試行してください。次の接続では、より多くのコンピューターで動作するビデオ設定を使います。",
   "error.remote.teamSessionExpired": "チームのセッションの期限が切れました。",
   "error.remote.finishTestBeforeSwitch":
     "ディスプレイを切り替える前に、リモートデスクトップのテストを終了してください。",
@@ -81,19 +96,32 @@ export const messages = {
   "error.remote.ownerOnlyRemove": "このサーバーを削除できるのはオーナーだけです。",
   "error.remote.requestTimeout": "リモートリクエストがタイムアウトしました。",
   "error.remote.requestFailed": "リモートリクエストに失敗しました。",
-  "error.remote.pinnedKeyMissing": "リモートホストに固定されたデバイスキーがありません。",
-  "error.remote.hostDidNotConnect": "WebRTC ホストが接続しませんでした。",
+  "error.remote.hostKeyMissing":
+    "セキュリティキーがないか変更されたため、OpenBot はこのサーバーを確認できません。サーバーの所有者にサーバーの確認を依頼してください。",
+  "error.remote.connectionNotStarted":
+    "OpenBot はこのサーバーへの接続を開始できませんでした。問題が続く場合は、OpenBot を終了してもう一度開いてください。",
+  "error.remote.connectionServiceUnreachable":
+    "このコンピューターから OpenBot の接続サービスに接続できません。インターネット接続を確認してください。OpenBot は自動で再接続します。",
+  "error.remote.deviceConnectionServiceUnreachable":
+    "このデバイスから OpenBot の接続サービスに接続できません。インターネット接続と VPN を確認してください。OpenBot は自動で再接続します。",
+  "error.remote.serverAnswerTimeout": "サーバーが時間内に応答しませんでした。OpenBot は自動で再接続します。",
+  "error.remote.signInConnectionClosed":
+    "サインイン中にサーバーとの接続が切れました。繰り返し起きる場合は、サーバーとこのデバイスの日付と時刻が正しいか確認してください。",
   "error.remote.connectionCancelled": "リモート接続がキャンセルされました。",
-  "error.remote.hostDisconnected": "WebRTC ホストの接続が切れました。",
+  "error.remote.hostDisconnected":
+    "サーバーとの接続が切れました。操作が完了したか確認してから、もう一度お試しください。",
   "error.remote.eventGap": "ホストのイベントのシーケンスに欠落があります。",
   "error.remote.malformedKnownEvent": "ホストが不正な形式の既知のイベントを返しました。",
   "error.remote.fileTransportIsStopped": "WebRTC ファイル転送は停止しています。",
   "error.remote.fileTooLarge": "ファイルが 100 MB を超えています。",
   "error.remote.fileSetTooLarge": "転送中のファイルの合計が 250 MB を超えています。",
+  "error.remote.fileSetBusy":
+    "大きなファイルを同時に転送しすぎています。転送が終わるまで待ってから、再試行してください。",
   "error.remote.fileTransferTimeout": "WebRTC ファイル転送がタイムアウトしました。",
   "error.remote.fileTransferFailed": "WebRTC ファイル転送に失敗しました。",
   "error.remote.fileResumeFailed": "WebRTC ファイル転送を期限までに再開できませんでした。",
   "error.remote.fileTransportStopped": "WebRTC ファイル転送が停止しました。",
+  "error.remote.downloadStopped": "ダウンロードを停止しました。",
   "error.remote.fileResumeExpired": "WebRTC ファイル転送の再開期限が切れました。",
   "error.remote.hostRequestFailed": "ホストがリクエストを完了できませんでした。",
   "error.remote.responseTooLarge": "ホストからの応答が大きすぎるため、このデバイスに送信できません。",
@@ -149,6 +177,7 @@ export const messages = {
   "error.remote.attachmentRejected": "ホストが添付ファイルを拒否しました。",
   "error.remote.attachmentTooLarge": "添付ファイルは 10 MB 以下にしてください。",
   "error.remote.attachmentBusy": "現在の添付ファイルが完了するまでお待ちください。",
+  "error.remote.attachmentChanged": "ファイルが変更されたか、利用できません。もう一度選択してください。",
   "error.remote.uploadTimeout": "添付ファイルのアップロードがタイムアウトしました。",
   "error.remote.hostSessionActive": "ホストにはすでに有効なリモートセッションがあります。",
   "error.remote.tooManyConnections": "有効なリモート接続が多すぎます。",
@@ -156,6 +185,8 @@ export const messages = {
   "error.remote.sessionNotActive": "リモートセッションは有効ではありません。",
   "error.remote.accountSessionEnded": "アカウントのセッションが終了しました。",
   "error.remote.hostOffline": "ホストはオフラインです。",
+  "error.remote.ownerSignedOutHere":
+    "このサーバーはこのコンピューター上にあります。所有者のアカウントがここで OpenBot にサインインしている間だけ動作します。開くには所有者のアカウントでサインインしてください。",
   "error.remote.sessionEnded": "リモートセッションが終了しました。",
   "error.remote.ticketInvalidOrExpired": "リモートチケットが無効か、期限が切れています。",
   "error.remote.signalInvalidMessage": "Signal が無効なメッセージを返しました。",
@@ -178,7 +209,11 @@ export const messages = {
   "error.remote.relayUnavailable": "Signal はこの接続にリレーサーバーを送りませんでした。後でもう一度お試しください。",
   "error.remote.iceFailed":
     "ホストに直接接続できませんでした。ファイアウォール、VPN、プロキシが接続をブロックしている可能性があります。",
+  "error.remote.hostPrivateNetwork":
+    "ホストはプライベートネットワーク（Tailscale または同じ Wi-Fi）のアドレスだけを提示しましたが、このデバイスからは到達できません。このデバイスをそのネットワークに接続してください。ホストが プライベートネットワーク を使用している場合は、ホストで Mobile Connect > デバイスの接続方法 を OpenBot 経由 に設定してください。",
   "error.remote.iceDisconnected": "ホストへの直接接続が切れました。",
+  "error.remote.webrtcBlocked":
+    "このデバイスは OpenBot に必要な接続をブロックしています。ロックダウンモードがオンの場合は、設定 > プライバシーとセキュリティ > ロックダウンモードで OpenBot に対してオフにしてください。",
   "error.remote.directoryUnreachable": "OpenBot は OpenBot サービスに接続できませんでした。接続を確認してください。",
   "error.remote.directoryTimeout": "OpenBot サービスが時間内に応答しませんでした。もう一度お試しください。",
   "error.remote.inviteAlreadyUsed": "この招待はすでに使用されています。新しい招待を依頼してください。",
@@ -190,14 +225,35 @@ export const messages = {
   "error.remote.hostNotRegistered": "このホストは OpenBot サービスに登録されなくなりました。",
   "error.remote.membershipEnded":
     "あなたはこのホストのメンバーではなくなりました。オーナーに新しい招待を依頼してください。",
+  "error.remote.membershipChanged":
+    "同時に別の人がこのメンバーを変更しました。メンバーを再読み込みして、もう一度お試しください。",
   "error.remote.accountSessionInactive": "サインインが無効になりました。もう一度サインインしてください。",
   "error.remote.hostOtherAccount": "このホストは別のアカウントのものです。",
   "error.remote.remoteNotConfigured": "この OpenBot サービスではリモート接続が設定されていません。",
   "error.remote.hostRefused": "ホストがリクエストを拒否しました ({status})。",
   "error.remote.formUnavailable": "このフォームは利用できなくなりました。",
   "error.remote.hostedServerRemoval": "ホスト型サーバーを削除するには「お支払い」を使用してください。",
+  "error.remote.hostRemoved": "所有者がこのサーバーをアカウントから削除しました。",
+  "error.remote.ownerTransferSelf":
+    "このサーバーはすでにあなたのものです。新しい所有者のメールアドレスを入力してください。",
+  "error.remote.ownerTransferHosted": "OpenBot がホストするサーバーは所有者を変更できません。",
+  "error.remote.ownerTransferInvalid":
+    "この所有権の移行は利用できなくなりました。所有者にもう一度送るよう依頼してください。",
   "error.remote.channelsUnsupported": "チャンネルを使うには、このデスクトップサーバーを更新してください。",
   "error.remote.channelDeleteUnsupported": "チャンネルを削除するには、このデスクトップサーバーを更新してください。",
   "error.remote.historyRefreshFailed": "メッセージは送信されましたが、チャット履歴を更新できませんでした。",
   "error.remote.taskHistoryRefreshFailed": "タスクは変更されましたが、チャット履歴を更新できませんでした。",
+  "error.remote.serverNotLoaded": "OpenBot はサーバーを読み込めませんでした。もう一度お試しください。",
+  "error.remote.localServerNotStarted":
+    "このコンピューターのサーバーが起動しませんでした。もう一度お試しください。起動しない場合は、このコンピューターで OpenBot を再起動してください。",
+  "error.remote.restoreConflict":
+    "一部のサーバーファイルが存在しないか、変更されています。OpenBot はサーバーを安全に復元できません。",
+  "error.remote.localServerShared":
+    "別のアカウントがこのローカルワークスペースを使用しています。このアカウントからは削除できません。",
+  "error.remote.localServerCleanupPending":
+    "一部のサーバーファイルを移動できませんでした。次回の起動時に再試行します。",
+  "error.remote.localServerBusy":
+    "このコンピューターのエージェントの処理、ワークフロー、ファイル転送が完了してから、もう一度お試しください。",
+  "error.remote.localServerAccountRemovalFailed":
+    "サーバーはそのコンピュータで削除されましたが、アカウントにはまだ表示されています。アカウントから外すには、もう一度削除してください。",
 } as const satisfies PartialTranslation<typeof source>;

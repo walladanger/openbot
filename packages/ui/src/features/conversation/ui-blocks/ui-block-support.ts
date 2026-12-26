@@ -4,53 +4,100 @@ import {
   type UiBlockState,
   validateUiBlockResponse,
 } from "@openbot/contracts/ui-blocks";
+import type { UiBlockCardProps } from "./UiBlockCard";
 
-/**
- * What every blocking block takes. The components know nothing about IPC: the host owns the stored
- * `state` and hands the answer to `onRespond`.
- */
-export interface UiBlockProps<Spec extends UiBlockSpec> {
+export interface UiBlockProps<Spec extends UiBlockSpec>
+  extends Pick<UiBlockCardProps, "busy" | "error" | "elementRef" | "class" | "onSkip"> {
   spec: Spec;
-  /** Absent means the block is open (`pending`). */
-  state?: UiBlockState | undefined;
-  /** Gets a response that `validateUiBlockResponse` accepted for `spec`. */
-  onRespond: (response: UiBlockResponse) => void;
-  /** The person may not answer, for example a member without the right. */
   disabled?: boolean | undefined;
-  /** An answer is on its way; controls wait for it. */
-  busy?: boolean | undefined;
-  /** Why the last answer did not go through, shown in the open block. */
-  error?: string | undefined;
-  /** Closes the open block without an answer. Without it the block has no skip button. */
-  onSkip?: (() => void) | undefined;
-  class?: string | undefined;
-  elementRef?: ((element: HTMLElement) => void) | undefined;
+  state?: UiBlockState | undefined;
+  onRespond(response: UiBlockResponse): void;
 }
 
-export const PENDING_UI_BLOCK_STATE: UiBlockState = { status: "pending" };
+export const PENDING_UI_BLOCK_STATE: UiBlockState = Object.freeze({ status: "pending" });
 
-export function uiBlockState(props: { state?: UiBlockState | undefined }): UiBlockState {
-  return props.state ?? PENDING_UI_BLOCK_STATE;
+export function uiBlockState({ state }: Pick<UiBlockProps<UiBlockSpec>, "state">) {
+  return state ?? PENDING_UI_BLOCK_STATE;
 }
 
-/** Checks the response against the spec and gives it to the host. False when the spec refuses it. */
 export function sendUiBlockResponse(
   spec: UiBlockSpec,
-  response: UiBlockResponse,
-  onRespond: (response: UiBlockResponse) => void,
-): boolean {
-  const valid = validateUiBlockResponse(spec, response);
-  if (valid === null) return false;
-  onRespond(valid);
-  return true;
+  candidate: UiBlockResponse,
+  accept: UiBlockProps<UiBlockSpec>["onRespond"],
+) {
+  const answer = validateUiBlockResponse(spec, candidate);
+  if (answer) accept(answer);
+  return Boolean(answer);
 }
 
-/** The key letter of the option at `index`: A, B, C... */
-export function optionLetter(index: number): string {
-  return String.fromCharCode(65 + index);
+export function createBlockInteraction(props: UiBlockProps<UiBlockSpec>) {
+  const state = () => uiBlockState(props);
+  const frozen = () => state().status !== "pending";
+  const locked = () => Boolean(props.busy || props.disabled || frozen());
+  function respond(answer: UiBlockResponse, accept = props.onRespond) {
+    return !locked() && sendUiBlockResponse(props.spec, answer, accept);
+  }
+  const card = {
+    get status() {
+      return state().status;
+    },
+    get busy() {
+      return props.busy;
+    },
+    get waiting() {
+      return !props.disabled;
+    },
+    get onSkip() {
+      return props.disabled ? undefined : props.onSkip;
+    },
+    get error() {
+      return props.error;
+    },
+    get elementRef() {
+      return props.elementRef;
+    },
+    get title() {
+      return props.spec.title;
+    },
+    get outcome() {
+      return state().outcome;
+    },
+  };
+  return { card, state, frozen, locked, respond };
 }
 
-/** The option index for a letter key, or -1. */
-export function optionIndexForKey(key: string): number {
-  return key.length === 1 && /^[a-z]$/iu.test(key) ? key.toUpperCase().charCodeAt(0) - 65 : -1;
+const UI_BLOCK_EARLY_POINTER_MS = 500;
+
+export function ignoreEarlyPointerAnswers(element: HTMLElement, pending: () => boolean): void {
+  const shownAt = performance.now();
+  const early = (event: Event): boolean => pending() && event.timeStamp - shownAt < UI_BLOCK_EARLY_POINTER_MS;
+  const ignore = (event: Event): void => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  element.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (early(event)) ignore(event);
+    },
+    { capture: true },
+  );
+  element.addEventListener(
+    "click",
+    (event) => {
+      if (event.detail > 0 && early(event)) ignore(event);
+    },
+    { capture: true },
+  );
+}
+
+const shortcuts = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+export function optionLetter(index: number) {
+  return shortcuts[index] ?? String.fromCharCode("A".charCodeAt(0) + index);
+}
+
+export function optionIndexForKey(key: string) {
+  if (!/^[a-z]$/iu.test(key)) return -1;
+  return shortcuts.indexOf(key.toUpperCase());
 }

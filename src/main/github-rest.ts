@@ -1,7 +1,3 @@
-// The GitHub REST calls of workflows: the changes of GitHub outputs, made as the OpenBot GitHub App's
-// bot, the labels and people that an output can choose, and the newest events of a repository for
-// "Run with last event". The backend keeps the rules; this adapter keeps the tokens and the HTTP.
-
 import type {
   WorkflowGitHubCatalog,
   WorkflowGitHubCloseReason,
@@ -13,14 +9,19 @@ import { WORKFLOW_GITHUB_OPTION_LIMIT } from "@openbot/contracts/ipc";
 import { type DynamicRecord, isDynamicRecord } from "@openbot/contracts/runtime-values";
 import { sourceText } from "@openbot/i18n/source";
 import { redactText } from "@openbot/logging";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { z } from "zod";
-import type {
-  WorkflowGitHubApi,
-  WorkflowGitHubApiFailure,
-  WorkflowGitHubChange,
-  WorkflowGitHubChangeResult,
-  WorkflowGitHubRecentEvent,
+import { type PullCheck, validRepo } from "../backend/follow-ups/sources";
+import type { MessagingAdapterError } from "../backend/messaging/messaging-types";
+import {
+  GITHUB_BODY_LIMIT,
+  type WorkflowGitHubApi,
+  type WorkflowGitHubApiFailure,
+  type WorkflowGitHubChange,
+  type WorkflowGitHubChangeResult,
+  type WorkflowGitHubFile,
+  type WorkflowGitHubFiles,
+  type WorkflowGitHubRecentEvent,
 } from "../backend/workflows/workflow-github-api";
 import { WorkflowStoreError } from "../backend/workflows/workflow-store";
 import { GITHUB_REQUEST_TIMEOUT_MS, type GitHubFetch } from "./github-device-flow";
@@ -28,19 +29,68 @@ import { GitHubOperationError, githubCall } from "./github-effects";
 
 const API = "https://api.github.com";
 const PAGE_SIZE = 100;
-/** The newest items or comments that "Run with last event" reads. */
 const RECENT_LIMIT = 30;
-/** The pull requests whose reviews or checks "Run with last event" reads, one call each. */
 const RECENT_DETAIL_LIMIT = 10;
-/** The longest GitHub message that a failure keeps. */
 const DETAIL_LIMIT = 300;
-/** The `state_reason` that GitHub accepts for each saved close reason. */
 const GITHUB_STATE_REASONS: Record<WorkflowGitHubCloseReason, string> = {
   completed: "completed",
   notPlanned: "not_planned",
 };
 
-/** The tokens for one repository: the user's, and the app's where the user can push. */
+const FILES_BRANCH = "openbot-attachments";
+const FILE_BYTES_LIMIT = 25 * 1024 * 1024;
+const FILES_BYTES_LIMIT = 50 * 1024 * 1024;
+const FILE_TRANSFER_TIMEOUT_MS = 2 * 60 * 1000;
+const FILES_SECTION_LIMIT = GITHUB_BODY_LIMIT / 2;
+const FILE_NAME_LIMIT = 100;
+const FILES_COMMIT_MESSAGE = "Add files for an OpenBot workflow output [skip ci]";
+
+interface FileLink {
+  name: string;
+  url: string;
+  image: boolean;
+}
+
+function branchFileName(name: string, index: number): string {
+  const safe = name
+    .replace(/[^A-Za-z0-9._-]+/gu, "-")
+    .replace(/^[.-]+/u, "")
+    .slice(-FILE_NAME_LIMIT);
+  return `${index + 1}-${safe || "file"}`;
+}
+
+function sourceUrl(file: WorkflowGitHubFile): string | null {
+  try {
+    const url = new URL(file.url);
+    return url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function ownLink(file: WorkflowGitHubFile): FileLink | null {
+  const url = sourceUrl(file);
+  return url ? { name: file.name, url, image: file.contentType.startsWith("image/") } : null;
+}
+
+function filesMarkdown(links: readonly FileLink[]): string {
+  return links
+    .map((link) => {
+      const name = link.name.replace(/[\\[\]\r\n]/gu, (character) => (character.trim() ? `\\${character}` : " "));
+      return `${link.image ? "!" : ""}[${name}](<${link.url}>)`;
+    })
+    .join("\n\n");
+}
+
+function withFiles(body: string, links: readonly FileLink[]): string {
+  let kept = links.length;
+  while (kept > 0 && filesMarkdown(links.slice(0, kept)).length > FILES_SECTION_LIMIT) kept -= 1;
+  const section = filesMarkdown(links.slice(0, kept));
+  if (!section) return body;
+  const room = Math.max(0, GITHUB_BODY_LIMIT - section.length - 2);
+  return [body.slice(0, room).trimEnd(), section].filter(Boolean).join("\n\n").slice(0, GITHUB_BODY_LIMIT);
+}
+
 interface GitHubRepositoryTokens {
   user: string;
   bot: string | null;
@@ -48,8 +98,8 @@ interface GitHubRepositoryTokens {
 
 export interface GitHubRestOptions {
   fetch: GitHubFetch;
-  /** Null while the GitHub connection is not active. */
   tokens: (repository: string) => Effect.Effect<GitHubRepositoryTokens | null, GitHubOperationError>;
+  download?: (url: string, maxBytes: number) => Effect.Effect<Uint8Array, MessagingAdapterError>;
 }
 
 const createdSchema = z.object({ id: z.number(), html_url: z.string().nullish() });
@@ -57,10 +107,12 @@ const issueSchema = z.object({ number: z.number(), html_url: z.string().nullish(
 const labelsSchema = z.array(z.object({ name: z.string().min(1), color: z.string() }));
 const assigneesSchema = z.array(z.object({ login: z.string().min(1) }));
 const messageSchema = z.object({ message: z.string() });
+const shaSchema = z.object({ sha: z.string().min(1) });
+const refSchema = z.object({ object: shaSchema });
+const commitSchema = z.object({ sha: z.string().min(1), tree: shaSchema });
 
 type Failure = WorkflowGitHubApiFailure;
 
-/** When the comment or the item of a recent event was made, as GitHub's ISO time. */
 function createdAt(candidate: WorkflowGitHubRecentEvent): string {
   const subject = candidate.body.comment ?? candidate.body.issue ?? candidate.body.pull_request;
   return isDynamicRecord(subject) && typeof subject.created_at === "string" ? subject.created_at : "";
@@ -68,7 +120,6 @@ function createdAt(candidate: WorkflowGitHubRecentEvent): string {
 
 const failure = (code: Failure["code"], message: string): Failure => ({ code, message });
 
-/** A response that is not a success, as the step shows it. GitHub's own words go through redaction. */
 function httpFailure(status: number, body: unknown, rateLimited: boolean): Failure {
   const parsed = messageSchema.safeParse(body);
   const message = parsed.success ? redactText(parsed.data.message).slice(0, DETAIL_LIMIT) : `HTTP ${status}`;
@@ -78,16 +129,15 @@ function httpFailure(status: number, body: unknown, rateLimited: boolean): Failu
     return failure("noWrite", sourceText("error.workflow.githubNoWrite"));
   }
   if (status === 404 || status === 410) return failure("noAccess", sourceText("error.workflow.githubNoAccess"));
-  // A server error can come after GitHub made the change.
   if (status >= 500) return failure("unreachable", sourceText("error.workflow.githubUnreachable"));
   return failure("invalid", sourceText("error.workflow.githubRefused", { detail: message }));
 }
 
-/** The workflow calls to GitHub, over `fetch`, with the connector's tokens. */
-export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi {
+export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi & {
+  checkPull(repository: string, number: number): Effect.Effect<PullCheck, Failure>;
+} {
   const tokens = (repository: string) =>
     options.tokens(repository).pipe(
-      // Nothing went to GitHub, so the step can say so plainly.
       Effect.mapError(() => failure("notSent", sourceText("error.workflow.githubUnreachable"))),
       Effect.flatMap((found) =>
         found
@@ -96,18 +146,18 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
       ),
     );
 
-  /** One call. Answers the parsed body, or null for an empty one. */
   const call = Effect.fn("GitHubRest.call")(function* (
     token: string,
     method: string,
     path: string,
     body?: DynamicRecord,
     allowed: readonly number[] = [],
+    timeoutMs = GITHUB_REQUEST_TIMEOUT_MS,
   ): Effect.fn.Return<unknown, Failure> {
     const response = yield* githubCall((signal) =>
       options.fetch(`${API}${path}`, {
         method,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS)]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
         headers: {
           Accept: "application/vnd.github+json",
           Authorization: `Bearer ${token}`,
@@ -142,11 +192,97 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
         Effect.fail(failure("unreachable", sourceText("error.workflow.githubUnreachable")));
   };
 
+  const copyFiles = Effect.fn("GitHubRest.copyFiles")(function* (
+    token: string,
+    repository: string,
+    files: WorkflowGitHubFiles,
+  ): Effect.fn.Return<FileLink[], Failure> {
+    const repo = `/repos/${repository}`;
+    const own = files.files.map(ownLink);
+    const download = options.download;
+    if (!download) return own.filter((link) => link !== null);
+    const copied = new Map<number, string>();
+    const entries: { path: string; mode: "100644"; type: "blob"; sha: string }[] = [];
+    let total = 0;
+    for (const [index, file] of files.files.entries()) {
+      const room = Math.min(FILE_BYTES_LIMIT, FILES_BYTES_LIMIT - total);
+      if (file.size > room || !own[index]) continue;
+      const bytes = yield* download(file.url, room).pipe(Effect.timeout(FILE_TRANSFER_TIMEOUT_MS), Effect.option);
+      if (Option.isNone(bytes) || bytes.value.byteLength === 0 || bytes.value.byteLength > room) continue;
+      const blob = yield* call(
+        token,
+        "POST",
+        `${repo}/git/blobs`,
+        { content: Buffer.from(bytes.value).toString("base64"), encoding: "base64" },
+        [],
+        FILE_TRANSFER_TIMEOUT_MS,
+      ).pipe(
+        Effect.flatMap((answer) => parse(shaSchema, answer)),
+        Effect.option,
+      );
+      if (Option.isNone(blob)) continue;
+      total += bytes.value.byteLength;
+      const path = `${files.folder}/${branchFileName(file.name, index)}`;
+      entries.push({ path, mode: "100644", type: "blob", sha: blob.value.sha });
+      copied.set(index, path);
+    }
+    if (entries.length === 0) return own.filter((link) => link !== null);
+    let commit: string | null = null;
+    for (let attempt = 0; attempt < 2 && !commit; attempt += 1) {
+      const head = refSchema.safeParse(
+        yield* call(token, "GET", `${repo}/git/ref/heads/${FILES_BRANCH}`, undefined, [404]),
+      );
+      const parent = head.success ? head.data.object.sha : null;
+      const base = parent
+        ? yield* call(token, "GET", `${repo}/git/commits/${parent}`).pipe(
+            Effect.flatMap((answer) => parse(commitSchema, answer)),
+          )
+        : null;
+      const tree = yield* call(token, "POST", `${repo}/git/trees`, {
+        ...(base ? { base_tree: base.tree.sha } : {}),
+        tree: entries,
+      }).pipe(Effect.flatMap((answer) => parse(shaSchema, answer)));
+      const made = yield* call(token, "POST", `${repo}/git/commits`, {
+        message: FILES_COMMIT_MESSAGE,
+        tree: tree.sha,
+        parents: parent ? [parent] : [],
+      }).pipe(Effect.flatMap((answer) => parse(shaSchema, answer)));
+      const moved = parent
+        ? yield* call(token, "PATCH", `${repo}/git/refs/heads/${FILES_BRANCH}`, { sha: made.sha, force: false }, [422])
+        : yield* call(token, "POST", `${repo}/git/refs`, { ref: `refs/heads/${FILES_BRANCH}`, sha: made.sha }, [422]);
+      if (refSchema.safeParse(moved).success) commit = made.sha;
+    }
+    if (!commit) return own.filter((link) => link !== null);
+    return own.flatMap((link, index) => {
+      if (!link) return [];
+      const path = copied.get(index);
+      if (!path) return [link];
+      const encoded = path.split("/").map(encodeURIComponent).join("/");
+      return [{ ...link, url: `https://github.com/${repository}/blob/${commit}/${encoded}?raw=true` }];
+    });
+  });
+
+  const attachFiles = (change: WorkflowGitHubChange): Effect.Effect<WorkflowGitHubChange> => {
+    const files = change.files;
+    if (!files) return Effect.succeed(change);
+    const links =
+      files.files.length === 0
+        ? Effect.succeed<FileLink[]>([])
+        : tokens(change.repository).pipe(
+            Effect.flatMap((found) =>
+              found.bot
+                ? copyFiles(found.bot, change.repository, files)
+                : Effect.fail(failure("noWrite", sourceText("error.workflow.githubNoWrite"))),
+            ),
+            Effect.catch(() => Effect.succeed(files.files.flatMap((file) => ownLink(file) ?? []))),
+          );
+    return links.pipe(Effect.map((found) => ({ ...change, body: withFiles(change.body, found), files: null })));
+  };
+
   const change = Effect.fn("GitHubRest.change")(function* (
     change: WorkflowGitHubChange,
   ): Effect.fn.Return<WorkflowGitHubChangeResult, Failure> {
     const found = yield* tokens(change.repository);
-    // A change is the app's, so GitHub shows it as the app and the loop guard knows its events.
     if (!found.bot) return yield* Effect.fail(failure("noWrite", sourceText("error.workflow.githubNoWrite")));
     const token = found.bot;
     const repo = `/repos/${change.repository}`;
@@ -165,7 +301,6 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
         yield* call(token, "POST", `${item}/labels`, { labels: change.labels });
         return done();
       case "label.remove":
-        // A label that the item does not have is removed already.
         for (const label of change.labels)
           yield* call(token, "DELETE", `${item}/labels/${encodeURIComponent(label)}`, undefined, [404]);
         return done();
@@ -208,7 +343,6 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
     }
   });
 
-  /** Every page of a list, up to the option limit. */
   const pages = Effect.fn("GitHubRest.pages")(function* <T>(
     token: string,
     path: string,
@@ -248,7 +382,6 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
     const repo = `/repos/${repository}`;
     const list = (path: string, query: string) =>
       call(token, "GET", `${repo}/${path}?per_page=${RECENT_LIMIT}&${query}`).pipe(Effect.map(records));
-    // The REST answers are close to the App's bodies: the item is the subject, and its author the sender.
     const shape = (name: string, action: string, subject: DynamicRecord, extra: DynamicRecord = {}) => {
       const pullRequest = name === "pull_request" || name === "pull_request_review";
       return {
@@ -306,7 +439,6 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
         for (const pull of pulls) {
           const reviews = records(yield* call(token, "GET", `${repo}/pulls/${String(pull.number)}/reviews`));
           const review = reviews.at(-1);
-          // The reviewer is the sender of a review.
           if (review) found.push(shape("pull_request_review", "submitted", pull, { review, sender: review.user }));
         }
         return found;
@@ -361,7 +493,6 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
           });
         }
         if (event === "comment") return found;
-        // A mention is also in the text of a new issue or pull request.
         const opened = (yield* list("issues", "state=all&sort=created&direction=desc")).map((item) =>
           shape(kindOf(item), "opened", item),
         );
@@ -370,16 +501,52 @@ export function createGitHubRest(options: GitHubRestOptions): WorkflowGitHubApi 
     }
   });
 
-  return { change, options: repositoryOptions, recentEvents };
+  const checkPull = Effect.fn("GitHubRest.checkPull")(function* (
+    repository: string,
+    number: number,
+  ): Effect.fn.Return<PullCheck, Failure> {
+    if (!validRepo(repository) || !Number.isSafeInteger(number) || number < 1)
+      return yield* Effect.fail(failure("unreachable", sourceText("error.workflow.githubUnreachable")));
+    const found = yield* tokens(repository);
+    const token = found.bot ?? found.user;
+    const repo = `/repos/${repository}`;
+    const pull = yield* parse(
+      z.object({ state: z.enum(["open", "closed"]), head: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/i) }) }),
+      yield* call(token, "GET", `${repo}/pulls/${number}`),
+    );
+    if (pull.state === "closed") return { kind: "closed" };
+    const { sha } = pull.head;
+    const suites = yield* parse(
+      z.object({
+        total_count: z.number(),
+        check_suites: z.array(
+          z.object({ status: z.string(), conclusion: z.string().nullable(), head_sha: z.string() }),
+        ),
+      }),
+      yield* call(token, "GET", `${repo}/commits/${sha}/check-suites?per_page=100`),
+    );
+    const current = suites.check_suites.filter((suite) => suite.head_sha === sha && suite.status === "completed");
+    if (
+      current.some(
+        (suite) =>
+          suite.conclusion && ["failure", "timed_out", "action_required", "startup_failure"].includes(suite.conclusion),
+      )
+    )
+      return { kind: "failed", sha };
+    if (
+      !current.length ||
+      current.length !== suites.total_count ||
+      !current.every((suite) => suite.conclusion && ["success", "skipped", "neutral"].includes(suite.conclusion))
+    )
+      return { kind: "pending" };
+    return { kind: "clear" };
+  });
+
+  return { attachFiles, change, options: repositoryOptions, recentEvents, checkPull };
 }
 
-/**
- * What the workflow editor offers from this host's GitHub connection: the repositories, and the labels
- * and people of one of them. Only an owner or admin reads it, as it shows what the sign-in reaches.
- */
 export interface WorkflowGitHubDirectory {
   catalog(): Effect.Effect<WorkflowGitHubCatalog, GitHubOperationError>;
-  /** A GitHub failure is a refusal of the workflow store, with the failure's message for the user. */
   options(repository: string): Effect.Effect<WorkflowGitHubRepositoryOptions, GitHubOperationError>;
 }
 

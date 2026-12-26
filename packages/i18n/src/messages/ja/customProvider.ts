@@ -7,7 +7,6 @@ export const messages = {
     "このサーバーにエージェントをインストールします。ランタイムを削除しても、エージェントの設定、認証情報、会話は残ります。",
   "customProvider.registry.search": "レジストリを検索",
   "customProvider.registry.empty": "この検索に一致するエージェントはありません。",
-  "customProvider.registry.agentId": "カスタムエージェント ID",
   "customProvider.registry.install": "インストール",
   "customProvider.registry.update": "アップデート",
   "customProvider.registry.remove": "ランタイムを削除",
@@ -32,11 +31,11 @@ export const messages = {
   "customProvider.error.modelsLimit": "追加できるモデルは {max} 個までです。",
   "customProvider.error.modelIdRequired": "モデル ID を入力してください。",
   "customProvider.error.modelIdDuplicate": "このプロバイダーにはすでに {id} があります。",
-  "customProvider.error.modelIdInvalid":
-    "このモデル ID は使えません。スペース、引用符、その他の記号を削除してください。",
+  "customProvider.error.modelIdInvalid": "このモデル ID は使えません。引用符やその他の記号を削除してください。",
   "customProvider.error.contextWindowInvalid": "{min} から {max} までの整数のトークン数を入力してください。",
   "customProvider.error.maxOutputInvalid": "{min} から {max} までの整数のトークン数を入力してください。",
   "customProvider.error.maxOutputNeedsWindow": "最大出力にはコンテキストウィンドウが必要です。",
+  "customProvider.error.maxOutputAboveWindow": "最大出力はコンテキストウィンドウより小さくしてください。",
   "customProvider.error.headerNameRequired": "ヘッダー名を入力してください。",
   "customProvider.error.headerNameInvalid": "有効な HTTP ヘッダー名を使ってください。",
   "customProvider.error.headerDuplicate": "このプロバイダーはすでに {name} を設定しています。",
@@ -76,12 +75,25 @@ export const messages = {
   "customProvider.field.apiKeyKeptHint": "キーは保存済みです。そのまま使う場合は、空のままにしてください。",
   "customProvider.models": "モデル",
   "customProvider.model.id": "モデル {number} の ID",
+  "customProvider.model.idColumn": "モデル ID",
   "customProvider.model.name": "モデル {number} の表示名",
   "customProvider.model.namePlaceholder": "表示名",
   "customProvider.model.contextWindow": "モデル {number} のコンテキストウィンドウ",
   "customProvider.model.contextWindowPlaceholder": "トークン",
+  "customProvider.model.contextWindowColumn": "コンテキスト長",
   "customProvider.model.maxOutput": "モデル {number} の最大出力",
   "customProvider.model.maxOutputPlaceholder": "トークン",
+  "customProvider.model.maxOutputColumn": "最大出力",
+  "customProvider.model.efforts": "モデル {number} の推論の強さ",
+  "customProvider.model.effortsLabel": "推論の強さ",
+  "customProvider.model.effortsDefault": "デフォルト",
+  "customProvider.model.effortsNone": "推論なし",
+  "customProvider.model.inputs": "モデル {number} の入力",
+  "customProvider.model.inputsLabel": "入力",
+  "customProvider.model.inputImage": "画像",
+  "customProvider.model.inputPdf": "PDF",
+  "customProvider.model.inputsNone": "テキストのみ",
+  "customProvider.model.foundValuesHint": "一部の値はエンドポイントから取得しました。変更できます。",
   "customProvider.model.remove": "モデル {number} を削除",
   "customProvider.model.add": "モデルを追加",
   "customProvider.headers": "ヘッダー",
@@ -99,7 +111,16 @@ export const messages = {
     other: "エンドポイントに {count} 個のモデルがあります。追加するモデルを選んでください。",
   },
   "customProvider.discovery.empty": "エンドポイントにモデルがありません。モデル ID を自分で追加してください。",
-  "customProvider.discovery.label": "エンドポイントにあるモデル",
+  "customProvider.discovery.choose": "モデルを選択",
+  "customProvider.discovery.search": "モデルを検索",
+  "customProvider.discovery.selectAll": "すべて選択",
+  "customProvider.discovery.deselectAll": "選択を解除",
+  "customProvider.discovery.noMatch": "検索に一致するモデルはありません。",
+  "customProvider.discovery.unlisted": {
+    other: "{count} 個のモデルがこのリストにありません: {names}。",
+  },
+  "customProvider.discovery.unlistedMore": { other: "ほか {count} 個" },
+  "customProvider.discovery.removeUnlisted": { other: "{count} 個のモデルを削除" },
 
   "customProvider.preset.title": "プロバイダーまたはエージェントを追加",
   "customProvider.preset.description":
@@ -120,6 +141,7 @@ export const messages = {
   "customProvider.probe.running": { other: "実行中 · モデル {count} 個" },
 
   "customProvider.detected.title": "このコンピューターで見つかったもの",
+  "customProvider.detected.titleServer": "サーバーで見つかったもの",
   "customProvider.detected.scanning": "ローカルのモデルとエージェントを探しています。",
   "customProvider.detected.scanAgain": "再スキャン",
   "customProvider.detected.empty": "OpenBot はローカルのモデルサーバーも ACP エージェントも見つけられませんでした。",
@@ -140,6 +162,8 @@ export const messages = {
   "customProvider.detection.enabled": "ローカルのモデルとエージェントを探す",
   "customProvider.detection.enabledDescription":
     "OpenBot は Ollama と LM Studio のデフォルトのアドレスを確認し、PATH にある既知の ACP エージェントを探します。",
+  "customProvider.detection.enabledDescriptionServer":
+    "サーバーは Ollama と LM Studio のデフォルトのアドレスを確認し、サーバーの PATH にある既知の ACP エージェントを探します。",
   "customProvider.detection.addresses": "その他のモデルサーバーのアドレス",
   "customProvider.detection.address.label": "アドレス {number}",
   "customProvider.detection.address.remove": "アドレス {number} を削除",
@@ -160,6 +184,7 @@ export const messages = {
   "customProvider.acp.agentIdHint": "小文字の英字、数字、ハイフン。あとから変更できません。",
   "customProvider.acp.command": "コマンド",
   "customProvider.acp.commandHint": "起動するプログラムです。OpenBot は PATH からこれを探します。",
+  "customProvider.acp.commandHintServer": "起動するプログラムです。サーバーは自身の PATH からこれを探します。",
   "customProvider.acp.args": "引数",
   "customProvider.acp.argsHint": "引数はスペースで区切ってください。スペースを含む引数は引用符で囲んでください。",
   "customProvider.acp.usagePrompt": "使用量コマンド",
@@ -184,6 +209,9 @@ export const messages = {
   "customProvider.acp.trustTitle": "このコマンドはこのコンピューターで実行されます",
   "customProvider.acp.trustDescription":
     "OpenBot はあなたのユーザーアカウントでこれを起動します。エージェントはファイルの読み取りと変更、コマンドの実行ができます。信頼できるエージェントだけを追加してください。",
+  "customProvider.acp.hostTrustTitle": "このコマンドはサーバーで実行されます",
+  "customProvider.acp.hostTrustDescription":
+    "OpenBot はサーバーのユーザーアカウントでこれを起動します。エージェントはサーバー上のファイルの読み取りと変更、コマンドの実行ができます。信頼できるエージェントだけを追加してください。",
   "customProvider.acp.submit": "エージェントを追加",
   "customProvider.acp.editTitle": "カスタム ACP エージェントを編集",
   "customProvider.acp.submitEdit": "エージェントを保存",
@@ -201,6 +229,7 @@ export const messages = {
 
   "customProvider.agents.title": "カスタムエージェント",
   "customProvider.agents.description": "OpenBot がこのコンピューターで起動する ACP エージェントです。",
+  "customProvider.agents.hostDescription": "OpenBot がサーバーのコンピューターで起動する ACP エージェントです。",
   "customProvider.agents.empty": "カスタムエージェントはまだありません。",
   "customProvider.agents.add": "エージェントを追加",
   "customProvider.agents.restart": "エージェントを再起動",
@@ -234,4 +263,10 @@ export const messages = {
   "customProvider.list.confirmTitle": "{name} を削除しますか？",
   "customProvider.list.confirmDescription":
     "API キーは破棄され、モデルは選択肢から消えます。それを使っているエージェントはデフォルトのモデルに戻ります。",
+  "customProvider.unreadable.unnamed": "名前のないエンドポイント",
+  "customProvider.unreadable.summary": "読み取れません: {names}",
+  "customProvider.unreadable.description":
+    "OpenBot はこの保存済みエンドポイントを読み取れないため、エージェントはそのモデルを使用できません。削除してから、もう一度追加してください。",
+  "customProvider.unreadable.confirmDescription":
+    "保存されたアドレス、モデル、API キーが削除されます。この操作は取り消せません。",
 } as const satisfies PartialTranslation<typeof source>;

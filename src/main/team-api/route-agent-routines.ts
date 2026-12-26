@@ -1,9 +1,5 @@
-// One agent's routines: the standing instructions that run on a schedule.
-//
-// The bodies are parsed by the same `parseCreateRoutine` / `parseUpdateRoutine` the IPC handlers
-// use, so a routine created over the Team API cannot differ from one created in the app.
-
 import { isReleasedRoutineSchedule } from "@openbot/contracts/ipc";
+import { ROUTINE_CARDS_CAPABILITY } from "@openbot/contracts/team-protocol/routine-cards-v1";
 import { sourceText } from "@openbot/i18n/source";
 import { runCauseEffect } from "../../backend/effect-boundary";
 import { parseCreateRoutine, parseListRoutineRuns, parseUpdateRoutine } from "../ipc/agent-inputs";
@@ -34,7 +30,10 @@ export async function routeAgentRoutines(
       const body = await readJson(request);
       const input = parseCreateRoutine({ ...body, agentId });
       requireReleasedSchedule(input.schedule);
-      return json(201, agents.createRoutine(input));
+      return json(
+        201,
+        agents.createRoutine(input, context.capabilities.has(ROUTINE_CARDS_CAPABILITY) ? {} : { legacyChat: true }),
+      );
     }
   }
   const routineMatch = action.match(/^routines\/([^/]+)(?:\/(test|runs))?$/);
@@ -48,7 +47,15 @@ export async function routeAgentRoutines(
       }
       const input = parseUpdateRoutine({ ...body, agentId, routineId });
       requireReleasedSchedule(input.schedule);
-      return json(200, agents.updateRoutine(input));
+      return json(
+        200,
+        agents.updateRoutine(
+          input,
+          input.runIn === "chat" && !context.capabilities.has(ROUTINE_CARDS_CAPABILITY)
+            ? { legacyChat: true }
+            : undefined,
+        ),
+      );
     }
     if (method === "DELETE" && !routineAction) {
       await runCauseEffect(agents.deleteRoutine({ agentId, routineId }));
@@ -67,7 +74,6 @@ export async function routeAgentRoutines(
   return "unmatched";
 }
 
-/** A `once` routine stays on this computer: the released routine codecs reject its schedule. */
-function isReleasedRoutine(routine: { trigger: { schedule: unknown } }): boolean {
+export function isReleasedRoutine(routine: { trigger: { schedule: unknown } }): boolean {
   return isReleasedRoutineSchedule(routine.trigger.schedule);
 }

@@ -1,11 +1,15 @@
 import { defineMessages } from "../../message";
 
-/**
- * Short words with no context of their own: a button or a menu item that means the same thing on
- * every screen. A word whose translation can change with the screen gets a key in that screen's
- * area instead, even when the English is the same.
- */
 export const messages = defineMessages("common", {
+  "common.statusMessages.title": "Status messages",
+  "common.statusMessages.working": "Working",
+  "common.statusMessages.queued": "Waiting",
+  "common.statusMessages.busy": "Queue full",
+  "common.statusMessages.delegated": "Assigned to a teammate",
+  "common.statusMessages.stopped": "Stopped",
+  "common.statusMessages.failed": "Failed",
+  "common.statusMessages.noAnswer": "No written answer",
+  "common.statusMessages.hint": "Leave a field empty to use the default message.",
   "common.cancel": "Cancel",
   "common.save": "Save",
   "common.close": "Close",
@@ -14,6 +18,9 @@ export const messages = defineMessages("common", {
   "common.edit": "Edit",
   "common.rename": "Rename",
   "common.retry": "Retry",
+  "common.refresh": "Refresh",
+  "common.refreshed": "Refreshed",
+  "common.refreshFailed": "Refresh failed",
   "common.copy": "Copy",
   "common.copied": "Copied",
   "common.done": "Done",
@@ -31,4 +38,8 @@ export const messages = defineMessages("common", {
   "common.download": "Download",
   "common.removing": "Removing…",
   "common.sending": "Sending…",
+  "common.scrollLeft": "Scroll left",
+  "common.scrollRight": "Scroll right",
+  "common.scrollUp": "Scroll up",
+  "common.scrollDown": "Scroll down",
 });

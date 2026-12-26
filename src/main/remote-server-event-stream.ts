@@ -1,30 +1,3 @@
-import type { HostRestartEvent } from "@openbot/contracts/team-protocol/host-update-v1";
-import type { MachineAlertEvent } from "@openbot/contracts/team-protocol/machine-resources-v1";
-import { optionalTeamEvent, optionalTeamEventToCurrent } from "@openbot/contracts/team-protocol/optional-events";
-import { decodeTeamProtocolV8BaseCurrentEvent } from "@openbot/contracts/team-protocol/v8-base-adapter";
-import { Effect, Exit, Result, Scope } from "effect";
-import { RemoteWorkflowError, remoteDecode } from "./remote-service-effects";
-// The live event channel for HTTPS servers, and the reconnect policy both transports share.
-//
-// This is the only part of the remote-server family that owns a clock. Everything it does -- the
-// exponential backoff with jitter, the thirty seconds of health that forgive the backoff, the pause
-// that stops retrying credentials the host already rejected, and the abort/generation races between
-// a socket that is closing and a connect that is still negotiating -- is timing, and timing is why
-// it lives alone. It was moved here verbatim: a rewrite of any of it is a separate change with its
-// own reasoning, not a tidy-up.
-//
-// It depends on exactly what `RemoteEventStreamOptions` lists: a server directory, a compatibility
-// source, a connection registry, an agent-state refresher, an optional live transport, and six
-// callbacks that hand facts back rather than writing anywhere. If that interface grows beyond these
-// items, the state machine has absorbed the manager again -- that is the signal to stop and split,
-// not to add a seventh dependency.
-//
-// Two things it deliberately does not do. It never writes persisted state: a `team-identity` event
-// is reported through `onServerIdentity` and the manager decides to store it, which is what keeps
-// the socket layer out of `servers.json`. And it never classifies a failure: it hands the error to
-// the registry, which owns the single error-to-issue table, and hears back through
-// `suspendReconnect` when retrying is pointless.
-
 import type {
   AgentEvent,
   DirectMessageRealtimeEvent,
@@ -36,37 +9,77 @@ import type {
 import { decodeRecord } from "@openbot/contracts/ipc-decoding";
 import { isString } from "@openbot/contracts/runtime-values";
 import { TEAM_API_ROUTES } from "@openbot/contracts/team-api-routes";
-import { type TeamCurrentCapability, teamCapabilitiesForProtocol } from "@openbot/contracts/team-protocol/current";
+import { addAttachmentDimensions } from "@openbot/contracts/team-protocol/attachment-dimensions-v1";
+import type { ClientComputerEvent } from "@openbot/contracts/team-protocol/client-computer-v1";
+import {
+  supportsTeamCapability,
+  type TeamCurrentCapability,
+  teamCapabilitiesForProtocol,
+} from "@openbot/contracts/team-protocol/current";
+import type { GeminiLiveVoiceEvent } from "@openbot/contracts/team-protocol/gemini-live-voice-v1";
+import type { HostAppearanceEvent } from "@openbot/contracts/team-protocol/host-appearance-v1";
+import type { HostRestartEvent } from "@openbot/contracts/team-protocol/host-update-v1";
+import type { LiveVoiceEvent } from "@openbot/contracts/team-protocol/live-voice-v1";
+import type { MachineAlertEvent } from "@openbot/contracts/team-protocol/machine-resources-v1";
+import { optionalTeamEvent, optionalTeamEventToCurrent } from "@openbot/contracts/team-protocol/optional-events";
+import {
+  addPromptCloseReasons,
+  TEAM_PROMPT_CLOSE_REASON_CAPABILITY,
+} from "@openbot/contracts/team-protocol/prompt-close-reason-v1";
+import {
+  addPromptQuestionDetails,
+  TEAM_PROMPT_DETAIL_CAPABILITY,
+} from "@openbot/contracts/team-protocol/prompt-detail-v1";
+import { supportsQueueWelcome, withQueueEventWelcome } from "@openbot/contracts/team-protocol/queue-welcome-v1";
+import { addReplySteps, TEAM_REPLY_STEPS_CAPABILITY } from "@openbot/contracts/team-protocol/reply-steps-v1";
+import { addSkillSuggestionNames, SKILL_LEARNING_CAPABILITY } from "@openbot/contracts/team-protocol/skill-learning-v1";
+import {
+  decodeSyncServerMessage,
+  SYNC_CAPABILITY,
+  type SyncClientMessage,
+  type SyncServerMessage,
+} from "@openbot/contracts/team-protocol/sync-v1";
+import {
+  addUiBlockAdminActions,
+  TEAM_UI_BLOCK_ADMIN_ACTIONS_CAPABILITY,
+} from "@openbot/contracts/team-protocol/ui-block-admin-actions-v1";
 import { TEAM_PROTOCOL_V1_WEBSOCKET } from "@openbot/contracts/team-protocol/v1";
 import {
   encodeTeamProtocolV1CurrentClientEvent,
   type TeamProtocolV1CurrentClientEvent,
 } from "@openbot/contracts/team-protocol/v1-adapter";
+import { decodeTeamProtocolV8BaseCurrentEvent } from "@openbot/contracts/team-protocol/v8-base-adapter";
+import { addVoiceRecordings } from "@openbot/contracts/team-protocol/voice-message-audio-v1";
+import type { WorkflowSpotControl } from "@openbot/contracts/team-protocol/workflow-presence-v1";
 import { sourceText } from "@openbot/i18n/source";
+import { REMOTE_WAKE_PROBE_TIMEOUT_MS } from "@openbot/team-client/remote-recovery";
 import { referenceFrom } from "@openbot/user-errors";
+import { Effect, Exit, Result, Scope } from "effect";
 import { RemoteProtocolError, RemoteRequestError } from "./remote-server-errors";
 import { requestJson } from "./remote-server-http";
 import type { RemoteServerDirectory, StoredRemoteServerView } from "./remote-server-store";
+import { RemoteWorkflowError, remoteDecode } from "./remote-service-effects";
 
-const REMOTE_EVENT_RECONNECT_BASE_MS = 1_000;
-const REMOTE_EVENT_RECONNECT_MAX_MS = 60_000;
+const REMOTE_EVENT_RECONNECT_BASE_MS = 500;
+const REMOTE_EVENT_LIVE_DROP_RETRY_MIN_MS = 50;
+const REMOTE_EVENT_LIVE_DROP_RETRY_SPREAD_MS = 100;
+const REMOTE_EVENT_RECONNECT_MAX_MS = 5 * 60_000;
+const REMOTE_HOST_OFFLINE_FOCUS_RETRY_MS = 60_000;
 const REMOTE_EVENT_RECONNECT_JITTER = 0.2;
-// Signal said the host is not connected. The account directory keeps hosts that went away for good,
-// so a one-minute retry ran all day against them, and each retry spent a Signal ticket. An offline
-// host retries each five minutes while an app window has focus, and each fifteen minutes without
-// focus. Focus and a manual retry still retry at once.
+const REMOTE_EVENT_RECONNECT_FLOOR_MS = Math.round(
+  REMOTE_EVENT_RECONNECT_BASE_MS * (1 - REMOTE_EVENT_RECONNECT_JITTER),
+);
 const REMOTE_HOST_OFFLINE_RETRY_MS = 5 * 60_000;
 const REMOTE_HOST_OFFLINE_UNFOCUSED_RETRY_MS = 15 * 60_000;
-// A hosted server that starts after a wake request comes online in about a minute. It retries at
-// this delay, not with the backoff, so the user does not wait for a long delay after the start.
+const REMOTE_HOST_RECENTLY_ONLINE_MS = 10 * 60_000;
 const HOSTED_SERVER_START_RETRY_MS = 5_000;
 const REMOTE_EVENT_HEALTHY_MS = 30_000;
 const REMOTE_EVENT_PAYLOAD_LIMIT = 1024 * 1024;
+const SNAPSHOT_REQUEST_WINDOW_MS = 10_000;
 const REMOTE_EVENT_INITIAL_BUFFER_LIMIT = 1_000;
 const REMOTE_EVENT_PROTOCOL = "openbot-events";
 const REMOTE_EVENT_SNAPSHOT_PROTOCOL = "openbot-events-v2";
 
-// What the stream needs of the request client: the negotiated range, and the headers that carry it.
 export interface RemoteEventCompatibilitySource {
   ensureCompatibility(
     server: StoredRemoteServerView,
@@ -80,7 +93,6 @@ export interface RemoteEventCompatibilitySource {
   };
 }
 
-// Reporting only. The stream records what happened and never decides what it means.
 export interface RemoteEventConnectionSink {
   markConnected(serverId: string): void;
   setState(serverId: string, state: ServerSummary["state"]): void;
@@ -95,10 +107,11 @@ export interface RemoteEventAgentState {
   forward(serverId: string, event: AgentEvent, bufferedLive?: boolean): Effect.Effect<void, RemoteWorkflowError>;
 }
 
-// The WebRTC half of the same channel. Hosts on that transport have no socket of their own, so the
-// stream only starts them and asks for snapshots; their events arrive through the manager.
 export interface RemoteEventLiveTransport {
   connect(hostId: string): Effect.Effect<void, RemoteWorkflowError>;
+  retry(hostId: string, probeTimeoutMs?: number): Effect.Effect<void, RemoteWorkflowError>;
+  isConnected(hostId: string): boolean;
+  isWaitingForHost(hostId: string): boolean;
   requestRuntimeSnapshot(hostId: string): Effect.Effect<void, RemoteWorkflowError>;
 }
 
@@ -114,9 +127,17 @@ export interface RemoteEventStreamOptions {
   onDirectMessage: (serverId: string, event: DirectMessageRealtimeEvent) => void;
   onDirectTyping: (serverId: string, event: DirectTypingRealtimeEvent) => void;
   onHostRestart: (serverId: string, event: HostRestartEvent) => void;
+  onHostAppearance: (serverId: string, event: HostAppearanceEvent) => void;
+  onRemoteChatContent: (serverId: string, enabled: boolean) => void;
   onMachineAlert: (serverId: string, event: MachineAlertEvent) => void;
+  onLiveVoice: (serverId: string, event: LiveVoiceEvent) => void;
+  onGeminiLive: (serverId: string, event: GeminiLiveVoiceEvent) => void;
+  onClientComputerCommand: (serverId: string, event: ClientComputerEvent) => void;
   onOffline: (serverId: string) => void;
   onChanged: () => void;
+  onEventsOpen: (serverId: string) => void;
+  onEventsClosed: (serverId: string) => void;
+  onSync: (serverId: string, message: SyncServerMessage) => void;
 }
 
 export class RemoteEventStream {
@@ -133,19 +154,32 @@ export class RemoteEventStream {
   readonly #onDirectMessage: RemoteEventStreamOptions["onDirectMessage"];
   readonly #onDirectTyping: RemoteEventStreamOptions["onDirectTyping"];
   readonly #onHostRestart: RemoteEventStreamOptions["onHostRestart"];
+  readonly #onHostAppearance: RemoteEventStreamOptions["onHostAppearance"];
+  readonly #onRemoteChatContent: RemoteEventStreamOptions["onRemoteChatContent"];
   readonly #onMachineAlert: RemoteEventStreamOptions["onMachineAlert"];
+  readonly #onLiveVoice: RemoteEventStreamOptions["onLiveVoice"];
+  readonly #onGeminiLive: RemoteEventStreamOptions["onGeminiLive"];
+  readonly #onClientComputerCommand: RemoteEventStreamOptions["onClientComputerCommand"];
   readonly #onOffline: RemoteEventStreamOptions["onOffline"];
   readonly #onChanged: RemoteEventStreamOptions["onChanged"];
+  readonly #onEventsOpen: RemoteEventStreamOptions["onEventsOpen"];
+  readonly #onEventsClosed: RemoteEventStreamOptions["onEventsClosed"];
+  readonly #onSync: RemoteEventStreamOptions["onSync"];
   readonly #controllers = new Map<string, AbortController>();
   readonly #sockets = new Map<string, WebSocket>();
   readonly #reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #reconnectAttempts = new Map<string, number>();
   readonly #transportAttempts = new Set<string>();
   readonly #authenticationPaused = new Set<string>();
-  /** When Signal last reported each host offline. */
   readonly #offlineHosts = new Map<string, number>();
-  /** Hosted servers that start after a wake request. */
+  readonly #presenceOfflineHosts = new Map<string, number>();
+  readonly #seenOnlineAt = new Map<string, number>();
+  readonly #transportConnectedAt = new Map<string, number>();
+  readonly #transportDrops = new Map<string, number>();
+  readonly #liveDrops = new Set<string>();
+  readonly #liveDropRetried = new Set<string>();
   readonly #startingHosts = new Set<string>();
+  readonly #snapshotRequests = new Map<string, number>();
   #appFocused = true;
   #enabled = false;
 
@@ -161,9 +195,17 @@ export class RemoteEventStream {
     this.#onDirectMessage = options.onDirectMessage;
     this.#onDirectTyping = options.onDirectTyping;
     this.#onHostRestart = options.onHostRestart;
+    this.#onHostAppearance = options.onHostAppearance;
+    this.#onRemoteChatContent = options.onRemoteChatContent;
     this.#onMachineAlert = options.onMachineAlert;
+    this.#onLiveVoice = options.onLiveVoice;
+    this.#onGeminiLive = options.onGeminiLive;
+    this.#onClientComputerCommand = options.onClientComputerCommand;
     this.#onOffline = options.onOffline;
     this.#onChanged = options.onChanged;
+    this.#onEventsOpen = options.onEventsOpen;
+    this.#onEventsClosed = options.onEventsClosed;
+    this.#onSync = options.onSync;
   }
 
   get enabled(): boolean {
@@ -183,23 +225,36 @@ export class RemoteEventStream {
     this.#reconnectTimers.clear();
     this.#reconnectAttempts.clear();
     this.#offlineHosts.clear();
+    this.#presenceOfflineHosts.clear();
+    this.#seenOnlineAt.clear();
+    this.#transportConnectedAt.clear();
+    this.#transportDrops.clear();
+    this.#liveDrops.clear();
+    this.#liveDropRetried.clear();
     this.#transportAttempts.clear();
     this.#authenticationPaused.clear();
+    this.#snapshotRequests.clear();
     yield* Scope.close(this.#scope, Exit.void);
   }).bind(this);
 
   readonly refreshRuntimeSnapshots = Effect.fn("RemoteEventStream.refreshRuntimeSnapshots")(function* (
     this: RemoteEventStream,
+    serverId?: string,
   ) {
     for (const server of this.#servers.servers) {
+      if ((serverId !== undefined && server.id !== serverId) || this.#snapshotRequested(server.id)) continue;
       if (server.transport === "webrtc-v2") {
         const transport = this.#transport;
-        if (transport)
+        if (transport) {
+          this.#snapshotRequests.set(server.id, Date.now());
           yield* Effect.forkIn(
-            transport.requestRuntimeSnapshot(server.id).pipe(Effect.catch(() => Effect.void)),
+            transport
+              .requestRuntimeSnapshot(server.id)
+              .pipe(Effect.catch(() => Effect.sync(() => this.#snapshotRequests.delete(server.id)))),
             this.#scope,
             { startImmediately: true },
           );
+        }
         continue;
       }
       const socket = this.#sockets.get(server.id);
@@ -207,11 +262,15 @@ export class RemoteEventStream {
         yield* this.ensure(server.id);
         continue;
       }
+      this.#snapshotRequests.set(server.id, Date.now());
       if (this.#supportsRuntimeSnapshots(server.id, socket)) {
         socket.send(encodeTeamProtocolV1CurrentClientEvent({ type: "runtime-snapshot-request" }));
       } else {
         yield* Effect.forkIn(
-          this.#agents.refreshAgentState(server.id).pipe(Effect.catch(() => Effect.void)),
+          this.#agents.refreshAgentState(server.id).pipe(
+            Effect.catch(() => Effect.void),
+            Effect.ensuring(Effect.sync(() => this.#snapshotRequests.delete(server.id))),
+          ),
           this.#scope,
           { startImmediately: true },
         );
@@ -219,41 +278,93 @@ export class RemoteEventStream {
     }
   }).bind(this);
 
-  // A client event only reaches a host over an open socket. WebRTC hosts are the caller's problem:
-  // they have their own transport method, and no socket here to hold.
+  #snapshotRequested(serverId: string): boolean {
+    const requestedAt = this.#snapshotRequests.get(serverId);
+    return requestedAt !== undefined && Date.now() - requestedAt < SNAPSHOT_REQUEST_WINDOW_MS;
+  }
+
+  runtimeSnapshotReceived(serverId: string): void {
+    this.#snapshotRequests.delete(serverId);
+  }
+
   send(serverId: string, event: TeamProtocolV1CurrentClientEvent): void {
     const socket = this.#sockets.get(serverId);
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     socket.send(encodeTeamProtocolV1CurrentClientEvent(event));
   }
 
+  sendWorkflowSpot(serverId: string, control: WorkflowSpotControl): void {
+    const socket = this.#sockets.get(serverId);
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify(control));
+  }
+
+  sendSync(serverId: string, message: SyncClientMessage): boolean {
+    const socket = this.#sockets.get(serverId);
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(message));
+    return true;
+  }
+
+  declaresSync(serverId: string): boolean {
+    const socket = this.#sockets.get(serverId);
+    return (
+      socket?.readyState === WebSocket.OPEN &&
+      socket.protocol === TEAM_PROTOCOL_V1_WEBSOCKET &&
+      this.#advertises(serverId, SYNC_CAPABILITY)
+    );
+  }
+
   syncScopes(): void {
     for (const [serverId, socket] of this.#sockets) this.#sendEventScope(serverId, socket);
   }
 
-  /**
-   * A chat window stays on its server while the main window selects another (#2964), so the host
-   * of each such server also sends chat events.
-   */
   setChatWindowServers(serverIds: ReadonlySet<string>): void {
     this.#chatWindowServerIds = serverIds;
     this.syncScopes();
   }
 
-  // The transport reconnected on its own, so the backoff it earned no longer applies.
+  transportConnected(serverId: string): void {
+    this.#cancelPendingReconnect(serverId);
+    const drops = this.#transportDrops.get(serverId);
+    if (drops) this.#reconnectAttempts.set(serverId, drops);
+    else this.#reconnectAttempts.delete(serverId);
+    this.#liveDrops.delete(serverId);
+    this.#transportConnectedAt.set(serverId, Date.now());
+  }
+
+  transportDisconnected(serverId: string): void {
+    this.#snapshotRequests.delete(serverId);
+    const connectedAt = this.#transportConnectedAt.get(serverId);
+    this.#transportConnectedAt.delete(serverId);
+    if (connectedAt === undefined) return;
+    this.#liveDrops.add(serverId);
+    if (Date.now() - connectedAt >= REMOTE_EVENT_HEALTHY_MS) {
+      this.#transportDrops.delete(serverId);
+      this.#reconnectAttempts.delete(serverId);
+      this.#liveDropRetried.delete(serverId);
+      return;
+    }
+    this.#transportDrops.set(serverId, (this.#transportDrops.get(serverId) ?? 0) + 1);
+  }
+
   clearReconnectBackoff(serverId: string): void {
+    this.#cancelPendingReconnect(serverId);
+    this.#reconnectAttempts.delete(serverId);
+    this.#transportDrops.delete(serverId);
+    this.#liveDrops.delete(serverId);
+    this.#liveDropRetried.delete(serverId);
+  }
+
+  #cancelPendingReconnect(serverId: string): void {
     const reconnectTimer = this.#reconnectTimers.get(serverId);
     if (reconnectTimer) clearTimeout(reconnectTimer);
     this.#reconnectTimers.delete(serverId);
-    this.#reconnectAttempts.delete(serverId);
     this.#offlineHosts.delete(serverId);
+    this.#presenceOfflineHosts.delete(serverId);
     this.#startingHosts.delete(serverId);
   }
 
-  /**
-   * A hosted server starts after a wake request: it retries every few seconds until it connects, or
-   * until the caller ends the start. The first retry replaces a longer one already set.
-   */
   setHostStarting(serverId: string, starting: boolean): void {
     if (!starting) {
       this.#startingHosts.delete(serverId);
@@ -261,20 +372,23 @@ export class RemoteEventStream {
     }
     this.#startingHosts.add(serverId);
     this.#offlineHosts.delete(serverId);
+    this.#presenceOfflineHosts.delete(serverId);
     const reconnectTimer = this.#reconnectTimers.get(serverId);
     if (reconnectTimer) clearTimeout(reconnectTimer);
     this.#reconnectTimers.delete(serverId);
     this.scheduleReconnect(serverId);
   }
 
-  /** Signal said that this host is not connected, and no retry has run since. */
   isHostOffline(serverId: string): boolean {
     return this.#offlineHosts.has(serverId);
   }
 
-  /** The next retry for this host waits the offline delay, also over a shorter one already set. */
-  markHostOffline(serverId: string): void {
-    this.#offlineHosts.set(serverId, Date.now());
+  markSeenOnline(serverId: string): void {
+    this.#seenOnlineAt.set(serverId, Date.now());
+  }
+
+  markHostOffline(serverId: string, markedAt = Date.now()): void {
+    this.#offlineHosts.set(serverId, markedAt);
     const reconnectTimer = this.#reconnectTimers.get(serverId);
     if (!reconnectTimer) return;
     clearTimeout(reconnectTimer);
@@ -282,7 +396,41 @@ export class RemoteEventStream {
     this.scheduleReconnect(serverId);
   }
 
-  /** Focus makes an offline host retry at once. */
+  presenceOffline(serverId: string): void {
+    const markedAt = Date.now();
+    this.#presenceOfflineHosts.set(serverId, markedAt);
+    this.markHostOffline(serverId, markedAt);
+  }
+
+  presenceCleared(serverId: string): void {
+    const markedAt = this.#presenceOfflineHosts.get(serverId);
+    if (markedAt === undefined) return;
+    this.#presenceOfflineHosts.delete(serverId);
+    if (this.#offlineHosts.get(serverId) === markedAt) this.#offlineHosts.delete(serverId);
+    const reconnectTimer = this.#reconnectTimers.get(serverId);
+    if (!reconnectTimer) return;
+    clearTimeout(reconnectTimer);
+    this.#reconnectTimers.delete(serverId);
+    this.scheduleReconnect(serverId);
+  }
+
+  readonly presenceOnline = Effect.fn("RemoteEventStream.presenceOnline")(function* (
+    this: RemoteEventStream,
+    serverId: string,
+  ) {
+    this.#presenceOfflineHosts.delete(serverId);
+    const transport = this.#transport;
+    if (
+      !this.#enabled ||
+      this.#authenticationPaused.has(serverId) ||
+      transport?.isConnected(serverId) ||
+      transport?.isWaitingForHost(serverId)
+    )
+      return;
+    this.clearReconnectBackoff(serverId);
+    yield* this.ensure(serverId);
+  }).bind(this);
+
   readonly setAppFocused = Effect.fn("RemoteEventStream.setAppFocused")(function* (
     this: RemoteEventStream,
     focused: boolean,
@@ -291,42 +439,33 @@ export class RemoteEventStream {
     if (focused) yield* this.retryOfflineHosts();
   }).bind(this);
 
-  /**
-   * The computer woke from sleep. A socket from before the sleep can be dead with no close event,
-   * and the backoff was earned on a network that is gone, so each HTTPS host opens a new socket and
-   * each waiting WebRTC host connects at once. A WebRTC host that still shows as connected keeps its
-   * channel: the transport finds a dead one itself. A host whose credentials were rejected stays
-   * paused.
-   */
   readonly wake = Effect.fn("RemoteEventStream.wake")(function* (this: RemoteEventStream) {
     if (!this.#enabled) return;
     for (const server of this.#servers.servers) {
       if (this.#authenticationPaused.has(server.id)) continue;
       this.clearReconnectBackoff(server.id);
-      if (server.transport === "webrtc-v2") yield* this.ensure(server.id);
+      if (server.transport === "webrtc-v2") yield* this.ensure(server.id, true);
       else yield* this.restart(server.id);
     }
   }).bind(this);
 
-  /**
-   * The user opened this host, so a reconnect that waits on its backoff runs now. The backoff keeps
-   * growing, and a suspended host stays suspended.
-   */
   readonly retryNow = Effect.fn("RemoteEventStream.retryNow")(function* (this: RemoteEventStream, serverId: string) {
     const reconnectTimer = this.#reconnectTimers.get(serverId);
     if (!reconnectTimer || this.#authenticationPaused.has(serverId)) return;
     clearTimeout(reconnectTimer);
     this.#reconnectTimers.delete(serverId);
     this.#offlineHosts.delete(serverId);
+    this.#presenceOfflineHosts.delete(serverId);
+    this.#reconnectAttempts.delete(serverId);
     yield* this.ensure(serverId);
   }).bind(this);
 
-  /** Retries each offline host once, unless Signal reported it offline within the last minute. */
   readonly retryOfflineHosts = Effect.fn("RemoteEventStream.retryOfflineHosts")(function* (this: RemoteEventStream) {
     const now = Date.now();
     for (const [serverId, markedAt] of this.#offlineHosts) {
-      if (now - markedAt < REMOTE_EVENT_RECONNECT_MAX_MS) continue;
+      if (now - markedAt < REMOTE_HOST_OFFLINE_FOCUS_RETRY_MS || this.#transport?.isWaitingForHost(serverId)) continue;
       this.#offlineHosts.delete(serverId);
+      this.#presenceOfflineHosts.delete(serverId);
       const reconnectTimer = this.#reconnectTimers.get(serverId);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       this.#reconnectTimers.delete(serverId);
@@ -334,29 +473,21 @@ export class RemoteEventStream {
     }
   }).bind(this);
 
-  // Whether this server's retries are suspended. The manager asks before it records a WebRTC
-  // disconnect as a plain "offline": the HTTPS arm has the same guard inline (`!protocolFailed`
-  // above the `setState` in `#connect`), and the two must agree or the same failure reads as two
-  // different things depending on which transport carried it.
   isReconnectSuspended(serverId: string): boolean {
     return this.#authenticationPaused.has(serverId);
   }
 
-  // The user asked for this server again, which is the act the suspension was waiting for. `restart`
-  // does this for an HTTPS server on its way to reopening the socket; a WebRTC server has no socket
-  // here, so its manual retry calls this on its own and the two must not drift.
   resumeReconnect(serverId: string): void {
     this.#authenticationPaused.delete(serverId);
     this.clearReconnectBackoff(serverId);
   }
 
-  // What a suspended reconnect costs the event stream. The registry decides that a failure is not
-  // worth retrying; this is the only place that knows there is a socket to tear down for it.
   suspendReconnect(serverId: string): void {
     this.#authenticationPaused.add(serverId);
     this.#controllers.get(serverId)?.abort();
     this.#controllers.delete(serverId);
     this.#sockets.delete(serverId);
+    this.#snapshotRequests.delete(serverId);
   }
 
   forget(serverId: string): void {
@@ -367,12 +498,23 @@ export class RemoteEventStream {
     this.#reconnectTimers.delete(serverId);
     this.#reconnectAttempts.delete(serverId);
     this.#offlineHosts.delete(serverId);
+    this.#presenceOfflineHosts.delete(serverId);
+    this.#seenOnlineAt.delete(serverId);
+    this.#transportConnectedAt.delete(serverId);
+    this.#transportDrops.delete(serverId);
+    this.#liveDrops.delete(serverId);
+    this.#liveDropRetried.delete(serverId);
     this.#startingHosts.delete(serverId);
     this.#authenticationPaused.delete(serverId);
     this.#sockets.delete(serverId);
+    this.#snapshotRequests.delete(serverId);
   }
 
-  readonly ensure = Effect.fn("RemoteEventStream.ensure")(function* (this: RemoteEventStream, serverId: string) {
+  readonly ensure = Effect.fn("RemoteEventStream.ensure")(function* (
+    this: RemoteEventStream,
+    serverId: string,
+    checkLiveConnection = false,
+  ) {
     const server = this.#servers.find(serverId);
     if (server?.transport === "webrtc-v2") {
       if (
@@ -386,8 +528,15 @@ export class RemoteEventStream {
       const transport = this.#transport;
       if (transport)
         yield* Effect.forkIn(
-          transport.connect(serverId).pipe(
-            Effect.catch(() => Effect.sync(() => this.scheduleReconnect(serverId))),
+          (checkLiveConnection
+            ? transport.retry(serverId, REMOTE_WAKE_PROBE_TIMEOUT_MS)
+            : transport.connect(serverId)
+          ).pipe(
+            Effect.catch(() =>
+              Effect.sync(() => {
+                if (!transport.isWaitingForHost(serverId)) this.scheduleReconnect(serverId);
+              }),
+            ),
             Effect.ensuring(
               Effect.sync(() => {
                 this.#transportAttempts.delete(serverId);
@@ -429,22 +578,37 @@ export class RemoteEventStream {
     if (!this.#enabled || this.#reconnectTimers.has(serverId)) return;
     if (!this.#servers.has(serverId)) return;
     if (this.#authenticationPaused.has(serverId)) return;
+    const liveDrop = this.#liveDrops.delete(serverId);
     const attempt = (this.#reconnectAttempts.get(serverId) ?? 0) + 1;
+    const seenOnlineAt = this.#seenOnlineAt.get(serverId);
+    const recentlyOnline = seenOnlineAt !== undefined && Date.now() - seenOnlineAt < REMOTE_HOST_RECENTLY_ONLINE_MS;
+    const hostOffline =
+      this.#presenceOfflineHosts.has(serverId) || (this.#offlineHosts.has(serverId) && !recentlyOnline);
+    const starting = this.#startingHosts.has(serverId);
+    if (liveDrop && attempt === 1 && !this.#liveDropRetried.has(serverId) && !hostOffline && !starting) {
+      this.#liveDropRetried.add(serverId);
+      this.#armReconnect(
+        serverId,
+        REMOTE_EVENT_LIVE_DROP_RETRY_MIN_MS + Math.round(Math.random() * REMOTE_EVENT_LIVE_DROP_RETRY_SPREAD_MS),
+      );
+      return;
+    }
     this.#reconnectAttempts.set(serverId, attempt);
-    const hostOffline = this.#offlineHosts.has(serverId);
     const offlineDelay = this.#appFocused ? REMOTE_HOST_OFFLINE_RETRY_MS : REMOTE_HOST_OFFLINE_UNFOCUSED_RETRY_MS;
     const maximumDelay = hostOffline ? offlineDelay : REMOTE_EVENT_RECONNECT_MAX_MS;
     const exponentialDelay = hostOffline
       ? offlineDelay
       : Math.min(REMOTE_EVENT_RECONNECT_MAX_MS, REMOTE_EVENT_RECONNECT_BASE_MS * 2 ** (attempt - 1));
     const jitter = exponentialDelay * REMOTE_EVENT_RECONNECT_JITTER * (Math.random() * 2 - 1);
-    const delay = this.#startingHosts.has(serverId)
+    const delay = starting
       ? HOSTED_SERVER_START_RETRY_MS
-      : Math.min(maximumDelay, Math.max(REMOTE_EVENT_RECONNECT_BASE_MS, Math.round(exponentialDelay + jitter)));
+      : Math.min(maximumDelay, Math.max(REMOTE_EVENT_RECONNECT_FLOOR_MS, Math.round(exponentialDelay + jitter)));
+    this.#armReconnect(serverId, delay);
+  }
+
+  #armReconnect(serverId: string, delay: number): void {
     const timer = setTimeout(() => {
       this.#reconnectTimers.delete(serverId);
-      // Only the attempt that follows was delayed. When it fails for another reason, for example
-      // while the host starts again, the normal retry applies.
       this.#offlineHosts.delete(serverId);
       void Effect.runPromise(this.ensure(serverId)).catch(() => undefined);
     }, delay);
@@ -464,7 +628,6 @@ export class RemoteEventStream {
     let openedAt = 0;
     let authenticationFailed = false;
     let protocolFailed = false;
-    // The close code of a socket that failed. It goes in the reference of the issue.
     const closed: { code?: number } = {};
     const attempt0 = yield* Effect.gen({ self: this }, function* () {
       const compatibility = yield* this.#client.ensureCompatibility(server, true);
@@ -477,6 +640,8 @@ export class RemoteEventStream {
       const socketProtocols = this.#appVersion
         ? [TEAM_PROTOCOL_V1_WEBSOCKET, `openbot-token.${this.#servers.token(server)}`]
         : [REMOTE_EVENT_SNAPSHOT_PROTOCOL, REMOTE_EVENT_PROTOCOL, `openbot-token.${this.#servers.token(server)}`];
+      const queueWelcome =
+        !!this.#appVersion && supportsQueueWelcome(compatibility.negotiatedProtocol, compatibility.capabilities);
       const socket = yield* remoteDecode(() => new WebSocket(eventsUrl, socketProtocols));
       let agentEventsReady = false;
       const bufferedAgentEvents: AgentEvent[] = [];
@@ -498,6 +663,7 @@ export class RemoteEventStream {
             this.#connections.setCompatibility(serverId, compatibility);
             this.#authenticationPaused.delete(serverId);
             this.#onChanged();
+            this.#onEventsOpen(serverId);
             if (this.#supportsRuntimeSnapshots(serverId, socket)) {
               agentEventsReady = true;
             } else {
@@ -507,7 +673,10 @@ export class RemoteEventStream {
                     yield* this.#agents.refreshAgentState(serverId);
                     if (this.#sockets.get(serverId) !== socket) return;
                     agentEventsReady = true;
-                    for (const event of bufferedAgentEvents) yield* this.#agents.forward(serverId, event, true);
+                    for (const event of bufferedAgentEvents)
+                      yield* Effect.forkIn(this.#agents.forward(serverId, event, true), this.#scope, {
+                        startImmediately: true,
+                      });
                     bufferedAgentEvents.length = 0;
                   }).pipe(
                     Effect.catch(() => Effect.sync(() => socket.close(1000, "Initial agent state is unavailable"))),
@@ -540,7 +709,17 @@ export class RemoteEventStream {
           }
           try {
             const value = JSON.parse(message.data);
-            const optional = optionalTeamEvent(value, { agentTaskUiBlocks: true });
+            const sync = decodeSyncServerMessage(value);
+            if (sync) {
+              this.#onSync(serverId, sync);
+              return;
+            }
+            const optional = optionalTeamEvent(value, {
+              routineCards: true,
+              agentTaskUiBlocks: true,
+              promptMultiSelect: true,
+              deltaItemType: true,
+            });
             const decoded = optional
               ? { kind: "known" as const, event: optionalTeamEventToCurrent(optional) }
               : decodeTeamProtocolV8BaseCurrentEvent(value);
@@ -554,7 +733,15 @@ export class RemoteEventStream {
               socket.close(1000, "Invalid known event payload");
               return;
             }
-            const event = decoded.event;
+            const event = queueWelcome ? withQueueEventWelcome(decoded.event, value) : decoded.event;
+            if (this.#advertises(serverId, SKILL_LEARNING_CAPABILITY)) addSkillSuggestionNames(event, value);
+            if (this.#advertises(serverId, TEAM_PROMPT_DETAIL_CAPABILITY)) addPromptQuestionDetails(event, value);
+            if (this.#advertises(serverId, TEAM_PROMPT_CLOSE_REASON_CAPABILITY)) addPromptCloseReasons(event, value);
+            if (this.#advertises(serverId, TEAM_UI_BLOCK_ADMIN_ACTIONS_CAPABILITY))
+              addUiBlockAdminActions(event, value);
+            if (this.#advertises(serverId, TEAM_REPLY_STEPS_CAPABILITY)) addReplySteps(event, value);
+            addVoiceRecordings(event, value);
+            addAttachmentDimensions(event, value);
             if (event.type === "team-identity") {
               this.#onServerIdentity(serverId, { serverName: event.serverName, logoVersion: event.logoVersion });
             } else if (event.type === "team-presence") {
@@ -565,8 +752,19 @@ export class RemoteEventStream {
               this.#onDirectTyping(serverId, event);
             } else if (event.type === "host-restart") {
               this.#onHostRestart(serverId, event);
+            } else if (event.type === "host-appearance") {
+              this.#onHostAppearance(serverId, event);
+            } else if (event.type === "remote-chat-content") {
+              this.#onRemoteChatContent(serverId, event.enabled);
             } else if (event.type === "machine-alert") {
               this.#onMachineAlert(serverId, event);
+            } else if (event.type === "live-voice") {
+              this.#onLiveVoice(serverId, event);
+            } else if (event.type === "gemini-live-voice") {
+              this.#onGeminiLive(serverId, event);
+            } else if (event.type === "client-browser-command") {
+            } else if (event.type === "client-computer-command") {
+              this.#onClientComputerCommand(serverId, event);
             } else {
               if (!agentEventsReady) {
                 if (bufferedAgentEvents.length >= REMOTE_EVENT_INITIAL_BUFFER_LIMIT) {
@@ -603,7 +801,9 @@ export class RemoteEventStream {
             closed.code = event.code;
             if (this.#sockets.get(serverId) === socket) {
               this.#sockets.delete(serverId);
+              this.#snapshotRequests.delete(serverId);
             }
+            if (opened && !this.#sockets.has(serverId)) this.#onEventsClosed(serverId);
             resolve();
           },
           { once: true },
@@ -681,10 +881,6 @@ export class RemoteEventStream {
     );
   }
 
-  // Whether the socket died because the host rejected these credentials, which is the one failure a
-  // reconnect cannot fix. Asked over HTTP because a closed socket carries no status.
-  // The host's refusal of the event credentials, read from `/me`. Null when `/me` answers, or when
-  // the host cannot be reached at all.
   readonly #eventCredentialsRefusalEffect = Effect.fn("RemoteEventStream.eventCredentialsRefusal")(function* (
     this: RemoteEventStream,
     server: StoredRemoteServerView,
@@ -706,12 +902,19 @@ export class RemoteEventStream {
     }).pipe(Effect.catch(({ cause: error }) => Effect.succeed(error instanceof RemoteRequestError ? error : null)));
   });
 
-  #supportsCapability(serverId: string, capability: TeamCurrentCapability): boolean {
-    return this.#connections.compatibilityFor(serverId)?.capabilities.includes(capability) ?? false;
+  #advertises(serverId: string, capability: TeamCurrentCapability): boolean {
+    if (!this.#appVersion) return false;
+    return supportsTeamCapability(
+      teamCapabilitiesForProtocol(this.#connections.compatibilityFor(serverId)?.negotiatedProtocol),
+      capability,
+    );
   }
 
-  // The pre-`appVersion` hosts predate capability negotiation, so the subprotocol they accepted is
-  // the only thing that says whether they can replay a snapshot. Kept as it shipped.
+  #supportsCapability(serverId: string, capability: TeamCurrentCapability): boolean {
+    const capabilities = this.#connections.compatibilityFor(serverId)?.capabilities;
+    return capabilities ? supportsTeamCapability(capabilities, capability) : false;
+  }
+
   #supportsRuntimeSnapshots(serverId: string, socket: WebSocket): boolean {
     return this.#appVersion
       ? this.#supportsCapability(serverId, "agent-runtime-snapshots")

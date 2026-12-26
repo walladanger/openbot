@@ -1,15 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
-import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { DASHBOARD_ARTIFACT_DESCRIPTION } from "@openbot/contracts/artifact-links";
 import {
   checkHostedSitePath,
+  HOSTED_SITE_ACCOUNT_LIMIT,
   HOSTED_SITE_HOST_ID_HEADER,
   HOSTED_SITE_HOST_TOKEN_HEADER,
   HOSTED_SITE_MIME_TYPES,
+  HOSTED_SITE_RELEASE_ON_FAILURE_HEADER,
   HOSTED_SITE_UNLINKED_LIMIT,
   HOSTED_SITE_UPLOAD_LIMITS,
+  type HostedSiteLimitReason,
   type HostedSitePathProblem,
+  parseHostedSiteLimitReason,
   parseHostedSiteList,
   parseHostedSiteSummary,
 } from "@openbot/contracts/hosted-sites";
@@ -22,10 +27,13 @@ import type {
 } from "@openbot/contracts/ipc";
 import { isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
 import { type SourceMessages, sourceText } from "@openbot/i18n/source";
+import { userErrorMessage } from "@openbot/user-errors";
 import { Deferred, Effect, Result, Schema } from "effect";
 import { causeHelpers } from "../backend/effect-boundary";
 import { isMissingFileError } from "../backend/file-errors";
+import { isPathInside } from "../backend/path-containment";
 import type { CentralAuthOperationError } from "./central-auth-effects";
+import { AuthApiError } from "./central-auth-manager";
 
 const PATH_PROBLEM_KEYS = {
   invalid: "error.site.unsafePath",
@@ -53,13 +61,14 @@ interface UploadSession {
 }
 
 interface PendingUpload {
+  siteId: string | null;
   uploadKey: string;
   activationKey: string;
   session: UploadSession | null;
+  creationUncertain: boolean;
   uploadedPaths: Set<string>;
   createdAt: number;
   inFlight: Deferred.Deferred<HostedSiteSummary, HostedSiteFailure> | null;
-  /** The bucket of the last session request. A site limit names the limit of that bucket. */
   serverScoped: boolean;
 }
 
@@ -72,29 +81,33 @@ export interface HostedSiteAuthClient {
   ): Effect.Effect<T, CentralAuthOperationError>;
 }
 
-/** The registered server of this computer and its machine token. The token is a secret: never log it. */
 export interface HostedSiteServerCredential {
   hostId: string;
   machineToken: string;
 }
 
+export interface HostedSiteOwnServer {
+  hostId(): string | null;
+  register(): Effect.Effect<void, { readonly cause: unknown }>;
+  warn(message: string, cause: unknown): void;
+}
+
 const UNLINKED_SCOPE = "?scope=unlinked";
 
-/**
- * The sites of this computer's server. A computer that is a registered server proves it with its machine
- * token, and its new sites count against the server's plan. Without a credential, the account's unlinked
- * bucket holds the sites. The list shows both, because the unlinked sites belong to this computer's account.
- */
 export class HostedSiteDesktopService {
   readonly #pendingUploads = new Map<string, PendingUpload>();
 
   constructor(
     private readonly auth: HostedSiteAuthClient,
     private readonly serverCredential: () => HostedSiteServerCredential | null = () => null,
+    private readonly onSiteDetached: (siteId: string) => Effect.Effect<void, { readonly cause: unknown }> = () =>
+      Effect.void,
+    private readonly ownServer: HostedSiteOwnServer | null = null,
   ) {}
 
   list(): Effect.Effect<HostedSiteList, HostedSiteFailure> {
     return Effect.gen({ self: this }, function* () {
+      yield* this.restoreOwnCredential();
       const credential = this.serverCredential();
       const unlinked = this.auth
         .requestAuthorized(`/v1/sites/${UNLINKED_SCOPE}`, { method: "GET" }, decodeSiteList)
@@ -115,6 +128,23 @@ export class HostedSiteDesktopService {
     });
   }
 
+  private restoreOwnCredential(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      const own = this.ownServer;
+      const hostId = own?.hostId()?.toLowerCase();
+      if (!own || !hostId || this.serverCredential()) return;
+      const account = yield* this.auth
+        .requestAuthorized("/v1/sites/", { method: "GET" }, decodeSiteList)
+        .pipe(toHostedSiteFailure);
+      if (account.sites.some((site) => site.serverId?.toLowerCase() === hostId))
+        yield* own.register().pipe(toHostedSiteFailure);
+    }).pipe(
+      Effect.catch(({ cause }) =>
+        Effect.sync(() => this.ownServer?.warn("The hosted sites of this server could not be restored.", cause)),
+      ),
+    );
+  }
+
   publish(
     input: PublishHostedSiteInput,
     allowedRoots?: readonly string[],
@@ -126,10 +156,11 @@ export class HostedSiteDesktopService {
     input: ReplaceHostedSiteInput,
     allowedRoots?: readonly string[],
   ): Effect.Effect<HostedSiteSummary, HostedSiteFailure> {
-    return this.upload(input, input.siteId, allowedRoots);
+    const upload = this.upload(input, input.siteId, allowedRoots);
+    if (input.description === DASHBOARD_ARTIFACT_DESCRIPTION) return upload;
+    return upload.pipe(Effect.tap(() => this.onSiteDetached(input.siteId).pipe(toHostedSiteFailure)));
   }
 
-  /** Deletes a site of this server, or an unlinked site of this account. Only for this computer's own user. */
   delete(siteId: string): Effect.Effect<void, HostedSiteFailure> {
     return Effect.gen({ self: this }, function* () {
       const key = operationKey("delete");
@@ -142,11 +173,6 @@ export class HostedSiteDesktopService {
       yield* this.deleteSite(siteId, key, {}, UNLINKED_SCOPE);
     });
   }
-
-  /**
-   * The sites of this server only, for a member on a joined server. The unlinked sites belong to the owner's
-   * account, not to the server, so a member never sees or deletes them.
-   */
 
   listServerSites(): Effect.Effect<HostedSiteList, HostedSiteFailure> {
     return Effect.gen({ self: this }, function* () {
@@ -170,10 +196,6 @@ export class HostedSiteDesktopService {
     });
   }
 
-  /**
-   * A site that this computer published before it was a registered server is in the account's unlinked
-   * bucket. The Worker refuses it in the server scope before it claims the key, so the same key can update it.
-   */
   private createSession(
     create: (headers: Record<string, string>, query?: string) => Effect.Effect<UploadSession, HostedSiteFailure>,
     siteId: string | null,
@@ -206,7 +228,10 @@ export class HostedSiteDesktopService {
         { method: "DELETE", headers: { "Idempotency-Key": key, ...headers } },
         decodeDeleteResult,
       )
-      .pipe(toHostedSiteFailure);
+      .pipe(
+        Effect.tap(() => this.onSiteDetached(siteId)),
+        toHostedSiteFailure,
+      );
   }
 
   private readonly upload = Effect.fn("HostedSite.upload")(function* (
@@ -221,9 +246,11 @@ export class HostedSiteDesktopService {
     let pending = this.#pendingUploads.get(signature);
     if (!pending) {
       pending = {
+        siteId,
         uploadKey: operationKey(siteId ? "replace" : "publish"),
         activationKey: operationKey("activate"),
         session: null,
+        creationUncertain: false,
         uploadedPaths: new Set(),
         createdAt: Date.now(),
         inFlight: null,
@@ -235,8 +262,47 @@ export class HostedSiteDesktopService {
     const done = Deferred.makeUnsafe<HostedSiteSummary, HostedSiteFailure>();
     pending.inFlight = done;
     const entry = pending;
+    const resumed = entry.session !== null || entry.creationUncertain;
     return yield* this.performUpload(input, siteId, prepared, entry).pipe(
-      Effect.catch((failure) => this.siteLimitFailure(failure, entry.serverScoped)),
+      Effect.catch((failure) => {
+        if (
+          !resumed ||
+          (authErrorCode(failure.cause) !== "upload_expired" && authErrorCode(failure.cause) !== "upload_not_found")
+        )
+          return Effect.fail(failure);
+        entry.uploadKey = operationKey(siteId ? "replace" : "publish");
+        entry.activationKey = operationKey("activate");
+        entry.session = null;
+        entry.creationUncertain = false;
+        entry.uploadedPaths.clear();
+        entry.createdAt = Date.now();
+        return this.performUpload(input, siteId, prepared, entry);
+      }),
+      Effect.mapError((failure) => {
+        if (siteId !== null || !entry.session) return failure;
+        if (authErrorCode(failure.cause) === "upload_released") {
+          this.#pendingUploads.delete(signature);
+          return new HostedSiteFailure({
+            cause: new Error(sourceText("error.site.uploadReleased", { reason: uploadFailureReason(failure) })),
+          });
+        }
+        if (authErrorCode(failure.cause) === "site_limit") this.#pendingUploads.delete(signature);
+        if (!isUncertainUploadFailure(failure.cause)) return failure;
+        return uploadUnconfirmedFailure(entry, failure);
+      }),
+      Effect.catch((failure) => {
+        if (siteId !== null || entry.session || !isUncertainUploadFailure(failure.cause)) return Effect.fail(failure);
+        entry.creationUncertain = true;
+        entry.createdAt = Date.now();
+        return this.siteSlots(entry.serverScoped).pipe(
+          Effect.matchEffect({
+            onFailure: () => Effect.fail(failure),
+            onSuccess: ({ hiddenUpload }) =>
+              Effect.fail(hiddenUpload ? uploadUnconfirmedFailure(entry, failure) : failure),
+          }),
+        );
+      }),
+      Effect.catch((failure) => this.siteLimitFailure(failure, entry.serverScoped, siteId === null ? entry : null)),
       Effect.tap(() => Effect.sync(() => this.#pendingUploads.delete(signature))),
       Effect.onExit((exit) => Deferred.done(done, exit)),
       Effect.ensuring(
@@ -283,6 +349,8 @@ export class HostedSiteDesktopService {
       };
       const session = pending.session ?? (yield* this.createSession(createSession, siteId));
       pending.session = session;
+      const releaseHeaders: Record<string, string> =
+        siteId === null ? { [HOSTED_SITE_RELEASE_ON_FAILURE_HEADER]: pending.uploadKey } : {};
       for (const file of prepared.files) {
         if (pending.uploadedPaths.has(file.path)) continue;
         yield* retryTransport(() =>
@@ -290,10 +358,7 @@ export class HostedSiteDesktopService {
             `/v1/sites/uploads/${encodeURIComponent(session.uploadId)}/file?path=${encodeURIComponent(file.path)}`,
             {
               method: "PUT",
-              headers: {
-                "Content-Type": file.mimeType,
-                "Content-Length": String(file.size),
-              },
+              headers: { "Content-Type": file.mimeType, ...releaseHeaders },
               body: arrayBuffer(file.bytes),
             },
             decodeUploadResult,
@@ -305,7 +370,7 @@ export class HostedSiteDesktopService {
       return yield* retryTransport(() =>
         this.auth.requestAuthorized(
           `/v1/sites/uploads/${encodeURIComponent(session.uploadId)}/activate`,
-          { method: "POST", headers: { "Idempotency-Key": pending.activationKey } },
+          { method: "POST", headers: { "Idempotency-Key": pending.activationKey, ...releaseHeaders } },
           decodeSite,
           30_000,
         ),
@@ -313,35 +378,55 @@ export class HostedSiteDesktopService {
     });
   }
 
-  /**
-   * The Worker's `site_limit` text is English and does not tell the agent or the user what to do. The text names
-   * the limit of the bucket that refused the site; a server's limit comes from its plan, so its list supplies it.
-   * When the list fails, the Worker's own failure stays.
-   */
-  private siteLimitFailure(failure: HostedSiteFailure, serverScoped: boolean): Effect.Effect<never, HostedSiteFailure> {
+  private siteLimitFailure(
+    failure: HostedSiteFailure,
+    serverScoped: boolean,
+    pendingUpload: PendingUpload | null,
+  ): Effect.Effect<never, HostedSiteFailure> {
     if (authErrorCode(failure.cause) !== "site_limit") return Effect.fail(failure);
-    const limitFailure = (key: "error.site.serverLimit" | "error.site.unlinkedLimit", count: number) =>
-      new HostedSiteFailure({ cause: new Error(sourceText(key, { count })) });
     const credential = serverScoped ? this.serverCredential() : null;
-    if (!credential) return Effect.fail(limitFailure("error.site.unlinkedLimit", HOSTED_SITE_UNLINKED_LIMIT));
-    return this.auth
-      .requestAuthorized("/v1/sites/", { method: "GET", headers: serverHeaders(credential) }, decodeSiteList)
-      .pipe(
-        Effect.matchEffect({
-          onFailure: () => Effect.fail(failure),
-          onSuccess: (list) => Effect.fail(limitFailure("error.site.serverLimit", list.limit)),
-        }),
-      );
+    const unlinkedFailure = new HostedSiteFailure({
+      cause: new Error(sourceText("error.site.unlinkedLimit", { count: HOSTED_SITE_UNLINKED_LIMIT })),
+    });
+    return this.siteSlots(serverScoped).pipe(
+      Effect.matchEffect({
+        onFailure: () => Effect.fail(credential ? failure : unlinkedFailure),
+        onSuccess: (slots) => {
+          const limitText = siteLimitText(slots, credential !== null);
+          const reservation =
+            pendingUpload && slots.hiddenUpload
+              ? [...this.#pendingUploads.values()].find(
+                  (candidate) =>
+                    candidate !== pendingUpload &&
+                    candidate.siteId === null &&
+                    candidate.serverScoped === serverScoped &&
+                    (candidate.session !== null || candidate.creationUncertain),
+                )
+              : null;
+          const minutes = reservation ? uploadMinutesLeft(reservation) : 0;
+          const text =
+            minutes > 0 ? sourceText("error.site.hiddenUploadLimit", { minutes, reason: limitText }) : limitText;
+          return Effect.fail(new HostedSiteFailure({ cause: new Error(text) }));
+        },
+      }),
+    );
+  }
+
+  private siteSlots(serverScoped: boolean): Effect.Effect<SiteSlots, CentralAuthOperationError> {
+    const credential = serverScoped ? this.serverCredential() : null;
+    return credential
+      ? this.auth.requestAuthorized(
+          "/v1/sites/",
+          { method: "GET", headers: serverHeaders(credential) },
+          decodeSiteSlots,
+        )
+      : this.auth.requestAuthorized(`/v1/sites/${UNLINKED_SCOPE}`, { method: "GET" }, decodeSiteSlots);
   }
 
   private prunePendingUploads(): void {
     const now = Date.now();
     for (const [signature, pending] of this.#pendingUploads) {
-      const serverExpiry = pending.session ? Date.parse(pending.session.expiresAt) : Number.NaN;
-      const expiresAt = Number.isFinite(serverExpiry)
-        ? serverExpiry
-        : pending.createdAt + HOSTED_SITE_UPLOAD_LIMITS.uploadLifetimeMs;
-      if (pending.inFlight === null && expiresAt <= now) this.#pendingUploads.delete(signature);
+      if (pending.inFlight === null && uploadExpiry(pending) <= now) this.#pendingUploads.delete(signature);
     }
   }
 }
@@ -363,7 +448,7 @@ const prepareSite = Effect.fn("HostedSite.prepare")(function* (
     const roots = yield* Effect.forEach(allowedRoots, (candidate) => siteIO(() => realpath(resolve(candidate))), {
       concurrency: "unbounded",
     });
-    if (!roots.some((candidate) => isInside(candidate, root))) {
+    if (!roots.some((candidate) => isPathInside(candidate, root))) {
       return yield* new HostedSiteFailure({ cause: new Error(sourceText("error.site.outsideWorkspace")) });
     }
   }
@@ -429,7 +514,7 @@ const staticAstroOutput = Effect.fn("HostedSite.staticAstroOutput")(function* (
   if (stats.isSymbolicLink() || !stats.isDirectory())
     return yield* new HostedSiteFailure({ cause: new Error(sourceText("error.site.astroDistNotDirectory")) });
   const canonicalOutput = yield* siteIO(() => realpath(output));
-  if (!isInside(root, canonicalOutput))
+  if (!isPathInside(root, canonicalOutput))
     return yield* new HostedSiteFailure({ cause: new Error(sourceText("error.site.astroDistOutside")) });
   return canonicalOutput;
 });
@@ -442,7 +527,7 @@ const collectFiles = Effect.fn("HostedSite.collectFiles")(function* (
   function visit(directory: string): Effect.Effect<void, HostedSiteFailure> {
     return Effect.gen(function* () {
       const canonicalDirectory = yield* siteIO(() => realpath(directory));
-      if (!isInside(root, canonicalDirectory))
+      if (!isPathInside(root, canonicalDirectory))
         return yield* new HostedSiteFailure({ cause: new Error(sourceText("error.site.directoryOutsideRoot")) });
       const entries = yield* siteIO(() => readdir(directory, { withFileTypes: true }));
       entries.sort((left, right) => left.name.localeCompare(right.name));
@@ -481,7 +566,7 @@ const collectFiles = Effect.fn("HostedSite.collectFiles")(function* (
             Effect.gen(function* () {
               const openedStats = yield* siteIO(() => handle.stat());
               const canonicalFile = yield* siteIO(() => realpath(absolute));
-              if (!openedStats.isFile() || !isInside(root, canonicalFile) || canonicalFile !== absolute) {
+              if (!openedStats.isFile() || !isPathInside(root, canonicalFile) || canonicalFile !== absolute) {
                 return yield* new HostedSiteFailure({
                   cause: new Error(sourceText("error.site.fileOutsideRoot", { path })),
                 });
@@ -515,6 +600,23 @@ function decodeSiteList(value: unknown): HostedSiteList {
   const list = parseHostedSiteList(value);
   if (!list) throw new Error("The site list response is invalid.");
   return list;
+}
+
+interface SiteSlots {
+  limit: number;
+  hiddenUpload: boolean;
+  reason: HostedSiteLimitReason | null;
+}
+
+function decodeSiteSlots(value: unknown): SiteSlots {
+  const { limit, used, sites } = decodeSiteList(value);
+  return { limit, hiddenUpload: used > sites.length, reason: parseHostedSiteLimitReason(value) };
+}
+
+function siteLimitText(slots: SiteSlots, server: boolean): string {
+  if (slots.reason === "account") return sourceText("error.site.accountLimit", { count: HOSTED_SITE_ACCOUNT_LIMIT });
+  if (slots.reason === "shared") return sourceText("error.site.sharedLimit");
+  return sourceText(server ? "error.site.serverLimit" : "error.site.unlinkedLimit", { count: slots.limit });
 }
 
 function serverHeaders(credential: HostedSiteServerCredential | null): Record<string, string> {
@@ -565,7 +667,29 @@ function uploadSignature(input: PublishHostedSiteInput, siteId: string | null, p
   return hash.digest("hex");
 }
 
-/** The error code of an account service response, such as `site_limit`. */
+function uploadFailureReason(failure: HostedSiteFailure): string {
+  return userErrorMessage(failure.cause, sourceText("error.auth.serviceError"));
+}
+
+function uploadExpiry(pending: PendingUpload): number {
+  const serverExpiry = pending.session ? Date.parse(pending.session.expiresAt) : Number.NaN;
+  return Number.isFinite(serverExpiry) ? serverExpiry : pending.createdAt + HOSTED_SITE_UPLOAD_LIMITS.uploadLifetimeMs;
+}
+
+function uploadMinutesLeft(pending: PendingUpload): number {
+  const remaining = Math.min(uploadExpiry(pending) - Date.now(), HOSTED_SITE_UPLOAD_LIMITS.uploadLifetimeMs);
+  return Math.max(0, Math.ceil(remaining / 60_000));
+}
+
+function uploadUnconfirmedFailure(pending: PendingUpload, failure: HostedSiteFailure): HostedSiteFailure {
+  const minutes = uploadMinutesLeft(pending);
+  if (minutes === 0) return failure;
+  const reason = uploadFailureReason(failure);
+  return new HostedSiteFailure({
+    cause: new Error(sourceText("error.site.uploadUnconfirmed", { minutes, reason })),
+  });
+}
+
 function authErrorCode(error: unknown): string | null {
   return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : null;
 }
@@ -584,16 +708,14 @@ function isTransportFailure(error: unknown): boolean {
   );
 }
 
+function isUncertainUploadFailure(error: unknown): boolean {
+  return isTransportFailure(error) || (error instanceof AuthApiError && error.status >= 500);
+}
+
 function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
-}
-
-function isInside(root: string, target: string): boolean {
-  const path = relative(root, target);
-  // `..notes.md` is a child; only `..` itself or a `../` prefix leaves the root.
-  return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 
 const firstExisting = Effect.fn("HostedSite.firstExisting")(function* (

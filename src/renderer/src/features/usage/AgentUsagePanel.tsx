@@ -1,5 +1,4 @@
 import {
-  analyticsRange,
   type ClientAgentSummary,
   type HostAnalytics,
   type HostAnalyticsInput,
@@ -7,7 +6,6 @@ import {
 } from "@openbot/contracts/ipc";
 import type { AppTextKey } from "@openbot/i18n";
 import {
-  ArrowLeft,
   Button,
   ErrorReference,
   IconButton,
@@ -19,6 +17,7 @@ import {
   SelectValue,
 } from "@openbot/ui";
 import { AgentUsageReport } from "@openbot/ui/features/usage/AgentUsageReport";
+import { UsageSavingsBand } from "@openbot/ui/features/usage/UsageSavingsBand";
 import {
   type UsageAgentLabel,
   type UsageMetric,
@@ -29,21 +28,39 @@ import {
   usagePeriodLabels,
   usagePeriods,
 } from "@openbot/ui/features/usage/usage-format";
+import { type UsageSavingsProvider, usageSavings } from "@openbot/ui/features/usage/usage-savings";
+import { PageHeader } from "@openbot/ui/features/window/PageHeader";
 import { useText } from "@openbot/ui/text";
 import { errorReference } from "@openbot/user-errors";
-import { createEffect, createStore, onSettled, Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
+import { createEffect, createMemo, createStore, onSettled, Show, snapshot } from "solid-js";
 import { desktopAnalytics } from "../../analytics";
+import { createPageHeaderFrame } from "../window/page-header-frame";
+import { createBackgroundRefresh } from "./background-refresh";
+import {
+  readUsagePlans,
+  readUsageSavingsCollapsed,
+  type UsagePlansByServer,
+  writeUsagePlans,
+  writeUsageSavingsCollapsed,
+} from "./usage-plans-storage";
 import { type UsagePort, usagePort } from "./usage-port";
+import {
+  cachedUsageReport,
+  fetchUsageReport,
+  prefetchUsageReport,
+  type UsageReport,
+  usageRange,
+} from "./usage-report-cache";
 
 interface AgentUsagePanelProps {
-  /** The agent the usage starts on; with none, the usage of all agents. */
   agentId?: string | undefined;
   agentName?: string;
   serverId: string;
   hostName: string;
   onBack: () => void;
-  /** The web client reads the host through its own connection. The default is the desktop bridge. */
   port?: UsagePort;
+  machine?: JSX.Element;
 }
 interface UsageState {
   range: HostAnalyticsInput;
@@ -54,66 +71,59 @@ interface UsageState {
   metric: UsageMetric;
   period: UsagePeriod;
   serverId: string;
+  plans: UsagePlansByServer;
+  savingsCollapsed: boolean;
 }
 
-/** The report range for a period. With no agent, the report is for all agents. */
-function usageRange(days: number, agentId: string | undefined): HostAnalyticsInput {
-  // `analyticsRange` needs an agent id; the panel keeps only the dates it computes.
-  const { startDate, endDate, timeZone } = analyticsRange("", days);
-  return agentId === undefined ? { startDate, endDate, timeZone } : { startDate, endDate, timeZone, agentId };
+function reportPhase(report: UsageReport | undefined): UsageState["phase"] {
+  if (!report) return "loading";
+  return report.result ? "ready" : "unsupported";
 }
 
 export function AgentUsagePanel(props: AgentUsagePanelProps) {
   const { t } = useText();
   const port = () => props.port ?? usagePort();
+  const initialRange = usageRange(usagePeriodDays["30d"], props.agentId);
+  const initialReport = cachedUsageReport(props.serverId, initialRange);
   const [state, setState] = createStore<UsageState>({
-    range: usageRange(usagePeriodDays["30d"], props.agentId),
-    agents: [],
-    result: null,
-    phase: "loading",
+    range: initialRange,
+    agents: initialReport?.agents ?? [],
+    result: initialReport?.result ?? null,
+    phase: reportPhase(initialReport),
     errorReference: null,
     metric: "cost",
     period: "30d",
     serverId: props.serverId,
+    plans: readUsagePlans(),
+    savingsCollapsed: readUsageSavingsCollapsed(),
   });
   let generation = 0;
-  /**
-   * A refresh nobody asked for keeps the report on screen. Clearing `result` unmounts
-   * `AgentUsageReport`, which returns on the next response with its breakdown back to
-   * Agent and scrolled to the total - and a turn completes while the report is open
-   * often enough that this is the common case, not the rare one. Only a request the
-   * user made may blank the body: the first load, a filter change, Refresh.
-   */
-  async function load(range = state.range, background = false): Promise<void> {
+  async function load(range = state.range, mode: "open" | "refresh" | "background" = "refresh"): Promise<void> {
     const request = ++generation;
     const serverId = props.serverId;
     const agentId = range.agentId;
-    if (!background)
+    const current = () => request === generation && props.serverId === serverId && state.range.agentId === agentId;
+    const show = ({ result, agents }: UsageReport) =>
+      setState((draft) => {
+        draft.agents = agents;
+        draft.serverId = serverId;
+        draft.result = result;
+        draft.phase = result ? "ready" : "unsupported";
+      });
+    const background = mode === "background";
+    const cached = mode === "open" ? cachedUsageReport(serverId, range) : undefined;
+    if (cached) show(cached);
+    else if (!background)
       setState((draft) => {
         draft.phase = "loading";
-        draft.result = null;
+        if (draft.serverId !== serverId) draft.result = null;
       });
     try {
-      const [result, agents] = await Promise.all([
-        // Electron cannot clone the Solid store proxy across the context bridge.
-        port().agent.getHostAnalytics({ ...range }, serverId),
-        port().agent.listAgents(serverId),
-      ]);
-      if (request === generation && props.serverId === serverId && state.range.agentId === agentId)
-        setState((draft) => {
-          draft.agents = agents;
-          draft.serverId = serverId;
-          draft.result = result;
-          draft.phase = result ? "ready" : "unsupported";
-        });
+      const report = await fetchUsageReport(port(), serverId, range, mode !== "open");
+      if (current()) show(report);
     } catch (error) {
-      // A background refresh that fails leaves the last good report where it is rather
-      // than replacing it with an error the user cannot act on; the next turn retries.
-      // Only while a report is on screen, though: a background request that overtakes the
-      // first load takes the generation with it, so the foreground response is discarded
-      // too, and a silent failure would leave the panel on Loading with no Retry.
-      if (background && state.result) return;
-      if (request === generation && props.serverId === serverId && state.range.agentId === agentId)
+      if ((background || cached) && state.result && state.phase !== "loading") return;
+      if (current())
         setState((draft) => {
           draft.result = null;
           draft.phase = "error";
@@ -131,7 +141,6 @@ export function AgentUsagePanel(props: AgentUsagePanelProps) {
       });
     },
   );
-  // One view for each report the user asks for: the first one, and each filter or period change.
   createEffect(
     () => [state.range.agentId, props.serverId, state.period] as const,
     ([agentId, , range]) => {
@@ -145,30 +154,30 @@ export function AgentUsagePanel(props: AgentUsagePanelProps) {
   createEffect(
     () => [state.range.agentId, props.serverId, state.range.startDate, state.range.endDate],
     () => {
-      void load();
+      void load(state.range, "open");
     },
   );
   onSettled(() => {
+    const refresh = createBackgroundRefresh(() => load(state.range, "background"));
     const unsubscribe = port().agent.onScopedEvent(({ serverId, event }) => {
       if (
         serverId === props.serverId &&
         event.type === "turn-completed" &&
         (!state.range.agentId || event.agentId === state.range.agentId)
       )
-        void load(state.range, true);
+        refresh.request();
     });
     const reconnect = port().servers.onEvent((servers) => {
       if (servers.some((server) => server.id === props.serverId && server.state === "online"))
-        void load(state.range, true);
+        void load(state.range, "background");
     });
     return () => {
       generation++;
+      refresh.dispose();
       unsubscribe();
       reconnect();
     };
   });
-  // The filter and the per-agent table both name an agent by id, and props.agentName only
-  // names the panel's own agent, so it must not label another agent's row.
   const agentLabel = (id: string): UsageAgentLabel => {
     if (id === WORKFLOWS_USAGE_ID) return { name: t("usage.panel.workflows"), provider: "" };
     const agent = state.agents.find((candidate) => candidate.id === id);
@@ -177,21 +186,43 @@ export function AgentUsagePanel(props: AgentUsagePanelProps) {
       provider: agent?.provider ?? "",
     };
   };
+  const savings = createMemo(() =>
+    state.result && !state.result.agentId && !state.range.agentId
+      ? usageSavings(state.result, state.plans[props.serverId] ?? {})
+      : null,
+  );
+  function prefetchPeriods() {
+    const serverId = props.serverId;
+    const agentId = state.range.agentId;
+    for (const period of usagePeriods)
+      if (period !== state.period) prefetchUsageReport(port(), serverId, usageRange(usagePeriodDays[period], agentId));
+  }
+  function choosePlan(provider: UsageSavingsProvider, planId: string) {
+    const serverId = props.serverId;
+    setState((draft) => {
+      draft.plans[serverId] = { ...draft.plans[serverId], [provider]: planId };
+    });
+    writeUsagePlans(snapshot(state.plans));
+  }
+  function setSavingsCollapsed(collapsed: boolean) {
+    setState((draft) => {
+      draft.savingsCollapsed = collapsed;
+    });
+    writeUsageSavingsCollapsed(collapsed);
+  }
   let reportBody: HTMLDivElement | undefined;
-  let heading: HTMLHeadingElement | undefined;
-  onSettled(() => heading?.focus());
+  const headerFrame = createPageHeaderFrame();
   return (
     <section class="agent-usage" aria-label={t("usage.panel.label")}>
-      <header class="agent-usage-header">
-        <div class="agent-usage-identity">
-          <IconButton variant="ghost" label={t("common.back")} onClick={props.onBack}>
-            <ArrowLeft />
-          </IconButton>
-          <h2 ref={heading} tabindex={-1}>
-            {t("usage.panel.title")} <span aria-hidden="true">/</span> <span>{props.hostName}</span>
-          </h2>
-        </div>
+      <PageHeader
+        class="agent-usage-header"
+        title={t("usage.panel.title")}
+        hostName={props.hostName}
+        onBack={props.onBack}
+        frame={headerFrame()}
+      >
         <div class="agent-usage-controls">
+          {props.machine}
           <Select
             options={[
               "all",
@@ -248,6 +279,7 @@ export function AgentUsagePanel(props: AgentUsagePanelProps) {
             options={usagePeriods}
             optionLabels={usagePeriodLabels}
             value={state.period}
+            onOpen={prefetchPeriods}
             onChange={(value) => {
               setState((draft) => {
                 draft.period = value;
@@ -264,9 +296,9 @@ export function AgentUsagePanel(props: AgentUsagePanelProps) {
             <RefreshCw />
           </IconButton>
         </div>
-      </header>
-      <div ref={reportBody} class="agent-usage-body">
-        <Show when={state.phase === "loading"}>
+      </PageHeader>
+      <div ref={reportBody} class="agent-usage-body" aria-busy={state.phase === "loading" ? "true" : "false"}>
+        <Show when={state.phase === "loading" && !state.result}>
           <div class="agent-usage-loading" role="status">
             <span>{t("usage.panel.loading")}</span>
             <div class="agent-usage-placeholder" />
@@ -288,26 +320,33 @@ export function AgentUsagePanel(props: AgentUsagePanelProps) {
             </Button>
           </div>
         </Show>
-        <Show
-          when={
-            state.serverId === props.serverId &&
-            state.result &&
-            state.result.agentId === state.range.agentId &&
-            state.result.startDate === state.range.startDate &&
-            state.result.endDate === state.range.endDate &&
-            state.result
-          }
-        >
+        <Show when={state.serverId === props.serverId && state.result}>
           {(result) => (
-            <AgentUsageReport
-              result={result()}
-              metric={state.metric}
-              agentLabel={agentLabel}
-              onReady={() => {
-                // Start each loaded report at its total, after the tabs settle their initial selection.
-                if (reportBody) reportBody.scrollTop = 0;
-              }}
-            />
+            <div
+              class="agent-usage-report"
+              data-stale={state.phase === "loading" ? "" : undefined}
+              inert={state.phase === "loading"}
+            >
+              <Show when={savings()?.rows.length ? savings() : null}>
+                {(current) => (
+                  <UsageSavingsBand
+                    savings={current()}
+                    plans={state.plans[props.serverId] ?? {}}
+                    onPlan={choosePlan}
+                    collapsed={state.savingsCollapsed}
+                    onCollapsedChange={setSavingsCollapsed}
+                  />
+                )}
+              </Show>
+              <AgentUsageReport
+                result={result()}
+                metric={state.metric}
+                agentLabel={agentLabel}
+                onReady={() => {
+                  if (reportBody) reportBody.scrollTop = 0;
+                }}
+              />
+            </div>
           )}
         </Show>
       </div>
@@ -315,14 +354,13 @@ export function AgentUsagePanel(props: AgentUsagePanelProps) {
   );
 }
 
-// The header filters share one chip dropdown so the metric and period read as the
-// same kind of control as the agent picker beside them.
 function UsageSelect<Value extends string>(props: {
   label: string;
   options: readonly Value[];
   optionLabels: Record<Value, AppTextKey>;
   value: Value;
   onChange: (value: Value) => void;
+  onOpen?: () => void;
 }) {
   const { t } = useText();
   const optionLabel = (value: Value): AppTextKey => props.optionLabels[value];
@@ -330,6 +368,9 @@ function UsageSelect<Value extends string>(props: {
     <Select<Value>
       options={[...props.options]}
       value={props.value}
+      onOpenChange={(open) => {
+        if (open) props.onOpen?.();
+      }}
       onChange={(value) => {
         if (value) props.onChange(value);
       }}

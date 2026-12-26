@@ -27,11 +27,23 @@ export const messages = {
   "error.site.fileType": "No se permite este tipo de archivo: {path}",
   "error.site.fileOutsideRoot": "Los archivos del sitio deben permanecer dentro de la raíz del código fuente: {path}",
   "error.site.fileTooLarge": "Un archivo supera el límite de 1 MB: {path}",
+  "error.site.uploadReleased":
+    "OpenBot liberó el espacio del sitio. La próxima publicación iniciará una carga nueva. {reason}",
+  "error.site.uploadUnconfirmed":
+    "Revisa la lista de sitios. Si el sitio no aparece, intenta reanudar la misma publicación donde la iniciaste, sin reiniciar OpenBot. Una carga incompleta puede ocupar un espacio hasta {minutes} min. Otra publicación podría usarlo antes. {reason}",
+  "error.site.hiddenUploadLimit":
+    "Una carga incompleta ocupa un espacio hasta {minutes} min y no aparece en la lista de sitios. Para terminarla, publica los mismos archivos otra vez. {reason}",
+  "error.site.notListedHere":
+    "Este servidor no encuentra este sitio. Puede ser de otro servidor o de otra cuenta de OpenBot, o caducó o se eliminó. Pídeselo a un agente del servidor que lo publicó o publica un sitio nuevo con otra dirección.",
   "error.site.serverLimit": {
     one: "Este servidor alcanzó su límite de {count} sitio activo. Para publicar otro sitio, elimina un sitio o usa un servidor en la nube con un plan que tenga más sitios.",
     other:
       "Este servidor alcanzó su límite de {count} sitios activos. Para publicar otro sitio, elimina un sitio o usa un servidor en la nube con un plan que tenga más sitios.",
   },
+  "error.site.sharedLimit":
+    "Los servidores de tu cuenta sin plan comparten sus sitios activos, y todos están en uso. Para publicar un sitio aquí, elimina un sitio de uno de estos servidores, añade usuarios a tu licencia o usa un servidor en la nube con un plan que tenga más sitios.",
+  "error.site.accountLimit":
+    "Tu cuenta tiene el número máximo de sitios activos en todos sus servidores: {count}. Para publicar otro sitio, elimina un sitio.",
   "error.site.unlinkedLimit": {
     one: "Este equipo no es un servidor, y su cuenta alcanzó el límite de {count} sitio activo. Para publicar otro sitio, elimina un sitio o usa un servidor en la nube con un plan que tenga más sitios.",
     other:

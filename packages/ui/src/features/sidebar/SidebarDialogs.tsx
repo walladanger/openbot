@@ -1,5 +1,3 @@
-/** The sidebar's agent, channel and section confirmations share one pending delete state. */
-
 import { ConfirmDialog } from "@openbot/ui";
 import { Show } from "solid-js";
 import { useText } from "../../text";
@@ -29,7 +27,6 @@ export function SidebarDialogs() {
     },
     onCancel: closeDelete,
   };
-  // Each dialog unmounts with its target, so its text never shows an empty name while it closes.
   return (
     <>
       <Show when={deleteTarget()}>
@@ -41,7 +38,11 @@ export function SidebarDialogs() {
             error={deleteError()}
             media={<AgentAvatar agent={agent()} style={{ width: "44px", height: "44px" }} />}
             title={t("sidebar.delete.title", { name: agent().name })}
-            description={t("sidebar.delete.agentDescription")}
+            description={t(
+              props.providerHistoryDeleted
+                ? "sidebar.delete.agentDescriptionWithProviderHistory"
+                : "sidebar.delete.agentDescription",
+            )}
             onConfirm={confirmDelete}
           />
         )}
@@ -54,7 +55,15 @@ export function SidebarDialogs() {
             open
             pending={deleting()}
             error={deleteError()}
-            media={<ChannelAvatar members={channel().members} agents={props.agents} layout="cluster" />}
+            media={
+              <ChannelAvatar
+                members={channel().members}
+                agents={props.agents}
+                layout="cluster"
+                icon={channel().icon}
+                imageUrl={channel().imageUrl}
+              />
+            }
             title={t("sidebar.delete.title", { name: channel().name })}
             description={t("sidebar.delete.channelDescription")}
             onConfirm={confirmDelete}

@@ -1,4 +1,5 @@
 import { Select, SelectContent, SelectItem, SelectPrimitive } from "@openbot/ui";
+import { createSignal } from "solid-js";
 import { useText } from "../../text";
 import type { RoutineSelectOption } from "./routine-schedule-ui";
 
@@ -8,21 +9,47 @@ interface RoutineChipSelectProps {
   options: RoutineSelectOption[];
   onChange: (value: string) => void;
   disabled?: boolean | undefined;
-  /** Shown in place of the selected option's label, when the chip says more than the menu. */
   valueLabel?: string | undefined;
-  /** A value chip that can cut its label short when the row is too narrow. */
   flexible?: boolean;
-  /** The element that holds the list. A select inside a modal popover opens in it, or the popover hides the list. */
   mount?: HTMLElement | undefined;
-  /** A pick is complete: the menu closed, or a key chose a value while the menu was closed. */
   onClose?: () => void;
 }
 
-/** A `Select` dressed as a chip. The chip has no icon: its fill shows that it opens a menu. */
+function isTypedCharacter(event: KeyboardEvent): boolean {
+  return event.key.length === 1 && event.key !== " " && !event.ctrlKey && !event.metaKey;
+}
+
 export function RoutineChipSelect(props: RoutineChipSelectProps) {
   const { t } = useText();
   const selected = () => props.options.find((option) => option.value === props.value) ?? null;
-  let open = false;
+  const [open, setOpen] = createSignal(false);
+  const [typeahead, setTypeahead] = createSignal(true);
+  let handlingChipKey = false;
+  let strayKeyPressed = false;
+  const trackChipKey = (event: KeyboardEvent) => {
+    handlingChipKey = true;
+    if (isTypedCharacter(event)) strayKeyPressed = true;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") strayKeyPressed = false;
+    queueMicrotask(() => {
+      handlingChipKey = false;
+    });
+  };
+  const openMenu = () => {
+    setTypeahead(!strayKeyPressed);
+    setOpen(true);
+    window.requestAnimationFrame(() =>
+      document.querySelector(".routine-chip-select-content [data-selected]")?.scrollIntoView({ block: "center" }),
+    );
+  };
+  const changeOpen = (next: boolean) => {
+    if (next) {
+      if (!handlingChipKey) strayKeyPressed = false;
+      openMenu();
+      return;
+    }
+    setOpen(false);
+    props.onClose?.();
+  };
   return (
     <Select<RoutineSelectOption>
       class={["routine-chip-select", { "routine-chip-select-flexible": props.flexible === true }]}
@@ -34,29 +61,24 @@ export function RoutineChipSelect(props: RoutineChipSelectProps) {
       sameWidth={false}
       placement="bottom-start"
       gutter={6}
-      onOpenChange={(next) => {
-        open = next;
-        if (!next) {
-          props.onClose?.();
+      open={open()}
+      disallowTypeAhead={!typeahead()}
+      onOpenChange={changeOpen}
+      onChange={(option) => {
+        if (!option || option.value === props.value) return;
+        if (handlingChipKey) {
+          strayKeyPressed = true;
+          queueMicrotask(openMenu);
           return;
         }
-        // A long list, like the 31 days of a month, opens on the day already chosen.
-        window.requestAnimationFrame(() =>
-          document.querySelector(".routine-chip-select-content [data-selected]")?.scrollIntoView({ block: "center" }),
-        );
-      }}
-      onChange={(option) => {
-        // Kobalte also reports the value it already has when the options change. That is not a pick:
-        // a consumer that saves on close would save its older draft over a newer saved value.
-        if (!option || option.value === props.value) return;
         props.onChange(option.value);
-        if (!open) props.onClose?.();
       }}
       itemComponent={(item) => <SelectItem item={item.item}>{item.item.rawValue.label}</SelectItem>}
     >
       <SelectPrimitive.Trigger
         class={["routine-chip", { "routine-chip-flexible": props.flexible === true }]}
         aria-label={props.ariaLabel}
+        onKeyDown={trackChipKey}
       >
         <SelectPrimitive.Value<RoutineSelectOption> class="routine-chip-text">
           {(state) => props.valueLabel ?? state.selectedOption()?.label ?? t("routine.chip.select")}

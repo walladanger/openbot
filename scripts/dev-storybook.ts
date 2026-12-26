@@ -1,16 +1,8 @@
-// `storybook dev -p 6006` in a second worktree silently lands on 6007, prints
-// a URL nobody was watching, and leaves the developer looking at the first
-// worktree's stories - or, with `--exact-port`, fails outright. Neither is
-// useful when several worktrees are open, so this wrapper allocates through the
-// same registry `bun run dev` uses: the port it announces is one no sibling
-// will take, and `bun run dev:status` and `bun run dev:stop` can see it.
-
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createOpenBotLogger, toLogValue } from "@openbot/logging";
-import { cliSpawnTarget } from "../src/backend/cli";
 import { withDevPortAllocation } from "./dev-automation/port-allocation";
 import {
   conflictingDevStacks,
@@ -20,8 +12,9 @@ import {
   removeDevStackRecord,
   writeDevStackRecord,
 } from "./dev-automation/stack-registry";
+import { stopGroupWhenSupervisorExits } from "./dev-automation/supervisor-guard";
 import { findAvailablePort, stopOwnedProcesses } from "./dev-services";
-import { resolvePackageBin } from "./package-bin";
+import { packageCommand, resolvePackageBin } from "./package-bin";
 
 const logger = createOpenBotLogger("dev-storybook");
 
@@ -35,10 +28,6 @@ export interface StorybookInvocation {
   passthrough: string[];
 }
 
-// `--force` is this script's own; everything else goes to Storybook untouched,
-// so `bun run storybook --no-open --quiet` still works. `-p`/`--port` is
-// refused rather than passed on: the registry is what chooses the port, and a
-// port it did not hand out is one a sibling worktree can be told to take.
 export function parseStorybookInvocation(args: string[]): StorybookInvocation {
   const conflicting = args.find(
     (argument) => argument === "-p" || argument === "--port" || argument.startsWith("--port="),
@@ -107,17 +96,22 @@ async function main(): Promise<void> {
   });
 
   logger.info(`Storybook: http://localhost:${port}`);
-  // `--exact-port` because the port is already reserved and probed. Letting
-  // Storybook walk on its own would put it on a port the registry promised to
-  // another worktree, which is the collision this script exists to prevent.
-  const target = cliSpawnTarget(executable, ["dev", "--port", String(port), "--exact-port", ...passthrough]);
-  const child: ChildProcess = spawn(target.command, target.args, {
+  const { command, args, options } = packageCommand(executable, [
+    "dev",
+    "--port",
+    String(port),
+    "--exact-port",
+    ...passthrough,
+  ]);
+  const child: ChildProcess = spawn(command, args, {
+    ...options,
     cwd: projectRoot,
-    stdio: "inherit",
-    shell: false,
+
     detached: process.platform !== "win32",
-    windowsVerbatimArguments: target.windowsVerbatimArguments,
   });
+  stopGroupWhenSupervisorExits(child.pid, (error) =>
+    logger.warn("Storybook will keep running if this script is killed:", error.message),
+  );
   if (child.pid) {
     stack.processes.push({ name: "storybook", pid: child.pid, startedAt: Date.now() });
     writeDevStackRecord(stack);

@@ -1,18 +1,12 @@
 import { createFileRoute } from "@tanstack/solid-router";
 import { WEB_APPEARANCE_BOOT_SCRIPT } from "../../../../src/renderer/src/features/web-client/web-appearance-boot";
+import { WEB_HEADERS, WEB_TITLE } from "../../../web/metadata";
 
 export const Route = createFileRoute("/app")({
+  ssr: false,
   head: () => ({
-    meta: [{ title: "OpenBot web" }, { name: "robots", content: "noindex, nofollow" }],
+    meta: [{ title: WEB_TITLE }, { name: "robots", content: WEB_HEADERS["X-Robots-Tag"] }],
     scripts: [{ children: WEB_APPEARANCE_BOOT_SCRIPT }],
   }),
-  headers: () => ({
-    "Cache-Control": "no-store",
-    "X-Robots-Tag": "noindex, nofollow",
-    "Referrer-Policy": "no-referrer",
-    // A visual reply page runs in a sandboxed `srcdoc` frame, which inherits this policy. A
-    // `script-src` or `default-src` here would stop the page and its bootstrap script.
-    "Content-Security-Policy": "frame-ancestors 'none'",
-    "X-Frame-Options": "DENY",
-  }),
+  headers: () => WEB_HEADERS,
 });

@@ -21,9 +21,51 @@ struct ShareDirectory: Decodable {
     var conversationId: String { "\(serverId)/\(id)" }
   }
 
+  struct Channel: Decodable, Identifiable {
+    let serverId: String
+    let id: String
+    let name: String
+
+    var conversationId: String { "\(serverId)/channel/\(id)" }
+  }
+
+  enum Choice: Identifiable {
+    case agent(Agent)
+    case channel(Channel)
+
+    var id: String {
+      switch self {
+      case let .agent(agent): return agent.conversationId
+      case let .channel(channel): return channel.conversationId
+      }
+    }
+
+    var serverId: String {
+      switch self {
+      case let .agent(agent): return agent.serverId
+      case let .channel(channel): return channel.serverId
+      }
+    }
+
+    var name: String {
+      switch self {
+      case let .agent(agent): return agent.name
+      case let .channel(channel): return channel.name
+      }
+    }
+
+    var target: Target {
+      switch self {
+      case let .agent(agent): return Target(serverId: agent.serverId, agentId: agent.id, channelId: nil)
+      case let .channel(channel): return Target(serverId: channel.serverId, agentId: nil, channelId: channel.id)
+      }
+    }
+  }
+
   struct Target: Codable, Equatable {
     let serverId: String
-    let agentId: String
+    let agentId: String?
+    let channelId: String?
   }
 
   let version: Int
@@ -32,12 +74,15 @@ struct ShareDirectory: Decodable {
   let locked: Bool
   let servers: [Server]
   let agents: [Agent]
+  let channels: [Channel]?
   let lastTarget: Target?
   let text: [String: String]
   /// The app's accent color, as `#rrggbb`.
   let accent: String
 
-  /// The text keys that the extension shows. The app writes all of them.
+  /// The text keys that the extension shows. The app writes all of them. The hint of the message
+  /// field, `mobile.share.extension.message`, is not in this list: the file of an app that has not
+  /// opened since the update does not have it, and the extension still sends without it.
   static let textKeys = [
     "mobile.app.route.share",
     "mobile.share.content",
@@ -53,6 +98,15 @@ struct ShareDirectory: Decodable {
     "common.cancel",
     "common.done",
   ]
+
+  var choices: [Choice] {
+    agents.map(Choice.agent) + (channels ?? []).map(Choice.channel)
+  }
+
+  func choice(for target: Target?) -> Choice? {
+    guard let target else { return nil }
+    return choices.first { $0.target == target }
+  }
 
   /// The text of `key` in the app's language. `name` takes the place of `{name}`.
   func t(_ key: String, name: String? = nil) -> String {

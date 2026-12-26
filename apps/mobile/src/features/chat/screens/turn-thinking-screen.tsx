@@ -1,13 +1,27 @@
-import type { AgentTasksSnapshot, ConversationSnapshot } from "@openbot/contracts/ipc";
+import type { AgentTasksSnapshot, ConversationMessage, ConversationSnapshot } from "@openbot/contracts/ipc";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { Stack, useLocalSearchParams } from "expo-router";
 import { HeaderHeightContext } from "expo-router/react-navigation";
 import { Button, Typography } from "heroui-native";
 import { useThemeColor } from "heroui-native/hooks";
-import ArrowDown from "lucide-react-native/icons/arrow-down";
-import Puzzle from "lucide-react-native/icons/puzzle";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, View } from "react-native";
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  Pressable,
+  View,
+} from "react-native";
 import type { KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
@@ -19,29 +33,47 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import { useQueryScope } from "@/features/auth/context/mobile-session-context";
-import { useTurnStepLines } from "@/features/workspace/components/use-agent-activity";
-import { useMobileWorkspaceSelector } from "@/features/workspace/context/mobile-workspace-context";
+import { channelTaskActivities } from "@/features/channels/model/channel-task-actions";
+import { useRemoteChatContent } from "@/features/servers/model/use-remote-chat-content";
+import { useThreadOlderMessages } from "@/features/servers/model/use-thread-older-messages";
+import { useAgentActivity, useTurnStepLinesOf } from "@/features/workspace/components/use-agent-activity";
+import {
+  useMobileWorkspaceActions,
+  useMobileWorkspaceSelector,
+} from "@/features/workspace/context/mobile-workspace-context";
+import { openTurnActivity } from "@/features/workspace/model/agent-activity";
 import { queryKeys } from "@/features/workspace/model/query-keys";
+import { showsOnline } from "@/features/workspace/model/server-status";
 import { SheetScrollView } from "@/shared/components/sheet-scroll-view";
+import { haptics } from "@/shared/lib/haptics";
 import { useReducedMotion } from "@/shared/lib/motion";
 import { isIOS } from "@/shared/lib/platform";
 import { useText } from "@/shared/lib/text";
+import { ArrowDown, ChevronDown, ChevronRight, Puzzle } from "@/shared/ui/icons";
 import { ChatMarkdown } from "../components/chat-markdown";
 import { turnDuration } from "../components/chat-turn-steps-row";
-import { type TurnThinkingStep, turnThinkingSteps, turnTimes } from "../model/turn-thinking";
+import { firstParam, useAgentConversation } from "../components/use-conversation-message";
+import { type FollowedReply, useFollowedTurnId, useReplyMissing } from "../components/use-followed-turn";
+import {
+  latestTurnId,
+  type TurnThinkingStep,
+  turnStartLoaded,
+  turnThinkingSteps,
+  turnTimes,
+} from "../model/turn-thinking";
 
-/** How near the end, in points, the reader counts as at the end, so the sheet follows new text. */
 const FOLLOW_SLACK = 48;
+const STEP_PAGE = 30;
+const WINDOW_EDGE = 600;
+const ANCHOR_WAIT_MS = 1000;
+const FOLLOW_STEPS = STEP_PAGE * 2;
 const NO_MESSAGES: never[] = [];
 
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
-// The fade shows that a step arrived, so it stays with reduced motion. The rise and the dot's pop
-// are decoration and stop with the system setting.
 const STEP_FADE = { duration: 280, easing: EASE_OUT, reduceMotion: ReduceMotion.Never };
 const STEP_MOVE = { duration: 360, easing: EASE_OUT, reduceMotion: ReduceMotion.System };
 const DOT_POP = { duration: 320, easing: EASE_OUT, reduceMotion: ReduceMotion.System };
 
-/** A new step fades in and rises into place. It runs on the UI thread. */
 function stepEntering() {
   "worklet";
   return {
@@ -53,7 +85,6 @@ function stepEntering() {
   };
 }
 
-/** A step with motion off in Settings: the fade only. */
 function stepFading() {
   "worklet";
   return {
@@ -62,7 +93,6 @@ function stepFading() {
   };
 }
 
-/** The dot of a new thought grows a little after its text starts to show. */
 function dotEntering() {
   "worklet";
   return {
@@ -71,11 +101,6 @@ function dotEntering() {
   };
 }
 
-function firstParam(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
-}
-
-/** The seconds since `startedAt`, again each second while `running`. */
 function useElapsedSeconds(startedAt: number | null, running: boolean): number | null {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -84,80 +109,214 @@ function useElapsedSeconds(startedAt: number | null, running: boolean): number |
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [running]);
-  // The host and the phone clocks can differ, so a host start can be after the phone's now.
   return startedAt === null ? null : Math.max(0, Math.round((now - startedAt) / 1000));
 }
 
-function TimelineStep({
-  step,
-  last,
-  foreground,
-  muted,
-  accent,
-  rail,
-  reducedMotion,
-}: {
+function StepError({ error, muted }: { error: string; muted: string }) {
+  const { t } = useText();
+  const [open, setOpen] = useState(false);
+  const Chevron = open ? ChevronDown : ChevronRight;
+  return (
+    <View className="mt-1.5 gap-1.5">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        hitSlop={8}
+        className="flex-row items-center gap-1 self-start py-0.5"
+        onPress={() => {
+          void haptics.selection();
+          setOpen((current) => !current);
+        }}
+      >
+        <Chevron size={12} color={muted} />
+        <Typography.Paragraph type="body-xs" className="font-medium text-muted">
+          {open ? t("mobile.chat.thinking.hideError") : t("mobile.chat.thinking.showError")}
+        </Typography.Paragraph>
+      </Pressable>
+      {open ? (
+        <View className="rounded-xl bg-control px-3 py-2.5">
+          <Typography.Paragraph type="body-xs" selectable className="font-mono text-muted">
+            {error}
+          </Typography.Paragraph>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+interface TimelineStepProps {
   step: TurnThinkingStep;
   last: boolean;
+  arrived: boolean;
   foreground: string;
   muted: string;
   accent: string;
   rail: string;
   reducedMotion: boolean;
-}) {
-  const { sourceText } = useText();
-  return (
-    <Animated.View entering={reducedMotion ? stepFading : stepEntering} className="flex-row gap-3">
-      <View className="w-5 items-center">
-        {step.kind === "thought" ? (
-          <Animated.View
-            entering={reducedMotion ? undefined : dotEntering}
-            className="mt-1.5 size-2.5 rounded-full border-2"
-            style={{ borderColor: accent }}
-          />
-        ) : (
-          <View className="mt-0.5">
-            <Puzzle size={14} color={muted} />
-          </View>
-        )}
-        {last ? null : <View className="mt-1.5 w-px flex-1" style={{ backgroundColor: rail }} />}
-      </View>
-      <View className={step.kind === "thought" ? "min-w-0 flex-1 pb-5" : "min-w-0 flex-1 pb-4"}>
-        {step.kind === "thought" ? (
-          <ChatMarkdown
-            body={step.text}
-            color={foreground}
-            streaming={step.streaming}
-            finished={!step.streaming}
-            animationEnabled={step.streaming}
-            selectable
-            linkFavicons={false}
-          />
-        ) : (
-          <Typography.Paragraph type="body-sm" className="text-muted">
-            {sourceText(step.text)}
-          </Typography.Paragraph>
-        )}
-      </View>
-    </Animated.View>
-  );
+  remoteContent: boolean;
+  onLayout: (id: string, y: number) => void;
 }
 
-/**
- * The messages and the running turn of the agent's chat, or of one thread with `taskId`. The thread
- * screen under the sheet loads the thread and keeps it current, so the sheet only reads its cache.
- */
-function useTurnConversation(agentId: string, serverId: string, taskId: string | undefined) {
-  const queryScope = useQueryScope();
-  const conversationStore = useMobileWorkspaceSelector((current) => current.conversationStore);
+function sameStep(left: TurnThinkingStep, right: TurnThinkingStep): boolean {
+  if (left.id !== right.id || left.kind !== right.kind || left.text !== right.text) return false;
+  if (left.kind === "progress" && right.kind === "progress") return left.error === right.error;
+  return left.kind !== "thought" || right.kind !== "thought" || left.streaming === right.streaming;
+}
+
+const TimelineStep = memo(
+  function TimelineStep({
+    step,
+    last,
+    arrived,
+    foreground,
+    muted,
+    accent,
+    rail,
+    reducedMotion,
+    remoteContent,
+    onLayout,
+  }: TimelineStepProps) {
+    const { sourceText } = useText();
+    return (
+      <Animated.View
+        entering={arrived ? (reducedMotion ? stepFading : stepEntering) : undefined}
+        onLayout={(event) => onLayout(step.id, event.nativeEvent.layout.y)}
+        className="flex-row gap-3"
+      >
+        <View className="w-5 items-center">
+          {step.kind === "thought" ? (
+            <Animated.View
+              entering={arrived && !reducedMotion ? dotEntering : undefined}
+              className="mt-1.5 size-2.5 rounded-full border-2"
+              style={{ borderColor: accent }}
+            />
+          ) : (
+            <View className="mt-0.5">
+              <Puzzle size={14} color={muted} />
+            </View>
+          )}
+          {last ? null : <View className="mt-1.5 w-px flex-1" style={{ backgroundColor: rail }} />}
+        </View>
+        <View className={step.kind === "thought" ? "min-w-0 flex-1 pb-5" : "min-w-0 flex-1 pb-4"}>
+          {step.kind === "thought" ? (
+            <ChatMarkdown
+              body={step.text}
+              color={foreground}
+              streaming={step.streaming}
+              finished={!step.streaming}
+              agentReply
+              animationEnabled={step.streaming}
+              selectable={isIOS || !step.streaming}
+              linkFavicons={false}
+              remoteContent={remoteContent}
+            />
+          ) : (
+            <>
+              <Typography.Paragraph type="body-sm" className="text-muted">
+                {sourceText(step.text)}
+              </Typography.Paragraph>
+              {step.error ? <StepError error={step.error} muted={muted} /> : null}
+            </>
+          )}
+        </View>
+      </Animated.View>
+    );
+  },
+  (left, right) =>
+    sameStep(left.step, right.step) &&
+    left.last === right.last &&
+    left.arrived === right.arrived &&
+    left.foreground === right.foreground &&
+    left.muted === right.muted &&
+    left.accent === right.accent &&
+    left.rail === right.rail &&
+    left.reducedMotion === right.reducedMotion &&
+    left.remoteContent === right.remoteContent &&
+    left.onLayout === right.onLayout,
+);
+
+interface TurnConversation extends FollowedReply {
+  messages: readonly ConversationMessage[];
+  activeTurnId: string | null;
+  hasOlder: boolean;
+  olderLoading: boolean;
+  olderError: boolean;
+  loadOlder: () => Promise<unknown>;
+  agentId?: string;
+}
+
+function useChannelTurnConversation(
+  serverId: string,
+  channelId: string | undefined,
+  openedTurnId: string,
+  memberAgentId: string | undefined,
+): TurnConversation | null {
+  const { channelStore } = useMobileWorkspaceActions();
   const subscribe = useCallback(
-    (notify: () => void) => conversationStore.subscribe(agentId, notify),
-    [agentId, conversationStore],
+    (listener: () => void) => (channelId === undefined ? () => undefined : channelStore.subscribe(serverId, listener)),
+    [channelStore, serverId, channelId],
   );
-  const conversation = useSyncExternalStore(
+  const view = useSyncExternalStore(
     subscribe,
-    useCallback(() => conversationStore.get(agentId), [agentId, conversationStore]),
+    useCallback(
+      () => (channelId === undefined ? undefined : channelStore.channelView(serverId, channelId)),
+      [channelStore, serverId, channelId],
+    ),
   );
+  useEffect(
+    () => (channelId === undefined ? undefined : channelStore.observe(serverId, channelId)),
+    [channelStore, serverId, channelId],
+  );
+  const [older, setOlder] = useState<"idle" | "loading" | "failed">("idle");
+  const loadOlder = useCallback(async () => {
+    if (channelId === undefined) return;
+    setOlder("loading");
+    try {
+      await channelStore.older(serverId, channelId);
+      setOlder("idle");
+    } catch (error) {
+      setOlder("failed");
+      throw error;
+    }
+  }, [channelStore, serverId, channelId]);
+  const page = view?.page;
+  const leadAgentId = (view?.summary ?? page?.channel)?.leadAgentId ?? null;
+  return useMemo(() => {
+    if (channelId === undefined) return null;
+    const entries = page?.messages ?? [];
+    const shown = entries.filter((entry) => !(entry.superseded && entry.message.itemType === "commentary"));
+    const agentId =
+      memberAgentId ??
+      entries.find((entry) => entry.author.kind === "agent" && entry.message.turnId === openedTurnId)?.author.id;
+    const replyMessages = entries.flatMap((entry) => (entry.author.id === agentId ? [entry.message] : []));
+    const memberActivity = (startingTaskIds?: readonly string[]) =>
+      channelTaskActivities(page?.tasks ?? [], entries, leadAgentId, startingTaskIds).find(
+        (candidate) => candidate.agentId === agentId,
+      );
+    const activity = memberActivity();
+    return {
+      messages: shown.map((entry) => entry.message),
+      activeTurnId: activity ? (activity.turnId ?? latestTurnId(replyMessages)) : null,
+      hasOlder: page?.olderCursor != null,
+      olderLoading: older === "loading",
+      olderError: older === "failed",
+      loadOlder,
+      agentId,
+      loaded: page !== undefined,
+      replyExpected: memberActivity(page?.startingTaskIds) !== undefined,
+      runningTurnId: activity?.turnId ?? null,
+      runningTurnMayBeOld: replyMessages.findLast((message) => message.turnId)?.status !== "streaming",
+      replyMessages,
+    };
+  }, [channelId, page, leadAgentId, openedTurnId, memberAgentId, older, loadOlder]);
+}
+
+function useTurnConversation(agentId: string, serverId: string, taskId: string | undefined): TurnConversation {
+  const queryScope = useQueryScope();
+  const conversation = useAgentConversation(agentId);
+  const liveActivity = openTurnActivity(useAgentActivity(agentId), conversation);
+  const loadOlderMessages = useMobileWorkspaceSelector((current) => current.loadOlderMessages);
+  const loadOlder = useCallback(() => loadOlderMessages(agentId, serverId), [loadOlderMessages, agentId, serverId]);
   const taskConversation = useQuery<ConversationSnapshot>({
     queryKey: queryKeys.agentTaskConversation(queryScope, serverId, taskId ?? ""),
     queryFn: skipToken,
@@ -166,66 +325,206 @@ function useTurnConversation(agentId: string, serverId: string, taskId: string |
     queryKey: queryKeys.agentTasks(queryScope, serverId, agentId),
     queryFn: skipToken,
   });
-  if (taskId === undefined)
-    return { messages: conversation?.messages ?? NO_MESSAGES, activeTurnId: conversation?.activeTurnId ?? null };
+  const taskOlder = useThreadOlderMessages({
+    serverId,
+    agentId,
+    taskId: taskId ?? "",
+    snapshot: taskConversation.data,
+    enabled: taskId !== undefined && agentId !== "",
+  });
+  if (taskId === undefined) {
+    const messages = conversation?.messages ?? NO_MESSAGES;
+    const activeTurnId = conversation?.activeTurnId ?? null;
+    const otherThread = Boolean(
+      liveActivity?.threadId && conversation?.threadId && liveActivity.threadId !== conversation.threadId,
+    );
+    return {
+      messages,
+      activeTurnId,
+      hasOlder: Boolean(conversation?.pageInfo.hasOlder && !conversation.detached),
+      olderLoading: conversation?.olderLoading ?? false,
+      olderError: conversation?.olderError ?? false,
+      loadOlder,
+      loaded: conversation !== undefined,
+      replyExpected: liveActivity !== undefined && !otherThread,
+      runningTurnId: liveActivity?.turnId === activeTurnId ? activeTurnId : null,
+      runningTurnMayBeOld: false,
+      replyMessages: messages,
+    };
+  }
+  const task = tasks.data?.tasks.find((candidate) => candidate.id === taskId);
+  const activeTurnId = task?.activeTurnId ?? null;
+  const messages = taskOlder.messages ?? NO_MESSAGES;
   return {
-    messages: taskConversation.data?.messages ?? NO_MESSAGES,
-    activeTurnId: tasks.data?.tasks.find((task) => task.id === taskId)?.activeTurnId ?? null,
+    messages,
+    activeTurnId,
+    hasOlder: taskOlder.hasOlder,
+    olderLoading: taskOlder.olderLoading,
+    olderError: taskOlder.olderError,
+    loadOlder: taskOlder.loadOlder,
+    loaded: taskOlder.messages !== undefined,
+    replyExpected: task?.state === "running",
+    runningTurnId: activeTurnId,
+    runningTurnMayBeOld: false,
+    replyMessages: messages,
   };
 }
 
-/**
- * Each thought of one turn in full, with the progress lines between them, in the order they came.
- * While the turn runs, the sheet shows new text as it comes and keeps the newest text in view,
- * until the reader scrolls up. "Latest" then goes back to it.
- */
+interface StepWindow {
+  topId: string | null;
+  bottomId: string | null;
+}
+
 export function TurnThinkingScreen() {
   const text = useText();
   const { t } = text;
-  const params = useLocalSearchParams<{ agentId: string; turnId: string; serverId?: string; taskId?: string }>();
-  const agentId = firstParam(params.agentId) ?? "";
-  const turnId = firstParam(params.turnId) ?? "";
+  const params = useLocalSearchParams<{
+    agentId?: string;
+    turnId?: string;
+    serverId?: string;
+    taskId?: string;
+    channelId?: string;
+  }>();
+  const openedTurnId = firstParam(params.turnId) ?? "";
+  const agentParam = firstParam(params.agentId);
   const taskId = firstParam(params.taskId);
   const serverParam = firstParam(params.serverId);
+  const channelConversation = useChannelTurnConversation(
+    serverParam ?? "",
+    firstParam(params.channelId),
+    openedTurnId,
+    agentParam,
+  );
+  const agentId = agentParam ?? channelConversation?.agentId ?? "";
   const agent = useMobileWorkspaceSelector((current) =>
     current.agents.find(
       (candidate) => candidate.id === agentId && (serverParam === undefined || candidate.serverId === serverParam),
     ),
   );
   const serverId = serverParam ?? agent?.serverId ?? "";
-  const { messages, activeTurnId } = useTurnConversation(agentId, serverId, taskId);
-  const lines = useTurnStepLines(serverId)[turnId];
+  const remoteContent = useRemoteChatContent(serverId);
+  const agentConversation = useTurnConversation(channelConversation ? "" : agentId, serverId, taskId);
+  const turnConversation = channelConversation ?? agentConversation;
+  const { messages, activeTurnId, hasOlder, olderLoading, olderError, loadOlder } = turnConversation;
+  const followedTurnId = useFollowedTurnId(turnConversation, openedTurnId);
+  const turnId = followedTurnId ?? "";
+  const online = useMobileWorkspaceSelector((current) =>
+    showsOnline(current.servers.find((server) => server.id === serverId)),
+  );
+  const replyMissing = useReplyMissing(followedTurnId === null, turnConversation.replyExpected, online);
+  const awaitingReply = followedTurnId === null && !replyMissing;
+  const shownTurnIds = useMemo(() => [turnId], [turnId]);
+  const lines = useTurnStepLinesOf(serverId, shownTurnIds)[turnId];
   const steps = useMemo(() => turnThinkingSteps(messages, turnId, lines), [messages, turnId, lines]);
   const times = useMemo(() => turnTimes(messages, turnId), [messages, turnId]);
-  const running = activeTurnId === turnId;
+  const running = followedTurnId !== null && activeTurnId === followedTurnId;
+  const live = running || awaitingReply;
   const elapsed = useElapsedSeconds(times?.startedAt ?? null, running);
   const seconds = running ? elapsed : times ? Math.round((times.endedAt - times.startedAt) / 1000) : null;
   const reducedMotion = useReducedMotion();
   const [foreground, muted, accent, rail] = useThemeColor(["foreground", "muted", "accent", "separator"]);
+  const needsEarlier = followedTurnId !== null && hasOlder && !turnStartLoaded(messages, turnId);
+
+  const openWindow = (): StepWindow =>
+    running
+      ? { topId: steps.length > STEP_PAGE ? (steps.at(-STEP_PAGE)?.id ?? null) : null, bottomId: null }
+      : { topId: null, bottomId: steps.length > STEP_PAGE ? (steps[STEP_PAGE - 1]?.id ?? null) : null };
+  const [stepWindow, setStepWindow] = useState<StepWindow | null>(null);
+  const shownWindow = stepWindow ?? openWindow();
+  useEffect(() => {
+    if (stepWindow === null && steps.length > 0) setStepWindow(shownWindow);
+  });
+  const lastIndices = useRef({ top: 0, bottom: STEP_PAGE });
+  const indexOf = (id: string | null, empty: number, fallback: number) => {
+    if (id === null) return empty;
+    const index = steps.findIndex((step) => step.id === id);
+    return index >= 0 ? index : Math.min(fallback, steps.length);
+  };
+  const topIndex = indexOf(shownWindow.topId, 0, lastIndices.current.top);
+  const endIndex = Math.max(topIndex, indexOf(shownWindow.bottomId, steps.length - 1, lastIndices.current.bottom) + 1);
+  const shownSteps = steps.slice(topIndex, endIndex);
+
+  const seen = useRef<Set<string> | null>(null);
+  seen.current ??= new Set(steps.map((step) => step.id));
+  let newestSeen = steps.length - 1;
+  while (newestSeen >= 0 && !seen.current.has(steps[newestSeen]?.id ?? "")) newestSeen -= 1;
+  const arrivedFrom = newestSeen + 1;
+  useLayoutEffect(() => {
+    lastIndices.current = { top: topIndex, bottom: endIndex - 1 };
+    for (const step of steps) seen.current?.add(step.id);
+  }, [steps, topIndex, endIndex]);
 
   const scroll = useRef<KeyboardAwareScrollViewRef>(null);
   const following = useRef(true);
   const [behind, setBehind] = useState(false);
-  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+  const offset = useRef(0);
+  const atTop = useRef(true);
+  const positions = useRef(new Map<string, number>()).current;
+  const anchor = useRef<{ id: string; y: number; at: number } | null>(null);
+  const onStepLayout = useCallback(
+    (id: string, y: number) => {
+      positions.set(id, y);
+      const held = anchor.current;
+      if (held?.id !== id || held.y === y) return;
+      anchor.current = null;
+      scroll.current?.scrollTo({ y: offset.current + y - held.y, animated: false });
+    },
+    [positions],
+  );
+  const holdFirstStep = () => {
+    const first = shownSteps[0];
+    const y = first && positions.get(first.id);
+    if (first && y !== undefined) anchor.current = { id: first.id, y, at: Date.now() };
+  };
+  const loadEarlier = () => {
+    if (topIndex !== 0 || !needsEarlier || olderLoading || olderError) return;
+    holdFirstStep();
+    void loadOlder().catch(() => undefined);
+  };
+  const showEarlier = () => {
+    if (topIndex === 0) return loadEarlier();
+    if (anchor.current && Date.now() - anchor.current.at < ANCHOR_WAIT_MS) return;
+    holdFirstStep();
+    const top = Math.max(0, topIndex - STEP_PAGE);
+    setStepWindow({ ...shownWindow, topId: top === 0 ? null : (steps[top]?.id ?? null) });
+  };
+  const showLater = () => {
+    if (shownWindow.bottomId === null) return;
+    const bottom = endIndex - 1 + STEP_PAGE;
+    setStepWindow({ ...shownWindow, bottomId: bottom >= steps.length - 1 ? null : (steps[bottom]?.id ?? null) });
+  };
+  const followTopId =
+    running && shownWindow.bottomId === null && endIndex - topIndex > FOLLOW_STEPS
+      ? (steps[endIndex - STEP_PAGE]?.id ?? null)
+      : null;
+  useEffect(() => {
+    if (followTopId !== null && following.current && !atTop.current)
+      setStepWindow({ topId: followTopId, bottomId: null });
+  }, [followTopId]);
+  const loadEarlierNow = useRef(loadEarlier);
+  loadEarlierNow.current = loadEarlier;
+  useEffect(() => {
+    if (needsEarlier && !olderLoading && atTop.current) loadEarlierNow.current();
+  }, [needsEarlier, olderLoading]);
+
+  const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentInset, contentSize, layoutMeasurement } = event.nativeEvent;
+    offset.current = contentOffset.y;
     const atEnd = contentOffset.y + layoutMeasurement.height >= contentSize.height - FOLLOW_SLACK;
     following.current = atEnd;
     if (atEnd) setBehind(false);
-  }, []);
-  // iOS `scrollToEnd` sets an offset of 0 when the content is shorter than the sheet, and that puts
-  // the content under the transparent header. Content that fits below the header stays where the
-  // inset puts it. The sheet and the content can measure in either order, so both run the same check.
+    atTop.current = contentOffset.y + (contentInset?.top ?? 0) < WINDOW_EDGE;
+    if (atTop.current) showEarlier();
+    if (contentOffset.y + layoutMeasurement.height >= contentSize.height - WINDOW_EDGE) showLater();
+  };
   const headerHeight = useContext(HeaderHeightContext) ?? 0;
-  // iOS: the transparent header covers the top of the sheet. Android: the header is above the sheet.
   const coveredTop = isIOS ? headerHeight : 0;
   const viewportHeight = useRef(0);
   const contentHeight = useRef(0);
-  // A finished turn opens at its first thought. A running turn opens at its newest text.
   const opened = useRef(false);
   const placed = useRef(false);
   const follow = useCallback(() => {
     if (!running || viewportHeight.current === 0 || contentHeight.current === 0) return;
-    // The first measured pass puts the sheet at the end at once. After it, a new step slides into view.
     const first = !placed.current;
     placed.current = true;
     if (contentHeight.current <= viewportHeight.current - coveredTop) return;
@@ -244,20 +543,20 @@ export function TurnThinkingScreen() {
       contentHeight.current = height;
       if (!opened.current) {
         opened.current = true;
-        following.current = running;
+        following.current = live;
       }
       follow();
     },
-    [running, follow],
+    [live, follow],
   );
   const toLatest = useCallback(() => {
     following.current = true;
     setBehind(false);
-    scroll.current?.scrollToEnd({ animated: true });
-  }, []);
+    scroll.current?.scrollToEnd({ animated: !reducedMotion });
+  }, [reducedMotion]);
 
   const stepCount = t("mobile.chat.thinking.steps", { count: steps.length });
-  const title = running
+  const title = live
     ? t("mobile.chat.thinking.titleLive")
     : seconds !== null
       ? t("mobile.chat.thinking.titleDone", { duration: turnDuration(seconds, text) })
@@ -267,7 +566,9 @@ export function TurnThinkingScreen() {
         steps: stepCount,
         duration: elapsed === null ? "" : turnDuration(elapsed, text),
       })
-    : stepCount;
+    : followedTurnId === null
+      ? null
+      : stepCount;
 
   return (
     <View style={{ flex: 1 }} onLayout={onLayout}>
@@ -279,29 +580,35 @@ export function TurnThinkingScreen() {
         contentContainerClassName="px-5 pb-safe-offset-8 pt-5"
         keyboardAware={false}
       >
-        {/* The steps that are there when the sheet opens show at once. Only new steps animate. */}
         <LayoutAnimationConfig skipEntering>
           <View className="mb-4 flex-row items-center gap-2">
-            {running ? <View className="size-2 rounded-full bg-success" /> : null}
+            {live ? <View className="size-2 rounded-full bg-success" /> : null}
             <Typography.Paragraph type="body-xs" className="text-muted">
-              {agent ? `${agent.name} · ${status}` : status}
+              {[agent?.name, status].filter(Boolean).join(" · ")}
             </Typography.Paragraph>
           </View>
           {steps.length === 0 ? (
             <Typography.Paragraph type="body-sm" className="text-muted">
-              {running ? t("mobile.chat.activity.thinking") : t("mobile.chat.thinking.empty")}
+              {live
+                ? t("mobile.chat.activity.thinking")
+                : replyMissing
+                  ? t("mobile.chat.thinking.notStarted")
+                  : t("mobile.chat.thinking.empty")}
             </Typography.Paragraph>
           ) : (
-            steps.map((step, index) => (
+            shownSteps.map((step, index) => (
               <TimelineStep
                 key={step.id}
                 step={step}
-                last={index === steps.length - 1}
+                last={topIndex + index === steps.length - 1}
+                arrived={topIndex + index >= arrivedFrom}
                 foreground={foreground}
                 muted={muted}
                 accent={accent}
                 rail={rail}
                 reducedMotion={reducedMotion}
+                remoteContent={remoteContent}
+                onLayout={onStepLayout}
               />
             ))
           )}

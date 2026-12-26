@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
 import {
   AGENT_TASK_OUTCOMES,
+  AGENT_WELCOME_ITEM_TYPE,
   type AgentTaskOutcome,
   type AttachmentSummary,
+  CHANNEL_RESUME_ITEM_TYPE,
   type ConversationMessage,
 } from "@openbot/contracts/ipc";
 import { type DynamicRecord, isDynamicRecord, isOneOf, isString } from "@openbot/contracts/runtime-values";
@@ -16,6 +18,8 @@ import {
   optionalStringColumn,
   requiredStringColumn,
 } from "../database/database-rows";
+import { withTransaction } from "../database/sqlite-transaction";
+import { cachedStatement } from "../database/statement-cache";
 import { refreshThreadOrder } from "../database/thread-message-order";
 import type { OpenBotDatabase } from "../openbot-database";
 
@@ -25,13 +29,11 @@ export type AgentThreadOrigin = (typeof AGENT_THREAD_ORIGINS)[number];
 const AGENT_THREAD_TITLE_SOURCES = ["auto", "agent", "user"] as const;
 type AgentThreadTitleSource = (typeof AGENT_THREAD_TITLE_SOURCES)[number];
 
-/**
- * A side thread: a second conversation of one agent, with its own thread, next to the agent's own chat.
- *
- * `taskId` is the id that mailbox records, the drain's lanes and `agent-tasks-v1` clients use: the task id
- * of a thread from before migration 47, else the thread id. The two never collide: task ids start with
- * `agent-task-` and thread ids with `openbot-thread-`.
- */
+export interface ThreadListPosition {
+  updatedAt: string;
+  threadId: string;
+}
+
 export interface AgentThreadRecord {
   taskId: string;
   agentId: string;
@@ -39,32 +41,24 @@ export interface AgentThreadRecord {
   origin: AgentThreadOrigin;
   title: string;
   titleSource: AgentThreadTitleSource;
-  /** The end of the last turn. Null before the first turn ends. */
   outcome: AgentTaskOutcome | null;
-  /** The redacted provider error of the last failed turn. A new turn clears it. */
   error: string | null;
   createdAt: string;
   updatedAt: string;
-  /** An archived thread takes no message until it is restored. */
   closedAt: string | null;
-  /** Where a branch was copied from. Null for a thread that is not a branch. */
   branch: AgentThreadBranch | null;
+  routineId: string | null;
+  workflowId: string | null;
 }
 
-/** The `branch_*` columns: all three are set, or the thread is not a branch. */
 interface AgentThreadBranch {
-  /** The agent's own chat or a side thread. The id stays when the source is deleted. */
   sourceThreadId: string;
-  /** The message in the source that the person chose. */
   sourceMessageId: string;
-  /** The last copied row in the branch, by the shown order. */
   throughMessageId: string;
 }
 
-/** A branch and its copied conversation, which `copyBranchMessages` made. */
 export interface AgentThreadBranchInput {
   agentId: string;
-  /** The person's id for this branch action. A retry with the same id gets the same branch. */
   requestId: string;
   threadId: string;
   title: string;
@@ -78,16 +72,20 @@ export interface AgentThreadInput {
   origin: AgentThreadOrigin;
   title: string;
   titleSource: Exclude<AgentThreadTitleSource, "user">;
+  routineId?: string;
+  workflowId?: string;
+  archived?: boolean;
+  listed?: boolean;
 }
 
 const SELECT_THREAD = "SELECT *, COALESCE(legacy_task_id, thread_id) AS task_id FROM projection_agent_threads";
 
-/**
- * Owns `projection_agent_threads`. It never imports the database facade's callers.
- *
- * A thread creates a row in `projection_threads`, so it goes through `dispatch`, as a messaging link
- * does. Its event payload holds ids only: the event log is append-only and must not keep the title.
- */
+export function agentThreadCreationKey(threadId: string): string {
+  return `agent-thread:${threadId}`;
+}
+
+export const HIDDEN_ROUTINE_THREAD = "hidden-until-opened";
+
 export class AgentThreadStore {
   readonly #database: OpenBotDatabase;
 
@@ -95,12 +93,65 @@ export class AgentThreadStore {
     this.#database = database;
   }
 
-  /** The thread by its task id: the legacy task id, or the thread id of a newer thread. */
   task(taskId: string): AgentThreadRecord | null {
     const row = databaseRow(
+      cachedStatement(
+        this.#database.connection,
+        `${SELECT_THREAD} WHERE legacy_task_id = ? OR (legacy_task_id IS NULL AND thread_id = ?)`,
+      ).get(taskId, taskId),
+    );
+    return row ? decodeThread(row) : null;
+  }
+
+  threadForRoutine(agentId: string, routineId: string): AgentThreadRecord | null {
+    const row = databaseRow(
       this.#database.connection
-        .prepare(`${SELECT_THREAD} WHERE legacy_task_id = ? OR (legacy_task_id IS NULL AND thread_id = ?)`)
-        .get(taskId, taskId),
+        .prepare(`${SELECT_THREAD} WHERE agent_id = ? AND routine_id = ?`)
+        .get(agentId, routineId),
+    );
+    return row ? decodeThread(row) : null;
+  }
+
+  hiddenUntilOpened(threadId: string): boolean {
+    return this.#database.commandResult(agentThreadCreationKey(threadId)) === HIDDEN_ROUTINE_THREAD;
+  }
+
+  openRoutineThreads(): AgentThreadRecord[] {
+    return databaseRows(
+      this.#database.connection.prepare(`${SELECT_THREAD} WHERE archived_at IS NULL AND routine_id IS NOT NULL`).all(),
+    ).map(decodeThread);
+  }
+
+  routineThreadsOpenedBy(readerId: string): string[] {
+    return databaseRows(
+      this.#database.connection
+        .prepare(
+          `SELECT thread_id FROM projection_agent_threads AS t
+           WHERE routine_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM orchestration_events
+             WHERE aggregate_type = 'agent-thread' AND aggregate_id = t.thread_id
+               AND event_type = 'agent-thread.opened' AND json_extract(payload_json, '$.readerId') = ?
+           )`,
+        )
+        .all(readerId),
+    ).map((row) => requiredStringColumn(row, "thread_id"));
+  }
+
+  wasOpened(threadId: string): boolean {
+    return (
+      cachedStatement(
+        this.#database.connection,
+        `SELECT 1 FROM orchestration_events
+       WHERE aggregate_type = 'agent-thread' AND aggregate_id = ? AND event_type = 'agent-thread.opened' LIMIT 1`,
+      ).get(threadId) !== undefined
+    );
+  }
+
+  threadForWorkflow(agentId: string, workflowId: string): AgentThreadRecord | null {
+    const row = databaseRow(
+      this.#database.connection
+        .prepare(`${SELECT_THREAD} WHERE agent_id = ? AND workflow_id = ?`)
+        .get(agentId, workflowId),
     );
     return row ? decodeThread(row) : null;
   }
@@ -110,26 +161,55 @@ export class AgentThreadStore {
     return row ? decodeThread(row) : null;
   }
 
-  /** The open threads of this agent first, then the newest archived ones, up to `INPUT_LIMITS.agentTasks`. */
   list(agentId: string): AgentThreadRecord[] {
     return databaseRows(
       this.#database.connection
         .prepare(
           `${SELECT_THREAD} WHERE agent_id = ?
-           ORDER BY archived_at IS NOT NULL, updated_at DESC, thread_id LIMIT ?`,
+           ORDER BY archived_at IS NOT NULL, updated_at DESC, thread_id
+           LIMIT MAX(?, (SELECT COUNT(*) FROM projection_agent_threads WHERE agent_id = ? AND archived_at IS NULL))`,
         )
-        .all(agentId, INPUT_LIMITS.agentTasks),
+        .all(agentId, INPUT_LIMITS.agentTasks, agentId),
     ).map(decodeThread);
   }
 
-  /** The agent id and thread id of every side thread, for boot recovery. */
+  archivedPage(agentId: string, last: ThreadListPosition | null, limit: number): AgentThreadRecord[] {
+    const lastUpdatedAt = last?.updatedAt ?? null;
+    return databaseRows(
+      this.#database.connection
+        .prepare(
+          `${SELECT_THREAD} WHERE agent_id = ? AND archived_at IS NOT NULL
+           AND (? IS NULL OR updated_at < ? OR (updated_at = ? AND thread_id > ?))
+           ORDER BY updated_at DESC, thread_id LIMIT ?`,
+        )
+        .all(agentId, lastUpdatedAt, lastUpdatedAt, lastUpdatedAt, last?.threadId ?? null, limit),
+    ).map(decodeThread);
+  }
+
+  recent(
+    agentId: string,
+    after: string | null,
+    limit: number,
+    last: ThreadListPosition | null = null,
+  ): AgentThreadRecord[] {
+    const lastUpdatedAt = last?.updatedAt ?? null;
+    return databaseRows(
+      this.#database.connection
+        .prepare(
+          `${SELECT_THREAD} WHERE agent_id = ? AND (? IS NULL OR updated_at >= ?)
+           AND (? IS NULL OR updated_at < ? OR (updated_at = ? AND thread_id > ?))
+           ORDER BY updated_at DESC, thread_id LIMIT ?`,
+        )
+        .all(agentId, after, after, lastUpdatedAt, lastUpdatedAt, lastUpdatedAt, last?.threadId ?? null, limit),
+    ).map(decodeThread);
+  }
+
   executionThreads(): Array<{ id: string; threadId: string }> {
     return databaseRows(
       this.#database.connection.prepare("SELECT agent_id, thread_id FROM projection_agent_threads").all(),
     ).map((row) => ({ id: requiredStringColumn(row, "agent_id"), threadId: requiredStringColumn(row, "thread_id") }));
   }
 
-  /** The agent id and thread id of every open side thread, the newest first. */
   openExecutionThreads(): Array<{ id: string; threadId: string }> {
     return databaseRows(
       this.#database.connection
@@ -141,16 +221,34 @@ export class AgentThreadStore {
     ).map((row) => ({ id: requiredStringColumn(row, "agent_id"), threadId: requiredStringColumn(row, "thread_id") }));
   }
 
-  /** The task ids of the open threads of this agent, oldest first, so a thread that waits longer starts first. */
-  openTaskIds(agentId: string): string[] {
+  openTaskIds(agentId: string, scope: "all" | "ordinary" | "routine" = "all"): string[] {
+    const filter = scope === "all" ? "" : scope === "routine" ? "AND routine_id IS NOT NULL" : "AND routine_id IS NULL";
     return databaseRows(
-      this.#database.connection
-        .prepare(
-          `SELECT COALESCE(legacy_task_id, thread_id) AS task_id FROM projection_agent_threads
-           WHERE agent_id = ? AND archived_at IS NULL ORDER BY created_at, thread_id`,
-        )
-        .all(agentId),
+      cachedStatement(
+        this.#database.connection,
+        `SELECT COALESCE(legacy_task_id, thread_id) AS task_id FROM projection_agent_threads
+           WHERE agent_id = ? AND archived_at IS NULL ${filter} ORDER BY created_at, thread_id`,
+      ).all(agentId),
     ).map((row) => requiredStringColumn(row, "task_id"));
+  }
+
+  threadIdsWithUserMessages(threadIds: readonly string[]): Set<string> {
+    if (threadIds.length === 0) return new Set();
+    return new Set(
+      databaseRows(
+        this.#database.connection
+          .prepare(
+            `SELECT thread.thread_id FROM projection_threads AS thread
+             WHERE thread.thread_id IN (${threadIds.map(() => "?").join(", ")})
+               AND EXISTS (
+                 SELECT 1 FROM projection_thread_messages AS message
+                 WHERE message.thread_id = thread.thread_id AND message.author = 'user'
+                   AND (message.item_type IS NULL
+                     OR message.item_type NOT IN ('routine', '${AGENT_WELCOME_ITEM_TYPE}', '${CHANNEL_RESUME_ITEM_TYPE}')))`,
+          )
+          .all(...threadIds),
+      ).map((row) => requiredStringColumn(row, "thread_id")),
+    );
   }
 
   taskIdsForAgent(agentId: string): string[] {
@@ -171,14 +269,12 @@ export class AgentThreadStore {
     ).map((row) => requiredStringColumn(row, "thread_id"));
   }
 
-  /** The titles of all threads of this agent, open and archived. */
   titles(agentId: string): string[] {
     return databaseRows(
       this.#database.connection.prepare("SELECT title FROM projection_agent_threads WHERE agent_id = ?").all(agentId),
     ).map((row) => requiredStringColumn(row, "title"));
   }
 
-  /** The branch that an earlier call with this request id made, while it exists. */
   branchFor(agentId: string, requestId: string): AgentThreadRecord | null {
     const result = this.#database.commandResult(branchCommandId(agentId, requestId));
     if (!isDynamicRecord(result) || !isString(result.threadId)) return null;
@@ -186,11 +282,6 @@ export class AgentThreadStore {
     return thread?.agentId === agentId ? thread : null;
   }
 
-  /**
-   * The rows of a thread that a branch from `messageId` copies, in stored order: every group (a turn,
-   * or a message alone) up to and with the chosen message's group. Null when the message is not a
-   * finished message of the agent in this thread.
-   */
   branchSource(threadId: string, messageId: string): ConversationMessage[] | null {
     const db = this.#database.connection;
     const chosen = databaseRow(
@@ -218,12 +309,6 @@ export class AgentThreadStore {
     return rows.map((row) => decodeConversationMessageJson(requiredStringColumn(row, "message_json")));
   }
 
-  /**
-   * Creates a branch: a side thread with a copy of a conversation, in one transaction. A retry with
-   * the same request id returns the branch that the first call made. The thread event holds the
-   * copied conversation, as each conversation write does, so a replay rebuilds it; the side-thread
-   * event holds ids only.
-   */
   branch(input: AgentThreadBranchInput): AgentThreadRecord {
     const result = this.#database.dispatch(
       branchCommandId(input.agentId, input.requestId),
@@ -268,7 +353,6 @@ export class AgentThreadStore {
           now,
           conversationSequence,
         );
-        // No usage row and no turn row: the copied turns ran, and were counted, in the source.
         const insertMessage = db.prepare(`
           INSERT INTO projection_thread_messages (
             thread_id, message_id, turn_id, author, status, item_type, created_at,
@@ -338,11 +422,10 @@ export class AgentThreadStore {
     return created;
   }
 
-  /** Creates the side thread and its conversation in one transaction. */
   create(input: AgentThreadInput): AgentThreadRecord {
     const threadId = `openbot-thread-${randomUUID()}`;
     this.#database.dispatch(
-      `agent-thread:${threadId}`,
+      agentThreadCreationKey(threadId),
       [
         {
           aggregateType: "agent-thread",
@@ -365,10 +448,22 @@ export class AgentThreadStore {
         db.prepare(
           `INSERT INTO projection_agent_threads
              (thread_id, agent_id, legacy_task_id, origin, title, title_source, outcome, error, created_at,
-              updated_at, archived_at, last_event_sequence)
-           VALUES (?, ?, NULL, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?)`,
-        ).run(threadId, input.agentId, input.origin, input.title, input.titleSource, now, now, sequence);
-        return null;
+              updated_at, archived_at, last_event_sequence, routine_id, workflow_id)
+           VALUES (?, ?, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          threadId,
+          input.agentId,
+          input.origin,
+          input.title,
+          input.titleSource,
+          now,
+          now,
+          input.archived ? now : null,
+          sequence,
+          input.routineId ?? null,
+          input.workflowId ?? null,
+        );
+        return input.routineId && !input.listed ? HIDDEN_ROUTINE_THREAD : null;
       },
     );
     const created = this.taskForThread(threadId);
@@ -376,7 +471,6 @@ export class AgentThreadStore {
     return created;
   }
 
-  /** A rename by a person. The title no longer follows the first message. */
   rename(threadId: string, title: string): void {
     this.#database.dispatch(
       `agent-thread-renamed:${threadId}:${randomUUID()}`,
@@ -391,25 +485,85 @@ export class AgentThreadStore {
     );
   }
 
-  /** Records the end of the thread's last turn. */
+  retitle(threadId: string, title: string): void {
+    this.#database.dispatch(
+      `agent-thread-retitled:${threadId}:${randomUUID()}`,
+      [{ aggregateType: "agent-thread", aggregateId: threadId, eventType: "agent-thread.renamed", payload: {} }],
+      (db, sequences) => {
+        db.prepare(
+          `UPDATE projection_agent_threads SET title = ?, last_event_sequence = ?
+           WHERE thread_id = ? AND title_source <> 'user'`,
+        ).run(title, sequences[0] ?? 0, threadId);
+        return null;
+      },
+    );
+  }
+
+  nameAutomatically(threadId: string, title: string): void {
+    this.#database.dispatch(
+      `agent-thread-named:${threadId}:${randomUUID()}`,
+      [{ aggregateType: "agent-thread", aggregateId: threadId, eventType: "agent-thread.renamed", payload: {} }],
+      (db, sequences) => {
+        db.prepare(
+          `UPDATE projection_agent_threads SET title = ?, title_source = 'agent', last_event_sequence = ?
+           WHERE thread_id = ? AND title_source = 'auto'`,
+        ).run(title, sequences[0] ?? 0, threadId);
+        return null;
+      },
+    );
+  }
+
   setOutcome(taskId: string, outcome: AgentTaskOutcome): void {
     this.#database.connection
       .prepare(`UPDATE projection_agent_threads SET outcome = ?, updated_at = ? WHERE ${BY_TASK_ID}`)
       .run(outcome, new Date().toISOString(), taskId, taskId);
   }
 
-  /** Keeps the error of the thread's last turn, or clears it when a turn starts. */
   setError(taskId: string, error: string | null): void {
     this.#database.connection
       .prepare(`UPDATE projection_agent_threads SET error = ? WHERE ${BY_TASK_ID}`)
       .run(error, taskId, taskId);
   }
 
-  /** Marks new activity, so the thread lists first among its peers. */
   touch(taskId: string): void {
     this.#database.connection
       .prepare(`UPDATE projection_agent_threads SET updated_at = ? WHERE ${BY_TASK_ID}`)
       .run(new Date().toISOString(), taskId, taskId);
+  }
+
+  deferArchive(threadId: string): void {
+    this.#database.dispatch(
+      `agent-thread-archive:${threadId}`,
+      [
+        {
+          aggregateType: "agent-thread-archive",
+          aggregateId: threadId,
+          eventType: "agent-thread.archive-pending",
+          payload: {},
+        },
+      ],
+      () => null,
+    );
+  }
+
+  pendingArchives(): AgentThreadRecord[] {
+    return databaseRows(
+      this.#database.connection
+        .prepare(
+          `${SELECT_THREAD} WHERE archived_at IS NULL AND thread_id IN (
+             SELECT aggregate_id FROM orchestration_events WHERE aggregate_type = 'agent-thread-archive'
+           )`,
+        )
+        .all(),
+    ).map(decodeThread);
+  }
+
+  finishDeferredArchive(task: AgentThreadRecord): void {
+    const db = this.#database.connection;
+    withTransaction(db, () => {
+      this.close(task.taskId);
+      deleteAggregateHistory(db, "agent-thread-archive", [task.threadId]);
+    });
   }
 
   close(taskId: string): void {
@@ -427,16 +581,11 @@ export class AgentThreadStore {
       .run(new Date().toISOString(), taskId, taskId);
   }
 
-  /**
-   * Removes one side thread with its conversation, attachments and history. The caller stops its turns,
-   * cancels its queued messages and releases its provider sessions first.
-   */
   delete(taskId: string): void {
     const thread = this.task(taskId);
     if (!thread) return;
     this.#database.dispatch(
       `agent-thread-deleted:${thread.threadId}:${randomUUID()}`,
-      // Recorded on the agent: the thread's own history goes below.
       [
         {
           aggregateType: "agent-threads",
@@ -452,10 +601,6 @@ export class AgentThreadStore {
     );
   }
 
-  /**
-   * Removes every side thread of an agent, with the conversations and their history. The caller releases
-   * the provider sessions of `threadIdsForAgent` first.
-   */
   deleteForAgent(agentId: string): void {
     const threads = databaseRows(
       this.#database.connection.prepare(`${SELECT_THREAD} WHERE agent_id = ?`).all(agentId),
@@ -479,17 +624,10 @@ export class AgentThreadStore {
   }
 }
 
-/** One branch action of one agent: the receipt of this command makes a retry return the same branch. */
 function branchCommandId(agentId: string, requestId: string): string {
   return `agent-thread-branch:${agentId}:${requestId}`;
 }
 
-/**
- * The branch's copy of the source rows, in the same order. Each row gets a new id; its turn, author,
- * item type, time and content stay. Reactions and queue state stay in the source. A reply link names
- * the copy of its target, or goes when the target was not copied. `files` maps a source attachment id
- * to the branch's copy of the file; an attachment with no copy keeps its card as it is.
- */
 export function copyBranchMessages(
   messages: readonly ConversationMessage[],
   files: ReadonlyMap<string, AttachmentSummary>,
@@ -513,8 +651,12 @@ const BY_TASK_ID = "(legacy_task_id = ? OR (legacy_task_id IS NULL AND thread_id
 
 type Connection = OpenBotDatabase["connection"];
 
-/** The history of a migrated thread is also under its old task aggregate. The thread row takes the side-thread row. */
 function deleteThreadRows(db: Connection, threads: readonly AgentThreadRecord[]): void {
+  deleteAggregateHistory(
+    db,
+    "agent-thread-archive",
+    threads.map((thread) => thread.threadId),
+  );
   deleteAggregateHistory(
     db,
     "agent-task",
@@ -560,5 +702,7 @@ function decodeThread(row: DynamicRecord): AgentThreadRecord {
       sourceThreadId !== null && sourceMessageId !== null && throughMessageId !== null
         ? { sourceThreadId, sourceMessageId, throughMessageId }
         : null,
+    routineId: optionalStringColumn(row, "routine_id"),
+    workflowId: optionalStringColumn(row, "workflow_id"),
   };
 }

@@ -1,27 +1,13 @@
-// The provider-aware base schema that protocols 4 to 8 share. Each version file passes its own
-// profile to `createProviderAwareCodec`; the profile is the only part of the schema that differs between
-// these versions. Versions 1-3 retain their own codec.
 import { PROVIDER_ID_PATTERN } from "../agent-providers";
 import { type DynamicRecord, isBoolean, isDynamicRecord, isNumber, isString } from "../runtime-values";
+import { TEAM_PROTOCOL_CAPABILITY_LIMITS } from "./capability-limits";
+import { teamRoutePathname } from "./route-pathname";
 
-/**
- * What a released provider-aware protocol accepts. Each list is frozen with its protocol version: a value
- * added to a list is a new protocol version, never an edit to a released profile. `"open"` accepts every
- * id that `OPEN_PROVIDER_ID` matches, so a new provider needs no new protocol version; only an open
- * profile carries the `displayName` of a provider status row, for a peer that does not know the id.
- */
 export interface ProviderAwareProfile {
-  /** Agent `provider`, provider status `id`, and model option `provider` values. */
   readonly providers: readonly string[] | "open";
-  /** Agent auth `kind` values for a signed-in account, next to `unknown`, `signed-out` and `unsupported`. */
   readonly authKinds: readonly string[] | "open";
-  /** The charset and length of an agent summary `model`. It must not have the `g` or `y` flag. */
   readonly agentModel: RegExp;
   readonly maximumCapabilities?: number;
-  /**
-   * Agent `reasoningEffort` and model option effort values. Without it, the five levels that protocols
-   * 4 to 8 shipped with.
-   */
   readonly reasoningEfforts?: readonly string[];
 }
 
@@ -31,7 +17,6 @@ function isProfileReasoningEffort(profile: ProviderAwareProfile, value: unknown)
   return isProviderAwareOneOf(profile.reasoningEfforts ?? PROVIDER_AWARE_REASONING_EFFORTS, value);
 }
 
-/** Binds the codec entry points that read the profile; the other exports do not depend on it. */
 export function createProviderAwareCodec(profile: ProviderAwareProfile) {
   return {
     decodeEvent: (value: unknown): TeamProtocolProviderAwareEventDecodeResult =>
@@ -50,7 +35,6 @@ export function createProviderAwareCodec(profile: ProviderAwareProfile) {
   };
 }
 
-/** A provider id or auth kind of an open profile: lower case, as `provider-accounts-v1` bounds it. */
 export const OPEN_PROVIDER_ID = PROVIDER_ID_PATTERN;
 
 export const TEAM_PROTOCOL_VERSION_HEADER = "OpenBot-Protocol-Version";
@@ -340,7 +324,6 @@ function isTeamProtocolProviderAwareEventType(
   return TEAM_PROTOCOL_ProviderAware_EVENT_TYPE_SET.has(value);
 }
 
-// This is the frozen v1 wire validator. Do not replace its nested checks with current IPC validators.
 function isTeamProtocolProviderAwareKnownEvent(
   profile: ProviderAwareProfile,
   value: DynamicRecord,
@@ -353,7 +336,7 @@ function isTeamProtocolProviderAwareKnownEvent(
     case "bots-changed":
       return (
         Array.isArray(value.bots) &&
-        value.bots.length <= 100 &&
+        value.bots.length <= 500 &&
         value.bots.every((bot) => isProviderAwareBotSummary(profile, bot))
       );
     case "memories-changed":
@@ -476,7 +459,7 @@ function isProviderAwareBotSummary(
     isProviderAwareIdentifier(value.id) &&
     isProviderAwareBoundedString(value.name, 80) &&
     isProviderAwareBoundedString(value.title, 120) &&
-    isProviderAwareBoundedString(value.description, 16_000) &&
+    isProviderAwareBoundedString(value.description, 2_000) &&
     isBoolean(value.notifications) &&
     isProfileProvider(profile.providers, value.provider) &&
     isString(value.model) &&
@@ -536,7 +519,6 @@ function isProviderAwareSidebarLayout(value: unknown): value is TeamProtocolProv
   );
 }
 
-/** Also checks the task conversations of `agent-tasks-v1`, after their keys are put in the wire spelling. */
 export function isProviderAwareConversationSnapshot(value: unknown): value is TeamProtocolProviderAwareJsonObject {
   return (
     isTeamProtocolProviderAwareJsonObject(value) &&
@@ -811,16 +793,16 @@ function isProviderAwareRuntimeSnapshot(value: unknown): value is TeamProtocolPr
   return (
     isTeamProtocolProviderAwareJsonObject(value) &&
     Array.isArray(value.bots) &&
-    value.bots.length <= 100 &&
+    value.bots.length <= 500 &&
     value.bots.every(isProviderAwareRuntimeBot) &&
     Array.isArray(value.activeTurns) &&
-    value.activeTurns.length <= 100 &&
+    value.activeTurns.length <= 500 &&
     value.activeTurns.every(isProviderAwareRuntimeTurn) &&
     Array.isArray(value.work) &&
     value.work.length <= 7 &&
     value.work.every(isProviderAwareRuntimeWork) &&
     Array.isArray(value.latestMessages) &&
-    value.latestMessages.length <= 100 &&
+    value.latestMessages.length <= 500 &&
     value.latestMessages.every(isProviderAwareRuntimeMessage) &&
     isBoolean(value.attentionComplete) &&
     Array.isArray(value.pendingPrompts) &&
@@ -834,7 +816,7 @@ function isProviderAwareRuntimeSnapshot(value: unknown): value is TeamProtocolPr
     value.pendingBrowserTakeovers.every(isProviderAwareBrowserTakeover) &&
     value.pendingPrompts.length + value.pendingApprovals.length + value.pendingBrowserTakeovers.length <= 4 &&
     Array.isArray(value.failedTurns) &&
-    value.failedTurns.length <= 100 &&
+    value.failedTurns.length <= 500 &&
     value.failedTurns.every(isProviderAwareFailedTurn)
   );
 }
@@ -1083,7 +1065,7 @@ export interface TeamProtocolSupportProviderAware {
 
 export function decodeTeamProtocolSupportProviderAware(
   value: unknown,
-  maximumCapabilities = 64,
+  maximumCapabilities: number = TEAM_PROTOCOL_CAPABILITY_LIMITS[4],
 ): TeamProtocolSupportProviderAware {
   if (!isDynamicRecord(value) || !isString(value.appVersion) || value.appVersion.length > 64) {
     throw new Error("Invalid Team API compatibility response.");
@@ -1141,7 +1123,6 @@ interface TeamProtocolProviderAwareHttpContract {
   response: TeamProtocolProviderAwareHttpPayloadKind;
 }
 
-// This registry is the frozen v1 HTTP surface. A new route or a changed payload must use a new protocol.
 const TEAM_PROTOCOL_ProviderAware_HTTP_CONTRACTS = {
   "GET compatibility": { request: "none", response: "object" },
   "GET identity": { request: "none", response: "nullable-object" },
@@ -1670,7 +1651,6 @@ function projectProviderAwareSidebarLayout(value: unknown): TeamProtocolProvider
   return projected;
 }
 
-/** Also projects the task conversations of `agent-tasks-v1`, with no read state. */
 export function projectProviderAwareConversation(
   value: unknown,
   page: boolean,
@@ -1965,7 +1945,7 @@ function projectProviderAwareRemoteDisplay(value: unknown): TeamProtocolProvider
   return projectProviderAwareObject(value, ["id", "label", "width", "height", "primary"]);
 }
 
-function projectProviderAwareConversationSearch(value: unknown): TeamProtocolProviderAwareJsonObject {
+export function projectProviderAwareConversationSearch(value: unknown): TeamProtocolProviderAwareJsonObject {
   const projected = projectProviderAwareObject(
     value,
     TEAM_PROTOCOL_ProviderAware_HTTP_RESPONSE_KEYS["GET message-search"],
@@ -2067,14 +2047,11 @@ function projectProviderAwareRoutineSchedule(value: DynamicRecord): TeamProtocol
   }
 }
 
-// The host encodes every JSON response through this adapter, so a path `TEAM_API_ROUTES` builds that this
-// frozen list cannot name is a route no client can be answered on. Classification only: it reads the
-// list below and decides nothing, so exporting it leaves every released response meaning what it did.
 export function teamProtocolProviderAwareHttpRoute(
   method: string,
   path: string,
 ): TeamProtocolProviderAwareHttpRoute | null {
-  const pathname = new URL(path, "http://openbot.invalid").pathname;
+  const pathname = teamRoutePathname(path);
   const exact: Record<string, TeamProtocolProviderAwareHttpRoute> = {
     "GET /v1/compatibility": "GET compatibility",
     "GET /v1/identity": "GET identity",
@@ -2242,7 +2219,7 @@ function validateTeamProtocolProviderAwareHttpRequest(
     case "POST agents":
       valid =
         isProviderAwareLimitedString(value.name, 80) &&
-        isProviderAwareBoundedString(value.description, 16_000) &&
+        isProviderAwareBoundedString(value.description, 2_000) &&
         isString(value.avatarSeed) &&
         (value.avatarHue === null ||
           isProviderAwareOneOf([0, 30, 55, 100, 150, 185, 215, 245, 280, 320], value.avatarHue)) &&
@@ -2829,7 +2806,7 @@ function isProviderAwareRoutineRun(value: unknown): boolean {
   );
 }
 
-function isProviderAwareConversationSearch(value: unknown): boolean {
+export function isProviderAwareConversationSearch(value: unknown): boolean {
   return (
     isDynamicRecord(value) &&
     Array.isArray(value.results) &&
@@ -2906,7 +2883,7 @@ function isProviderAwareBotUpdate(profile: ProviderAwareProfile, value: TeamProt
   return (
     (value.name === undefined || isProviderAwareBoundedString(value.name, 80)) &&
     (value.title === undefined || isProviderAwareBoundedString(value.title, 120)) &&
-    (value.description === undefined || isProviderAwareBoundedString(value.description, 16_000)) &&
+    (value.description === undefined || isProviderAwareBoundedString(value.description, 2_000)) &&
     (value.notifications === undefined || isBoolean(value.notifications)) &&
     (value.provider === undefined || isProfileProvider(profile.providers, value.provider)) &&
     (value.model === undefined || isProviderAwareBoundedString(value.model, 160)) &&

@@ -1,38 +1,11 @@
-// Checks messages between agents and provider subagents together with side threads, in this worktree's
-// running dev app, through the preload bridge, agent service and a real provider. It changes the data
-// of the profile, so start the app with `bun run dev` (never `--shared`), and pass two agents whose
-// provider is signed in and runs turns at the same time. Subagent checks need Claude agents:
-// `bun scripts/agent-threads-messaging-e2e.ts --allow-mutations --from=<agent id> --to=<agent id>`.
-//
-// 1. From the agent's own chat, A asks B. B answers in its own chat, and the answer comes back to A's
-//    own chat. No thread starts.
-// 2. From a side thread, A asks B. The request arrives in B's own chat, and B answers there. The answer
-//    comes back to A's side thread, and A's own chat shows neither the request nor the answer.
-// 3. B runs a long turn in a side thread when A asks it. B answers in its own chat while the side
-//    thread still runs, and neither conversation gets the other's messages.
-// 4. A starts a thread with `start_task` from its own chat. The thread runs the brief; the own chat
-//    gets neither the brief nor the thread's answer, also after the thread is deleted.
-// 5. In a side thread, `start_task` and `start_new_chat` are refused: no thread starts and the own
-//    chat keeps its messages.
-// 6. A's side thread is archived while B is busy. B's answer then comes to A's own chat, and the
-//    reopened side thread does not get it again.
-// 7. With `--also=<agent id>`, a side thread asks B and C in one message. Both answers come back to
-//    the side thread.
-// 8. A deletes a side thread after B's answer. B's own chat keeps the request and the answer, and A's
-//    own chat does not get them.
-// 9. A Claude subagent in a side thread shows in that thread only.
-// 10. A background Claude subagent in a side thread ends after its turn. Its answer comes back to that
-//    side thread, not to the agent's own chat.
-// 11. B's answer waits in A's running side thread, and A stops the thread. The Stop does not cancel
-//    the answer: it runs next in the side thread, and A's own chat does not get it.
-// 12. The same, but A archives the side thread. The answer goes to A's own chat.
-// 13. B steers busy messages and runs a turn in a new own chat when A asks it. The request goes into
-//    that running turn, not into a new one. It needs a provider that steers natively.
-// At the end it stops and deletes each thread that it started.
-// Writes .openbot-build/agent-threads-messaging-e2e/report.json.
 import assert from "node:assert/strict";
 import { agentProviderDescriptor, isAgentProvider } from "@openbot/contracts/agent-providers";
-import type { AgentTask, ConversationMessage, ConversationSnapshot } from "@openbot/contracts/ipc";
+import {
+  type AgentTask,
+  type ConversationMessage,
+  type ConversationSnapshot,
+  isContextResetMarker,
+} from "@openbot/contracts/ipc";
 import { argument, connectChannelE2e, waitFor, writeReport } from "./channel-e2e-support";
 
 const fromArgument = argument("from");
@@ -40,14 +13,11 @@ const toArgument = argument("to");
 assert.ok(fromArgument && toArgument, "Pass --from=<agent id> and --to=<agent id> of two signed-in agents.");
 const from: string = fromArgument;
 const to: string = toArgument;
-/** `--also=<agent id>`: a third agent, for the request to two agents. */
 const also = argument("also");
 const run = crypto.randomUUID().slice(0, 6);
 const TURN_MS = 240_000;
-/** `--only=3,5` runs only those steps. */
 const only = argument("only")?.split(",").map(Number);
 
-/** What a step saw, for the report. */
 type Details = Record<string, string | number | boolean | null | undefined>;
 
 interface Step {
@@ -112,7 +82,6 @@ const answerWith = (word: string) => (message: ConversationMessage) =>
   message.author === "assistant" && message.text.includes(word);
 const fromAgent = (agentId: string, word: string) => (message: ConversationMessage) =>
   message.senderAgentId === agentId && message.text.includes(word);
-/** Earlier runs leave answers with the same numbers in both chats; steps count only the new ones. */
 const count = (snapshot: ConversationSnapshot, match: (message: ConversationMessage) => boolean) =>
   snapshot.messages.filter(match).length;
 const idle = (snapshot: ConversationSnapshot) => snapshot.activeTurnId === null;
@@ -142,10 +111,6 @@ const ask = (word: string, question: string, toName: string) =>
     "Then end your turn and reply with the single word SENT. Do not wait for the answer.",
   ].join("\n");
 
-/**
- * Keeps a turn busy for `seconds`. Claude Code refuses a standalone foreground `sleep`, and after one
- * refusal a chat also refuses other waits, so the command is a ping, which works for the stated time.
- */
 const busyFor = (seconds: number) =>
   `run the shell command "ping -c ${seconds} 127.0.0.1" in the foreground, with a timeout of ${(seconds + 60) * 1000} ms`;
 
@@ -160,7 +125,6 @@ for (const provider of [fromAgentInfo.provider, toAgentInfo.provider]) {
 const claude = fromAgentInfo.provider === "claude";
 
 try {
-  // 1. Own chat to own chat.
   await step("main asks another agent", async (details) => {
     const word = `M1${run}`;
     const tasksBefore = (await bridge.tasks(from)).length + (await bridge.tasks(to)).length;
@@ -185,7 +149,6 @@ try {
     assert.equal(tasksAfter, tasksBefore, "A message between agents started a thread.");
   });
 
-  // 2. Side thread to own chat, and the answer back to the side thread.
   await step("side thread asks another agent", async (details) => {
     const word = `M2${run}`;
     const answer = (m: ConversationMessage) => m.senderAgentId === to && m.text.includes("6");
@@ -236,7 +199,6 @@ try {
     assert.ok(details.answerInRecipientChat, "B's own chat does not show its answer.");
   });
 
-  // 3. The recipient is busy in a side thread.
   await step("recipient answers while its side thread runs", async (details) => {
     const word = `M3${run}`;
     const slept = `SLEPT${run}`;
@@ -249,7 +211,6 @@ try {
       (entry) => entry?.state === "running",
       TURN_MS,
     );
-    // A timeline of B's two lanes, in milliseconds from the request, with the side thread's state.
     const sentAt = Date.now();
     const mark = async (key: string) => {
       details[`${key}Ms`] = Date.now() - sentAt;
@@ -297,7 +258,6 @@ try {
     assert.equal(details.mainHasSideAnswer, false, "B's own chat got the side thread's answer.");
   });
 
-  // 4. The agent starts a thread.
   await step("agent starts a thread from its own chat", async (details) => {
     const title = `Smoke sub ${run}`;
     const pong = `PONG${run}`;
@@ -343,7 +303,6 @@ try {
     assert.equal(details.mainHasBriefAfterDelete, false, "The thread delete moved the brief to the own chat.");
   });
 
-  // 5. Refusals in a side thread.
   await step("side thread cannot start threads or a new chat", async (details) => {
     const title = `Refused ${run}`;
     const mainBefore = await bridge.main(from);
@@ -367,13 +326,11 @@ try {
     assert.ok(details.mainKeptThread && details.mainKeptMessages, "A side thread reset the own chat.");
   });
 
-  // 6. The side thread is archived before the answer comes, and opened again.
   await step("answer after the side thread is archived", async (details) => {
     const word = `M6${run}`;
     const busy = `BUSY${run}`;
     const answer = (m: ConversationMessage) => m.senderAgentId === to && m.text.includes("14");
     const answersBefore = count(await bridge.main(from), answer);
-    // B's own chat is busy, so A's request waits there while A archives the side thread.
     await bridge.send(to, `Write the numbers from 1 to 300 as English words, one per line. Then reply ${busy}.`);
     await waitFor(
       page,
@@ -421,7 +378,6 @@ try {
     assert.equal(details.reopenedHasAnswer, false, "The answer came twice: also to the reopened side thread.");
   });
 
-  // 7. From a side thread, A asks B and C together. Both answers come back to the side thread.
   if (also) {
     const alsoId = also;
     await step("side thread asks two agents", async (details) => {
@@ -459,10 +415,8 @@ try {
       details.answersInMain = count(await bridge.main(from), fromEither) - answersBefore;
       assert.equal(details.answersInMain, 0, "A's own chat got an answer to its side thread.");
     });
-    // The later steps keep their numbers for `--only`.
   } else stepNumber += 1;
 
-  // 8. A thread delete keeps the request and the answer in B's own chat.
   await step("thread delete keeps the teammate's history", async (details) => {
     const word = `M8${run}`;
     const answer = (m: ConversationMessage) => m.senderAgentId === to && m.text.includes("16");
@@ -503,7 +457,6 @@ try {
   });
 
   if (claude) {
-    // 9. A subagent in a side thread.
     await step("Claude subagent in a side thread", async (details) => {
       const word = `SUBOK${run}`;
       const mainBefore = await bridge.main(from);
@@ -528,7 +481,6 @@ try {
       assert.equal(details.subagentsAddedToMain, 0, "The own chat shows the side thread's subagent.");
     });
 
-    // 10. A background subagent ends after its side thread's turn.
     await step("background Claude subagent in a side thread", async (details) => {
       const word = `SUB2${run}`;
       const follow = `FOLLOWUP2-${run}`;
@@ -576,7 +528,6 @@ try {
     });
   } else stepNumber += 2;
 
-  // 11. A Stop of the side thread does not cancel a teammate's answer that waits in it.
   await step("stop keeps a waiting answer", async (details) => {
     const word = `M11${run}`;
     const answer = (m: ConversationMessage) => m.senderAgentId === to && m.text.includes("12");
@@ -621,7 +572,6 @@ try {
     assert.equal(details.threadQueued, 0, "The stopped side thread still holds the answer.");
   });
 
-  // 12. An archive of the side thread moves a teammate's waiting answer to the own chat.
   await step("archive moves a waiting answer to the own chat", async (details) => {
     const word = `M12${run}`;
     const answer = (m: ConversationMessage) => m.senderAgentId === to && m.text.includes("13");
@@ -656,56 +606,483 @@ try {
     assert.equal(details.threadHasAnswer, false, "The archived side thread also shows the answer.");
   });
 
-  // 13. A request steers the running turn of a recipient that steers busy messages.
-  await step("request steers the recipient's running turn", async (details) => {
+  await step("notice steers the recipient's running turn and each request waits for its own", async (details) => {
     const provider = toAgentInfo.provider;
     if (!isAgentProvider(provider) || agentProviderDescriptor(provider).steer !== "native") {
       details.skipped = `${provider} cannot steer a running turn.`;
       return;
     }
     const word = `M13${run}`;
-    const slept = `SLEPT13${run}`;
+    const notice = `N13${run}`;
+    const start = `S13${run}`;
+    const personNotice = `P13${run}`;
+    const personSlept = `PSLEPT13${run}`;
     const settings = await page.evaluate((agentId) => window.openbot.agent.getAgentHostSettings(agentId), to);
     const mode = (busyMessageMode: "steer" | "queue" | null) =>
       page.evaluate((input) => window.openbot.agent.updateAgentHostSettings(input), {
         agentId: to,
         busyMessageMode,
       });
-    // A new chat, so a wait that B refused earlier in its own chat does not make it refuse this one.
+    const fromA = async (text: string) => {
+      const queue = await page.evaluate((agentId) => window.openbot.agent.listQueue(agentId), to);
+      return queue.deliveries.find((entry) => entry.sender.kind === "agent" && entry.text.includes(text)) ?? null;
+    };
+    const sendFromA = (text: string) =>
+      bridge.send(
+        from,
+        [
+          `Use openbot.send_message to send ${toAgentInfo.name} (agent id "${to}") this message, with expectsReply false:`,
+          `"${text}"`,
+          "Then end your turn and reply with the single word SENT.",
+        ].join("\n"),
+      );
     await waitFor(page, "B's own chat is idle", () => bridge.main(to), idle, TURN_MS);
     await page.evaluate((agentId) => window.openbot.agent.clearContext(agentId), to);
     await mode("steer");
     try {
-      await bridge.send(to, `First ${busyFor(60)}, then reply with the single word ${slept}.`);
-      const busy = await waitFor(
+      await bridge.send(to, `First ${busyFor(120)}, then reply with the single word ${personSlept}.`);
+      const personBusy = await waitFor(
         page,
-        "B's own chat runs",
+        "B's own chat runs the person's turn",
         () => bridge.main(to),
         (s) => !idle(s),
         TURN_MS,
       );
-      const turnId = busy.activeTurnId;
-      await bridge.send(from, ask(word, "What is 7+7?", toAgentInfo.name));
-      const delivery = await waitFor(
+      const personTurnId = personBusy.activeTurnId;
+      await sendFromA(`${personNotice}: For your information, the build number is 12. No answer is necessary.`);
+      await waitFor(page, "A's own chat is idle", () => bridge.main(from), idle, TURN_MS);
+      const waiting = await fromA(personNotice);
+      details.personTurnStillRuns = (await bridge.main(to)).activeTurnId === personTurnId;
+      details.personNoticeStatus = waiting?.status ?? null;
+      assert.equal(details.personTurnStillRuns, true, "B's turn ended before A sent the notice.");
+      assert.equal(details.personNoticeStatus, "queued", "The notice joined the person's running turn.");
+      await waitFor(page, "B's person turn ends", () => bridge.main(to), idle, TURN_MS);
+      const noticeTurn = (s: ConversationSnapshot) =>
+        s.messages.find((m) => m.senderAgentId === from && m.text.includes(personNotice))?.turnId ?? null;
+      const after = await waitFor(
         page,
-        "the request leaves B's queue",
-        async () => {
-          const queue = await page.evaluate((agentId) => window.openbot.agent.listQueue(agentId), to);
-          return queue.deliveries.find((entry) => entry.sender.kind === "agent" && entry.text.includes(word)) ?? null;
-        },
+        "the notice runs in a turn of B",
+        () => bridge.main(to),
+        (s) => noticeTurn(s) !== null,
+        TURN_MS,
+      );
+      details.personNoticeTurnId = noticeTurn(after);
+      assert.notEqual(details.personNoticeTurnId, personTurnId, "The notice ran in the person's turn.");
+      await waitFor(page, "B's own chat is idle again", () => bridge.main(to), idle, TURN_MS);
+
+      await page.evaluate((agentId) => window.openbot.agent.clearContext(agentId), to);
+      await bridge.send(
+        from,
+        [
+          `Use openbot.send_message to send ${toAgentInfo.name} (agent id "${to}") this request, with expectsReply true:`,
+          `"${start}: Please check that the local network stays up for two minutes: ${busyFor(120)}. Then send me only the packet loss percentage."`,
+          "Then end your turn and reply with the single word SENT. Do not wait for the answer.",
+        ].join("\n"),
+      );
+      const started = await waitFor(
+        page,
+        "A's message starts B's turn",
+        () => fromA(start),
+        (entry) => entry !== null && entry.status !== "queued" && Boolean(entry.turnId),
+        TURN_MS,
+      );
+      const turnId = started?.turnId;
+      await waitFor(page, "A's own chat is idle", () => bridge.main(from), idle, TURN_MS);
+      await sendFromA(`${notice}: For your information, the build number is 14. No answer is necessary.`);
+      const joined = await waitFor(
+        page,
+        "the notice leaves B's queue",
+        () => fromA(notice),
         (entry) => entry !== null && entry.status !== "queued",
         TURN_MS,
       );
-      details.deliveryStatus = delivery?.status;
-      details.steerFallback = delivery?.steerFallback ?? null;
-      details.steeredIntoRunningTurn = delivery?.turnId === turnId;
-      const main = await bridge.main(to);
-      details.turnStillRan = main.activeTurnId === turnId;
-      assert.equal(details.steeredIntoRunningTurn, true, "The request waited for a new turn of B.");
-      await waitFor(page, "B's turn ends", () => bridge.main(to), idle, TURN_MS);
+      details.noticeStatus = joined?.status;
+      details.noticeSteerFallback = joined?.steerFallback ?? null;
+      details.noticeJoinedRunningTurn = joined?.turnId === turnId;
+      assert.equal(details.noticeJoinedRunningTurn, true, "The notice waited for a new turn of B.");
+      await waitFor(page, "A's own chat is idle", () => bridge.main(from), idle, TURN_MS);
+      const requests = [
+        { sender: from, word, question: "What is 9+8?", sum: "17" },
+        ...(also ? [{ sender: also, word: `M13B${run}`, question: "What is 6+7?", sum: "13" }] : []),
+      ];
+      details.turnRunsBeforeRequest = (await bridge.main(to)).activeTurnId === turnId;
+      assert.equal(details.turnRunsBeforeRequest, true, "B's turn ended before the requests were sent.");
+      for (const request of requests) {
+        await bridge.send(request.sender, ask(request.word, request.question, toAgentInfo.name));
+        await waitFor(page, "the request comes to B's queue", () => fromA(request.word), Boolean, TURN_MS);
+        await waitFor(page, "the requester's own chat is idle", () => bridge.main(request.sender), idle, TURN_MS);
+      }
+      const queuedRequests = await Promise.all(requests.map((request) => fromA(request.word)));
+      details.requestStatuses = queuedRequests.map((entry) => entry?.status ?? "missing").join(",");
+      details.turnRunsAfterRequests = (await bridge.main(to)).activeTurnId === turnId;
+      assert.equal(details.turnRunsAfterRequests, true, "B's turn ended before the requests were checked.");
+      assert.ok(
+        queuedRequests.every((entry) => entry?.status === "queued"),
+        "A request joined B's running turn.",
+      );
+      const ownTurns = await Promise.all(
+        requests.map((request) =>
+          waitFor(
+            page,
+            "the request runs in a turn of its own",
+            () => fromA(request.word),
+            (entry) => entry !== null && entry.status !== "queued" && Boolean(entry.turnId),
+            TURN_MS,
+          ),
+        ),
+      );
+      const requestTurnIds = ownTurns.map((entry) => entry?.turnId ?? null);
+      details.requestTurnIds = requestTurnIds.join(",");
+      assert.ok(
+        requestTurnIds.every((id) => id !== turnId) && new Set(requestTurnIds).size === requests.length,
+        "The requests did not each run in a turn of their own.",
+      );
+      const recipientChat = await bridge.main(to);
+      const requestIds = requests.map(
+        (request) =>
+          recipientChat.messages.find((m) => m.senderAgentId === request.sender && m.text.includes(request.word))?.id,
+      );
+      assert.ok(
+        requestIds.every((id) => id !== undefined),
+        "B's chat does not show each request.",
+      );
+      for (const [index, request] of requests.entries()) {
+        const result = (m: ConversationMessage): boolean =>
+          m.senderAgentId === to &&
+          m.replyToMessageId === requestIds[index] &&
+          m.text.replaceAll(run, "").includes(request.sum);
+        const chat: ConversationSnapshot = await waitFor(
+          page,
+          "the requester gets its own result in its own chat",
+          () => bridge.main(request.sender),
+          (s) => has(s, result),
+          TURN_MS,
+        );
+        const otherIds: (string | undefined)[] = requestIds.filter((_, other) => other !== index);
+        assert.equal(
+          has(
+            chat,
+            (m) => m.senderAgentId === to && otherIds.some((id: string | undefined) => id === m.replyToMessageId),
+          ),
+          false,
+          "A requester got the result of another request.",
+        );
+      }
+      details.resultsInSenderChats = requests.length;
+      for (const request of requests)
+        await waitFor(
+          page,
+          "the requester's own chat is idle at the end",
+          () => bridge.main(request.sender),
+          idle,
+          TURN_MS,
+        );
+      await waitFor(page, "B's own chat is idle at the end", () => bridge.main(to), idle, TURN_MS);
     } finally {
       await mode(settings.busyMessageMode);
     }
+  });
+  await step("request after start_new_chat waits and keeps the chat", async (details) => {
+    const provider = toAgentInfo.provider;
+    if (!isAgentProvider(provider) || agentProviderDescriptor(provider).steer !== "native") {
+      details.skipped = `${provider} cannot steer a running turn.`;
+      return;
+    }
+    const word = `M15${run}`;
+    const ready = `READY15${run}`;
+    const done = `DONE15${run}`;
+    const settings = await page.evaluate((agentId) => window.openbot.agent.getAgentHostSettings(agentId), to);
+    const newChat = await page.evaluate((agentId) => window.openbot.agent.getAgentNewChat(agentId), to);
+    const request = async () => {
+      const queue = await page.evaluate((agentId) => window.openbot.agent.listQueue(agentId), to);
+      return queue.deliveries.find((entry) => entry.sender.kind === "agent" && entry.text.includes(word)) ?? null;
+    };
+    await waitFor(page, "B's own chat is idle", () => bridge.main(to), idle, TURN_MS);
+    await page.evaluate((input) => window.openbot.agent.updateAgentNewChat(input), { agentId: to, allowNewChat: true });
+    await page.evaluate((input) => window.openbot.agent.updateAgentHostSettings(input), {
+      agentId: to,
+      busyMessageMode: "steer" as const,
+    });
+    try {
+      await bridge.send(
+        from,
+        [
+          `Use openbot.send_message to send ${toAgentInfo.name} (agent id "${to}") this request, with expectsReply true:`,
+          `"Do these steps in order: 1. Call openbot.start_new_chat with no arguments. 2. Write the single word ${ready} as a short message. 3. Then ${busyFor(90)}. 4. Send me only the word ${done}."`,
+          "Then end your turn and reply with the single word SENT. Do not wait for the answer.",
+        ].join("\n"),
+      );
+      const requested = await waitFor(
+        page,
+        "B asked for a new chat and still works",
+        () => bridge.main(to),
+        (s) => !idle(s) && has(s, answerWith(ready)),
+        TURN_MS,
+      );
+      const turnId = requested.activeTurnId;
+      details.newChatsBefore = count(requested, isContextResetMarker);
+      const answer = (m: ConversationMessage) => m.senderAgentId === to && m.text.replaceAll(run, "").includes("21");
+      const answersBefore = count(await bridge.main(from), answer);
+      await bridge.send(from, ask(word, "What is 8+13?", toAgentInfo.name));
+      await waitFor(page, "A's own chat is idle", () => bridge.main(from), idle, TURN_MS);
+      const waiting = await request();
+      details.turnRunsAfterRequest = (await bridge.main(to)).activeTurnId === turnId;
+      details.requestStatus = waiting?.status ?? null;
+      details.requestJoinedRunningTurn = waiting?.turnId === turnId;
+      assert.equal(details.turnRunsAfterRequest, true, "B's turn ended before A sent the request.");
+      assert.equal(details.requestJoinedRunningTurn, false, "The request joined the turn that asked for a new chat.");
+      assert.equal(details.requestStatus, "queued", "The request left the queue while the new chat was pending.");
+      await waitFor(
+        page,
+        "A gets the result in its own chat",
+        () => bridge.main(from),
+        (s) => count(s, answer) > answersBefore,
+        TURN_MS,
+      );
+      const after = await waitFor(page, "B's own chat is idle at the end", () => bridge.main(to), idle, TURN_MS);
+      details.requestTurnId = after.messages.find((m) => m.senderAgentId === from && m.text.includes(word))?.turnId;
+      details.newChatsAfter = count(after, isContextResetMarker);
+      assert.ok(details.requestTurnId, "The request did not run in a turn of B.");
+      assert.notEqual(details.requestTurnId, turnId, "The request ran in the turn that asked for a new chat.");
+      assert.equal(details.newChatsAfter, details.newChatsBefore, "The new chat started before the request ran.");
+    } finally {
+      await page.evaluate((input) => window.openbot.agent.updateAgentHostSettings(input), {
+        agentId: to,
+        busyMessageMode: settings.busyMessageMode,
+      });
+      await page.evaluate((input) => window.openbot.agent.updateAgentNewChat(input), {
+        agentId: to,
+        allowNewChat: newChat.allowNewChat,
+      });
+    }
+  });
+  await step("question back without replyToMessageId", async (details) => {
+    const word = `M14${run}`;
+    const question = (m: ConversationMessage) => m.senderAgentId === to && m.text.includes(`Q14${run}`);
+    const answer = (m: ConversationMessage) =>
+      m.senderAgentId === to && !question(m) && m.text.replaceAll(run, "").includes("11");
+    const questionsBefore = count(await bridge.main(from), question);
+    const answersBefore = count(await bridge.main(from), answer);
+    const side = await bridge.startTask(
+      from,
+      [
+        `Use openbot.send_message to send ${toAgentInfo.name} (agent id "${to}") this message, with expectsReply true:`,
+        `"${word}: Before you answer, ask me which two numbers to add. Ask with openbot.send_message as a new message:`,
+        `recipientAgentIds ["${from}"], no replyToMessageId, expectsReply true, and text that starts with Q14${run}.`,
+        "Then end your turn. When I give you the numbers, send me only their sum with openbot.send_message,",
+        'no replyToMessageId."',
+        `When ${toAgentInfo.name} asks which numbers, answer "5 and 6" with openbot.send_message, replyToMessageId`,
+        "and expectsReply false.",
+        "Then end your turn and reply with the single word SENT. Do not wait for the answer.",
+      ].join("\n"),
+    );
+    details.taskId = side.id;
+    const asked = await waitFor(
+      page,
+      "the question comes to the side thread",
+      () => bridge.side(from, side.id),
+      (s) => has(s, question),
+      TURN_MS,
+    );
+    details.questionReplyTo = asked.messages.find(question)?.replyToMessageId ?? null;
+    assert.equal(details.questionReplyTo, null, "B sent the question with replyToMessageId.");
+    await waitFor(
+      page,
+      "the answer comes to the side thread",
+      () => bridge.side(from, side.id),
+      (s) => has(s, answer),
+      TURN_MS,
+    );
+    await waitFor(
+      page,
+      "the side thread reads it",
+      () => task(from, side.id),
+      (e) => e?.state === "idle",
+      TURN_MS,
+    );
+    const numbers = (await bridge.main(to)).messages.findLast(
+      (m) => m.senderAgentId === from && m.text.includes("5 and 6"),
+    );
+    details.numbersExpectReply = numbers?.exchange?.expectsReply ?? true;
+    details.sumReplyTo = (await bridge.side(from, side.id)).messages.find(answer)?.replyToMessageId ?? null;
+    assert.equal(details.numbersExpectReply, false, "A sent the numbers with expectsReply true.");
+    assert.equal(details.sumReplyTo, null, "B sent the sum with replyToMessageId.");
+    const ownChat = await bridge.main(from);
+    details.questionInSenderChat = count(ownChat, question) > questionsBefore;
+    details.answerInSenderChat = count(ownChat, answer) > answersBefore;
+    assert.equal(details.questionInSenderChat, false, "A's own chat got the question to its side thread.");
+    assert.equal(details.answerInSenderChat, false, "A's own chat got the answer to its side thread.");
+  });
+  await step("new message after a side thread's notice goes to the own chat", async (details) => {
+    const notice = `N15${run}`;
+    const marker = `R15${run}`;
+    const request = (m: ConversationMessage) => m.senderAgentId === from && m.text.includes(marker);
+    const answersBefore = count(await bridge.main(from), (m) => m.author === "assistant");
+    await bridge.send(
+      from,
+      [
+        `When ${toAgentInfo.name} sends you a message that starts with ${notice}, send ${toAgentInfo.name}`,
+        `(agent id "${to}") a new message with openbot.send_message: no replyToMessageId, expectsReply false,`,
+        `and text that starts with ${marker}. Now reply with the single word OK.`,
+      ].join("\n"),
+    );
+    await waitFor(
+      page,
+      "A reads the instruction",
+      () => bridge.main(from),
+      (s) => idle(s) && count(s, (m) => m.author === "assistant") > answersBefore,
+      TURN_MS,
+    );
+    const side = await bridge.startTask(
+      to,
+      [
+        `Use openbot.send_message to send ${fromAgentInfo.name} (agent id "${from}") the message "${notice}",`,
+        "with expectsReply false. Then end your turn and reply with the single word SENT.",
+      ].join("\n"),
+    );
+    details.taskId = side.id;
+    const [ownChat, sideThread] = await waitFor(
+      page,
+      "A's new message comes to B",
+      () => Promise.all([bridge.main(to), bridge.side(to, side.id)]),
+      (snapshots) => snapshots.some((s) => has(s, request)),
+      TURN_MS,
+    );
+    const sent = [...ownChat.messages, ...sideThread.messages].find(request);
+    details.requestReplyTo = sent?.replyToMessageId ?? null;
+    assert.equal(details.requestReplyTo, null, "A sent the new message with replyToMessageId.");
+    const received = (await bridge.main(from)).messages.find((m) => m.senderAgentId === to && m.text.includes(notice));
+    details.noticeExpectsReply = received?.exchange?.expectsReply ?? true;
+    assert.equal(details.noticeExpectsReply, false, "B sent the notice with expectsReply true.");
+    details.requestInOwnChat = has(ownChat, request);
+    details.requestInSideThread = has(sideThread, request);
+    assert.equal(details.requestInSideThread, false, "B's side thread got A's new message.");
+    assert.equal(details.requestInOwnChat, true, "B's own chat did not get A's new message.");
+  });
+  await step("answer steers the side thread's running turn", async (details) => {
+    const provider = fromAgentInfo.provider;
+    if (!isAgentProvider(provider) || agentProviderDescriptor(provider).steer !== "native") {
+      details.skipped = `${provider} cannot steer a running turn.`;
+      return;
+    }
+    const first = `M16${run}`;
+    const second = `L16${run}`;
+    const settings = await page.evaluate((agentId) => window.openbot.agent.getAgentHostSettings(agentId), from);
+    const mode = (busyMessageMode: "steer" | "queue" | null) =>
+      page.evaluate((input) => window.openbot.agent.updateAgentHostSettings(input), {
+        agentId: from,
+        busyMessageMode,
+      });
+    const answersFromB = (snapshot: ConversationSnapshot) =>
+      snapshot.messages.filter((m) => m.senderAgentId === to && Boolean(m.turnId));
+    const secondAnswer = (m: ConversationMessage) =>
+      m.senderAgentId === to && m.text.replaceAll(run, "").includes("10");
+    const answersBefore = count(await bridge.main(from), secondAnswer);
+    await mode("steer");
+    try {
+      const side = await bridge.startTask(
+        from,
+        [
+          `Use openbot.send_message to send ${toAgentInfo.name} (agent id "${to}") this message, with expectsReply true:`,
+          `"${first}: What is 2+2? Answer with only the number."`,
+          `When the answer comes, send ${toAgentInfo.name} this second message with openbot.send_message, expectsReply true:`,
+          `"${second}: First ${busyFor(20)}. Then answer: what is 5+5? Answer with only the number."`,
+          `Right after you send it, ${busyFor(150)}, then reply with the single word DONE.`,
+          "Now end your turn and reply with the single word SENT. Do not wait for the answer.",
+        ].join("\n"),
+      );
+      details.taskId = side.id;
+      const [firstAnswer] = answersFromB(
+        await waitFor(
+          page,
+          "B's first answer starts a side thread turn of A",
+          () => bridge.side(from, side.id),
+          (s) => answersFromB(s).length > 0,
+          TURN_MS,
+        ),
+      );
+      const turnId = firstAnswer?.turnId;
+      details.sideTurnId = turnId ?? null;
+      await waitFor(
+        page,
+        "B gets the second request",
+        () => bridge.main(to),
+        (s) => has(s, fromAgent(from, second)),
+        TURN_MS,
+      );
+      const later = await waitFor(
+        page,
+        "B's second answer reaches the side thread",
+        async () => answersFromB(await bridge.side(from, side.id)).find((m) => m.id !== firstAnswer?.id),
+        (m) => m !== undefined,
+        TURN_MS,
+      );
+      details.sideTurnStillRan = (await task(from, side.id))?.state === "running";
+      details.secondAnswerTurnId = later?.turnId ?? null;
+      details.secondAnswerJoinedSideTurn = later?.turnId === turnId;
+      assert.equal(details.secondAnswerJoinedSideTurn, true, "The answer waited for a new turn of the side thread.");
+      details.secondAnswerInSenderChat = count(await bridge.main(from), secondAnswer) > answersBefore;
+      assert.equal(details.secondAnswerInSenderChat, false, "A's own chat got the answer to its side thread.");
+      await bridge.stop(from, side.id);
+      await waitFor(
+        page,
+        "the side thread stops",
+        () => task(from, side.id),
+        (entry) => entry?.state !== "running",
+        TURN_MS,
+      );
+    } finally {
+      await mode(settings.busyMessageMode);
+    }
+  });
+
+  await step("a thread's attached file shows in the own chat", async (details) => {
+    const title = `Smoke file ${run}`;
+    const name = `task-file-${run}.txt`;
+    const filed = `FILED${run}`;
+    const fileRow = (m: ConversationMessage) =>
+      m.author === "assistant" && (m.attachments ?? []).some((attachment) => attachment.name === name);
+    await bridge.send(
+      from,
+      `Call openbot.start_task with the title "${title}" and the brief "Write the text ${filed} to the file ${name} in your working directory, attach it with openbot.attach_files_to_response, then reply with the single word ${filed}." Then reply with the single word STARTED.`,
+    );
+    const created = await waitFor(
+      page,
+      "the thread starts",
+      async () => (await bridge.tasks(from)).find((entry) => entry.title === title),
+      Boolean,
+      TURN_MS,
+    );
+    assert.ok(created);
+    started.push({ agentId: from, taskId: created.id });
+    const thread = await waitFor(
+      page,
+      "the thread attaches the file",
+      () => bridge.side(from, created.id),
+      (s) => idle(s) && has(s, fileRow) && has(s, answerWith(filed)),
+      TURN_MS,
+    );
+    const main = await waitFor(
+      page,
+      "the own chat gets the report and ends its turn",
+      () => bridge.main(from),
+      (s) => idle(s) && has(s, (m) => m.exchange?.senderTaskId === created.id),
+      TURN_MS,
+    );
+    const copies = main.messages.filter(fileRow);
+    const reportIndex = main.messages.findIndex((m) => m.exchange?.senderTaskId === created.id);
+    const copyIndex = main.messages.findIndex(fileRow);
+    details.threadFileRows = count(thread, fileRow);
+    details.ownChatFileRows = copies.length;
+    details.copyBeforeReport = copyIndex >= 0 && copyIndex < reportIndex;
+    details.copyHasOwnFile = copies.every((copy) =>
+      (copy.attachments ?? []).every((attachment) =>
+        thread.messages.every((m) => (m.attachments ?? []).every((source) => source.id !== attachment.id)),
+      ),
+    );
+    assert.equal(details.ownChatFileRows, 1, "The own chat does not show the thread's file once.");
+    assert.equal(details.copyBeforeReport, true, "The file copy is not before the task report.");
+    assert.equal(details.copyHasOwnFile, true, "The own chat shows the thread's file, not a copy.");
   });
   report.passed = report.steps.every((entry) => entry.passed);
 } finally {
